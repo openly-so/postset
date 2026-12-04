@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { request, type Workspace } from '../client.ts';
 
-type Impact = { posts: number; files: number; conversations: number; members: number; accounts: { id: string; label: string }[] };
+type Impact = { posts: number; files: number; conversations: number; members: number; grants: number; accounts: { id: string; label: string }[] };
 type Transfer = { id: string; name: string; fromOrganizationId: string; toOrganizationId: string; expiresAt: string };
 type Trash = { id: string; name: string; restoreBefore: string };
 const date = new Intl.DateTimeFormat('en', { dateStyle: 'medium' });
@@ -33,7 +33,7 @@ export function LifecycleForm({ workspace, action, saved }: { workspace: Workspa
       : 'The receiving administrator has seven days to accept. The workspace arrives archived so they can reconnect accounts and review planned posts.'}</p>
     {impact && <ul>
       <li>{impact.posts} posts, {impact.conversations} conversations and {impact.files} files</li>
-      <li>{impact.members} member assignments and existing access grants are removed.</li>
+      <li>{impact.members} member assignments and {impact.grants} active API and agent grants are removed.</li>
       {!!impact.accounts.length && <li>Accounts to reconnect. {impact.accounts.map(account => account.label).join(', ')}</li>}
     </ul>}
     {action === 'trash'

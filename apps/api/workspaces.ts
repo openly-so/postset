@@ -58,15 +58,20 @@ export function workspaceManagement(app: OpenAPIHono<{ Variables: { human: Human
   });
   app.get('/api/v1/workspaces/:id/lifecycle', async context => {
     const space = await workspaceAccess(db, context.get('human'), uuid(context), 'manage');
-    const [[publications], [files], [conversations], [members], accounts] = await Promise.all([
+    const [[publications], [files], [conversations], [members], [grants], accounts] = await Promise.all([
       db.select({ count: sql<number>`count(*)::int` }).from(posts).where(and(eq(posts.workspaceId, space.id), eq(posts.organizationId, space.organizationId))),
       db.select({ count: sql<number>`count(*)::int` }).from(mediaAssets).where(and(eq(mediaAssets.workspaceId, space.id), eq(mediaAssets.organizationId, space.organizationId))),
       db.select({ count: sql<number>`count(*)::int` }).from(inboxThreads).where(and(eq(inboxThreads.workspaceId, space.id), eq(inboxThreads.organizationId, space.organizationId))),
       db.select({ count: sql<number>`count(*)::int` }).from(workspaceMemberships).where(and(eq(workspaceMemberships.workspaceId, space.id), eq(workspaceMemberships.organizationId, space.organizationId))),
+      db.select({ count: sql<number>`count(*)::int` }).from(accessWorkspaceGrants)
+        .innerJoin(accessCredentials, eq(accessWorkspaceGrants.credentialId, accessCredentials.id)).where(and(
+          eq(accessWorkspaceGrants.workspaceId, space.id), eq(accessCredentials.organizationId, space.organizationId),
+          isNull(accessCredentials.revokedAt),
+        )),
       db.select({ id: socialAccounts.id, label: socialAccounts.label }).from(socialAccounts)
         .where(and(eq(socialAccounts.workspaceId, space.id), eq(socialAccounts.organizationId, space.organizationId))),
     ]);
-    return context.json({ posts: publications.count, files: files.count, conversations: conversations.count, members: members.count, accounts });
+    return context.json({ posts: publications.count, files: files.count, conversations: conversations.count, members: members.count, grants: grants.count, accounts });
   });
   app.get('/api/v1/workspaces/:id/setup-progress', async context => {
     const space = await workspaceAccess(db, context.get('human'), uuid(context), 'manage');
@@ -85,7 +90,7 @@ export function workspaceManagement(app: OpenAPIHono<{ Variables: { human: Human
   });
   app.get('/api/v1/workspaces/:id/export', async context => {
     const space = await workspaceAccess(db, context.get('human'), uuid(context), 'manage');
-    const [publications, inbox, messages, media] = await Promise.all([
+    const [publications, inbox, messages, media, accounts] = await Promise.all([
       db.select({ id: posts.id, body: posts.body, status: posts.status, createdAt: posts.createdAt, scheduledAt: posts.scheduledAt })
         .from(posts).where(and(eq(posts.workspaceId, space.id), eq(posts.organizationId, space.organizationId))),
       db.select({ id: inboxThreads.id, author: inboxThreads.author, lastMessage: inboxThreads.snippet, updatedAt: inboxThreads.updatedAt })
@@ -95,8 +100,12 @@ export function workspaceManagement(app: OpenAPIHono<{ Variables: { human: Human
         .from(inboxMessages).where(and(eq(inboxMessages.workspaceId, space.id), eq(inboxMessages.organizationId, space.organizationId))),
       db.select({ id: mediaAssets.id, filename: mediaAssets.filename, mimeType: mediaAssets.mimeType, sha256: mediaAssets.sha256, size: mediaAssets.size })
         .from(mediaAssets).where(and(eq(mediaAssets.workspaceId, space.id), eq(mediaAssets.organizationId, space.organizationId), eq(mediaAssets.status, 'ready'))),
+      db.select({ id: socialAccounts.id, provider: socialAccounts.provider, label: socialAccounts.label,
+        username: socialAccounts.username, status: socialAccounts.status }).from(socialAccounts)
+        .where(and(eq(socialAccounts.workspaceId, space.id), eq(socialAccounts.organizationId, space.organizationId))),
     ]);
     context.header('Content-Disposition', 'attachment; filename="postset-workspace.json"');
-    return context.json({ workspace: { id: space.id, name: space.name, timezone: space.timezone }, publications, inbox, messages, media });
+    return context.json({ workspace: { id: space.id, name: space.name, timezone: space.timezone }, publications, inbox, messages, accounts,
+      media: media.map(file => ({ ...file, downloadPath: `/api/v1/media/${file.id}/content` })) });
   });
 }
