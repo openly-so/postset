@@ -1,0 +1,41 @@
+name: Checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17.12-bookworm
+        env:
+          POSTGRES_USER: postset
+          POSTGRES_PASSWORD: postset-ci-only
+          POSTGRES_DB: postset
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postset -d postset"
+          --health-interval 5s
+          --health-timeout 4s
+          --health-retries 10
+    env:
+      WRANGLER_SEND_METRICS: 'false'
+      POSTSET_TEST_DATABASE_URL: postgresql://postset:postset-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postset
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.23.4'
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: npm run build:worker

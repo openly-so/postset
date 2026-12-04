@@ -1,0 +1,242 @@
+import { and, eq, gt, or, lt, isNull, sql } from 'drizzle-orm';
+import { z } from 'zod';
+import type { Vault } from '../auth/secrets.ts';
+import { randomToken, tokenHash } from '../auth/secrets.ts';
+import type { Database, DatabaseTransaction } from '../database/index.ts';
+import { auditLogs, blueskySessions, socialAccounts, socialDiscovery, socialOAuthAttempts } from '../database/schema.ts';
+import {
+  candidateSchema, credentialSchema, ProviderError, type Adapter, type Candidate, type Client, type Credential, type EnabledSocial,
+  type SocialAdapters,
+} from '../social/provider.ts';
+import { publishEvent } from '../publishing/state.ts';
+import { tiktokCreator } from '../social/tiktok.ts';
+import { requireScope } from './access.ts';
+import { AppError, mutableWorkspace, workspaceAccess, type Access, type Human } from './identity.ts';
+
+export const canAccessAccount = (access: Access, accountId: string) => access.accountScope === null || access.accountScope.includes(accountId);
+export const supportsPublishing = (adapter: Adapter, client: Client, scopes: string[]) =>
+  adapter.permitsPublish ? adapter.permitsPublish(scopes, client) : scopes.includes(adapter.publishScope);
+export type SocialAccount = typeof socialAccounts.$inferSelect;
+export type SocialServices = { adapters: SocialAdapters; config: EnabledSocial; vault: Vault; canNormalize?: boolean };
+
+const publicAccount = {
+  id: socialAccounts.id, provider: socialAccounts.provider, label: socialAccounts.label, username: socialAccounts.username,
+  status: socialAccounts.status, scopes: socialAccounts.scopes, inboxEnabled: socialAccounts.inboxEnabled,
+};
+const accountContext = (workspaceId: string, provider: string, externalId: string) => `social:${workspaceId}:${provider}:${externalId}`;
+
+export async function listAccounts(db: Database, human: Human, workspaceId: string, services: SocialServices) {
+  requireScope(human, 'social_accounts:read');
+  const workspace = await workspaceAccess(db, human, workspaceId);
+  const rows = await db.select(publicAccount).from(socialAccounts)
+    .where(and(eq(socialAccounts.workspaceId, workspaceId), eq(socialAccounts.organizationId, workspace.organizationId)))
+    .orderBy(socialAccounts.label);
+  return {
+    accounts: rows.filter(account => canAccessAccount(workspace, account.id) && (!human.delegation || account.provider !== 'google_business'))
+      .map(({ scopes, ...account }) => {
+      const adapter = services.adapters[account.provider];
+        const client = services.config.social[account.provider];
+        const available = !!adapter && !!client && account.status === 'connected' && supportsPublishing(adapter, client, scopes)
+          && (!human.delegation || account.provider !== 'tiktok');
+      return { ...account, canPublish: available, supportsInbox: !!client && !!adapter?.inbox?.permits(scopes, client),
+        publicVideo: account.provider === 'youtube' && !!services.config.social.youtube?.allowPublicVideo };
+    }),
+    providers: Object.values(services.adapters).flatMap(adapter => adapter && services.config.social[adapter.id] &&
+      (!human.delegation || adapter.id !== 'google_business')
+      ? [{ id: adapter.id, label: adapter.label }] : []),
+  };
+}
+
+export async function videoCreator(db: Database, human: Human, workspaceId: string, accountId: string, services: SocialServices) {
+  if (human.delegation) throw new AppError(403, 'A signed-in creator must confirm TikTok sharing.');
+  const workspace = await workspaceAccess(db, human, workspaceId, 'compose');
+  if (!canAccessAccount(workspace, accountId)) throw new AppError(403, 'You do not have access to this destination.');
+  const [account] = await db.select().from(socialAccounts).where(and(eq(socialAccounts.id, accountId),
+    eq(socialAccounts.organizationId, workspace.organizationId), eq(socialAccounts.workspaceId, workspaceId),
+    eq(socialAccounts.status, 'connected'), eq(socialAccounts.provider, 'tiktok')));
+  if (!account) throw new AppError(404, 'TikTok connection unavailable.');
+  const { adapter, client } = getAdapter(services, account.provider);
+  const token = await credentialFor(db, account, adapter, client, services.vault);
+  if (token.kind !== 'ready') throw new AppError(409, 'Reconnect TikTok to check the creator’s settings.');
+  try { return await tiktokCreator(fetch, token.credential, client); }
+  catch { throw new AppError(503, 'TikTok creator settings are temporarily unavailable.'); }
+}
+
+function getAdapter(services: SocialServices, provider: string) {
+  const adapter = services.adapters[provider];
+  const client = services.config.social[provider];
+  if (!adapter || !client) throw new AppError(503, 'This social provider is unavailable on this installation.', 'provider_unavailable');
+  const redirect = new URL(`/api/v1/social/callback/${adapter.id}`, services.config.appUrl).href;
+  return { adapter, client, redirect };
+}
+
+export async function beginConnection(db: Database, human: Human, workspaceId: string, provider: string, services: SocialServices) {
+  const workspace = await workspaceAccess(db, human, workspaceId, 'manage');
+  if (workspace.status !== 'active') throw new AppError(409, 'This workspace is archived');
+  const { adapter, client, redirect } = getAdapter(services, provider);
+  const state = randomToken();
+  const verifier = randomToken(48);
+  const digest = await tokenHash(state);
+  const challenge = Buffer.from(await tokenHash(verifier), 'hex').toString('base64url');
+  await db.transaction(async tx => {
+    await tx.delete(socialOAuthAttempts).where(and(eq(socialOAuthAttempts.userId, human.id), lt(socialOAuthAttempts.expiresAt, new Date())));
+    await tx.delete(socialDiscovery).where(and(eq(socialDiscovery.userId, human.id), lt(socialDiscovery.expiresAt, new Date())));
+    await tx.insert(socialOAuthAttempts).values({
+      digest, provider, workspaceId, organizationId: workspace.organizationId, userId: human.id,
+      verifier: await services.vault.seal(verifier, `oauth:${digest}`), expiresAt: new Date(Date.now() + 10 * 60000),
+    });
+  });
+  return adapter.authorize(client, { redirect, state, challenge }).href;
+}
+
+export async function finishConnection(db: Database, human: Human, provider: string, state: string, code: string, services: SocialServices) {
+  if (!/^[\w-]{43}$/.test(state) || !code || code.length > 4096) throw new AppError(400, 'Invalid provider callback');
+  const { adapter, client, redirect } = getAdapter(services, provider);
+  const digest = await tokenHash(state);
+  const [attempt] = await db.delete(socialOAuthAttempts).where(and(
+    eq(socialOAuthAttempts.digest, digest), eq(socialOAuthAttempts.userId, human.id), eq(socialOAuthAttempts.provider, provider),
+    gt(socialOAuthAttempts.expiresAt, new Date()),
+  )).returning();
+  if (!attempt) throw new AppError(400, 'The connection link expired or has already been used.');
+  await workspaceAccess(db, human, attempt.workspaceId, 'manage');
+  let candidates: Candidate[];
+  try {
+    const credentials = await adapter.exchange(client, {
+      redirect, code, verifier: await services.vault.open(attempt.verifier, `oauth:${digest}`),
+    });
+    candidates = adapter.discover ? await adapter.discover(client, credentials)
+      : [{ ...await adapter.identity(credentials), credentials }];
+  } catch {
+    throw new AppError(503, 'The provider could not finish connecting this account. Start a new connection.');
+  }
+  if (!candidates.length) throw new AppError(409, 'This login has no eligible social accounts.');
+  return db.transaction(async tx => {
+    const current = await mutableWorkspace(tx, human, attempt.workspaceId, 'manage');
+    if (current.status !== 'active' || current.organizationId !== attempt.organizationId) {
+      throw new AppError(409, 'This workspace changed while connecting the account.');
+    }
+    if (adapter.discover) {
+      const id = crypto.randomUUID();
+      await tx.insert(socialDiscovery).values({ id, workspaceId: current.id, organizationId: current.organizationId,
+        userId: human.id, provider, expiresAt: new Date(Date.now() + 10 * 60000),
+        encrypted: await services.vault.seal(JSON.stringify(candidates), 'discovery:' + id) });
+      return { workspaceId: current.id, discoveryId: id } as const;
+    }
+    return { workspaceId: current.id, accountId: await connectCandidate(tx, human, current, provider, candidates[0], services) };
+  });
+}
+
+async function connectCandidate(tx: DatabaseTransaction, human: Human, workspace: { id: string; organizationId: string }, provider: string,
+  profile: Candidate, services: SocialServices) {
+    const { credentials } = profile;
+    const encrypted = await services.vault.seal(JSON.stringify(credentials), accountContext(workspace.id, provider, profile.externalId));
+    const fields = {
+      label: profile.label, username: profile.username ?? null, scopes: credentials.scopes,
+      credentials: encrypted, status: 'connected' as const, updatedAt: new Date(),
+      refreshClaim: null, refreshUntil: null,
+    };
+    const [account] = await tx.insert(socialAccounts).values({
+      provider, externalId: profile.externalId, workspaceId: workspace.id, organizationId: workspace.organizationId, ...fields,
+    }).onConflictDoUpdate({
+      target: [socialAccounts.workspaceId, socialAccounts.provider, socialAccounts.externalId],
+      set: { ...fields, generation: sql`${socialAccounts.generation} + 1` },
+    }).returning(publicAccount);
+    await tx.insert(auditLogs).values({ organizationId: workspace.organizationId, actorId: human.id, action: 'social.connected', subjectId: account.id });
+    await publishEvent(tx, { id: account.id, workspaceId: workspace.id, organizationId: workspace.organizationId }, 'account.connected', { provider, accountId: account.id });
+    return account.id;
+}
+
+async function discovery(db: Database | DatabaseTransaction, human: Human, workspaceId: string, id: string, services: SocialServices) {
+  const [record] = await db.select().from(socialDiscovery).where(and(eq(socialDiscovery.id, id),
+    eq(socialDiscovery.userId, human.id), eq(socialDiscovery.workspaceId, workspaceId), gt(socialDiscovery.expiresAt, new Date())));
+  if (!record) throw new AppError(404, 'The list of discovered accounts has expired.');
+  const candidates = z.array(candidateSchema).max(30).parse(JSON.parse(await services.vault.open(record.encrypted, 'discovery:' + id)));
+  return { record, candidates };
+}
+
+export async function listDiscovered(db: Database, human: Human, workspaceId: string, id: string, services: SocialServices) {
+  const workspace = await workspaceAccess(db, human, workspaceId, 'manage');
+  const { record, candidates } = await discovery(db, human, workspaceId, id, services);
+  if (record.organizationId !== workspace.organizationId || workspace.status !== 'active') throw new AppError(404, 'Discovery is no longer available.');
+  const maximum = getAdapter(services, record.provider).adapter.discoveryMaximum ?? 30;
+  return { provider: record.provider, maximum, accounts: candidates.map(({ externalId, label, username }) => ({ externalId, label, username })) };
+}
+
+export async function connectDiscovered(db: Database, human: Human, workspaceId: string, id: string, accounts: string[], services: SocialServices) {
+  return db.transaction(async tx => {
+    const workspace = await mutableWorkspace(tx, human, workspaceId, 'manage');
+    const { record, candidates } = await discovery(tx, human, workspaceId, id, services);
+    if (record.organizationId !== workspace.organizationId || workspace.status !== 'active') throw new AppError(404, 'Discovery is no longer available.');
+    const maximum = getAdapter(services, record.provider).adapter.discoveryMaximum ?? 30;
+    if (accounts.length > maximum) throw new AppError(400, 'Too many accounts were selected for this provider.');
+    const allowed = candidates.filter(item => accounts.includes(item.externalId) && item.credentials.expiresAt > Date.now());
+    if (allowed.length !== accounts.length || !allowed.length) throw new AppError(409, 'Select accounts from this discovery.');
+    await tx.delete(socialDiscovery).where(eq(socialDiscovery.id, id));
+    const connected = [];
+    for (const candidate of allowed) connected.push(await connectCandidate(tx, human, workspace, record.provider, candidate, services));
+    return { accounts: connected };
+  });
+}
+
+export async function disconnectAccount(db: Database, human: Human, workspaceId: string, accountId: string) {
+  await db.transaction(async tx => {
+    const workspace = await mutableWorkspace(tx, human, workspaceId, 'manage');
+    const [removed] = await tx.update(socialAccounts).set({
+      status: 'disconnected', credentials: null, scopes: [], updatedAt: new Date(),
+      generation: sql`${socialAccounts.generation} + 1`, refreshClaim: null, refreshUntil: null,
+    }).where(and(
+      eq(socialAccounts.id, accountId), eq(socialAccounts.workspaceId, workspace.id),
+      eq(socialAccounts.organizationId, workspace.organizationId),
+    )).returning({ id: socialAccounts.id, externalId: socialAccounts.externalId, provider: socialAccounts.provider });
+    if (!removed) throw new AppError(404, 'Social account not found');
+    if (removed.provider === 'bluesky') await tx.delete(blueskySessions).where(and(
+      eq(blueskySessions.workspaceId, workspaceId), eq(blueskySessions.did, removed.externalId),
+    ));
+    await tx.insert(auditLogs).values({ organizationId: workspace.organizationId, actorId: human.id, action: 'social.disconnected', subjectId: accountId });
+    await publishEvent(tx, { id: accountId, workspaceId: workspace.id, organizationId: workspace.organizationId }, 'account.disconnected', { accountId });
+  });
+}
+
+export type CredentialResult = { kind: 'ready'; credential: Credential } | { kind: 'wait' } | { kind: 'reauthorize' };
+
+export async function credentialFor(db: Database, account: SocialAccount, adapter: Adapter, client: Client, vault: Vault): Promise<CredentialResult> {
+  if (account.status !== 'connected' || !account.credentials) return { kind: 'reauthorize' };
+  const context = accountContext(account.workspaceId, account.provider, account.externalId);
+  const credential = credentialSchema.parse(JSON.parse(await vault.open(account.credentials, context)));
+  const canUse = (scopes: string[]) => supportsPublishing(adapter, client, scopes) || adapter.inbox?.permits(scopes, client);
+  if (!canUse(credential.scopes)) return { kind: 'reauthorize' };
+  if (credential.expiresAt > Date.now() + 120000) return { kind: 'ready', credential };
+
+  const claim = crypto.randomUUID();
+  const accountVersion = and(eq(socialAccounts.id, account.id), eq(socialAccounts.generation, account.generation), eq(socialAccounts.status, 'connected'));
+  const [owned] = await db.update(socialAccounts).set({ refreshClaim: claim, refreshUntil: new Date(Date.now() + 30000) })
+    .where(and(accountVersion, eq(socialAccounts.credentials, account.credentials), isNull(socialAccounts.refreshClaim))).returning({ id: socialAccounts.id });
+  if (!owned) {
+    // The result of an interrupted token rotation is unknown. A new authorization restores a usable token safely.
+    if (account.refreshClaim && account.refreshUntil && account.refreshUntil.getTime() < Date.now()) {
+      await db.update(socialAccounts).set({
+        status: 'reauthorization_required', credentials: null, refreshClaim: null, refreshUntil: null, updatedAt: new Date(),
+      }).where(and(accountVersion, eq(socialAccounts.refreshClaim, account.refreshClaim), or(isNull(socialAccounts.refreshUntil), lt(socialAccounts.refreshUntil, new Date()))));
+      return { kind: 'reauthorize' };
+    }
+    return { kind: 'wait' };
+  }
+  const ownership = and(accountVersion, eq(socialAccounts.refreshClaim, claim));
+  try {
+    const refreshed = await adapter.refresh(client, credential);
+    if (!canUse(refreshed.scopes)) throw new ProviderError(false);
+    const encrypted = await vault.seal(JSON.stringify(refreshed), context);
+    const [saved] = await db.update(socialAccounts).set({
+      credentials: encrypted, scopes: refreshed.scopes, refreshClaim: null, refreshUntil: null, updatedAt: new Date(),
+    }).where(ownership).returning({ id: socialAccounts.id });
+    return saved ? { kind: 'ready', credential: refreshed } : { kind: 'reauthorize' };
+  } catch (error) {
+    const temporary = error instanceof ProviderError && error.temporary;
+    await db.update(socialAccounts).set({
+      status: temporary ? 'connected' : 'reauthorization_required',
+      credentials: temporary ? account.credentials : null,
+      refreshClaim: null, refreshUntil: null, updatedAt: new Date(),
+    }).where(ownership);
+    return temporary ? { kind: 'wait' } : { kind: 'reauthorize' };
+  }
+}

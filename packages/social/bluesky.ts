@@ -1,0 +1,195 @@
+import { JoseKey, NodeOAuthClient, type Fetch, type NodeSavedSession, type NodeSavedState, type OAuthClientMetadataInput } from '@atproto/oauth-client-node';
+import { and, eq, gt, isNotNull, isNull, lt, ne, sql } from 'drizzle-orm';
+import { z } from 'zod';
+import { AppError, mutableWorkspace, workspaceAccess, type Human } from '../application/identity.ts';
+import { tokenHash, type Vault } from '../auth/secrets.ts';
+import type { Database } from '../database/index.ts';
+import { auditLogs, blueskyAuthorizations, blueskySessions, socialAccounts } from '../database/schema.ts';
+import { publishEvent } from '../publishing/state.ts';
+import type { BlueskyConfig } from './bluesky-config.ts';
+import { ProviderError, rejected, type Adapter } from './provider.ts';
+
+const scope = 'repo:app.bsky.feed.post?action=create';
+const callback = '/api/v1/social/callback/bluesky';
+const protectedHosts = new Set(['bsky.social', 'public.api.bsky.app', 'api.bsky.app', 'plc.directory', 'entryway.bsky.social']);
+type WorkspaceScope = { workspaceId: string; organizationId: string; userId?: string };
+
+function hostedService(url: URL) {
+  return url.protocol === 'https:' && !url.port && !url.username && !url.password &&
+    (protectedHosts.has(url.hostname) || url.hostname.endsWith('.host.bsky.network'));
+}
+
+const hostedFetch: Fetch = (input, init) => {
+  const request = new Request(input, { ...init, redirect: 'error' });
+  if (!hostedService(new URL(request.url))) throw new ProviderError(false);
+  return fetch(request);
+};
+
+export function blueskyMetadata(config: BlueskyConfig): OAuthClientMetadataInput {
+  const origin = config.origin as `https://${string}`;
+  return {
+    client_id: origin + '/.well-known/bluesky-client.json', client_name: 'Postset', client_uri: origin,
+    redirect_uris: [`${origin}${callback}`], application_type: 'web', token_endpoint_auth_method: 'private_key_jwt',
+    token_endpoint_auth_signing_alg: 'ES256', grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'],
+    dpop_bound_access_tokens: true, jwks_uri: `${origin}/.well-known/bluesky-jwks.json`, scope: 'atproto ' + scope,
+  };
+}
+
+export function blueskyJwks(config: BlueskyConfig) {
+  const { kty, crv, alg, kid, x, y } = config.privateJwk;
+  return { keys: [{ kty, crv, alg, kid, x, y, use: 'sig' }] };
+}
+
+export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfig, send: Fetch = hostedFetch) {
+  async function client(flowId: string, context: WorkspaceScope) {
+    const owned = and(eq(blueskySessions.id, flowId), eq(blueskySessions.workspaceId, context.workspaceId),
+      eq(blueskySessions.organizationId, context.organizationId));
+    const key = await JoseKey.fromJWK(config.privateJwk);
+    return new NodeOAuthClient({
+      clientMetadata: blueskyMetadata(config), keyset: [key], fetch: send,
+      handleResolver: 'https://public.api.bsky.app',
+      requestLock: (name, action) => db.transaction(async tx => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${flowId + name}, 0))`);
+        return action();
+      }),
+      stateStore: {
+        async get(key) {
+          const digest = await tokenHash(key);
+          const [row] = await db.select().from(blueskyAuthorizations).where(and(eq(blueskyAuthorizations.digest, digest),
+            eq(blueskyAuthorizations.flowId, flowId), gt(blueskyAuthorizations.expiresAt, new Date())));
+          return row ? JSON.parse(await vault.open(row.secretState, 'bluesky:state:' + digest)) as NodeSavedState : undefined;
+        },
+        async set(key, state) {
+          if (!context.userId) throw new AppError(403, 'An administrator must initiate this connection.');
+          const digest = await tokenHash(key);
+          await db.insert(blueskyAuthorizations).values({
+            workspaceId: context.workspaceId, organizationId: context.organizationId, userId: context.userId, flowId, digest,
+            secretState: await vault.seal(JSON.stringify(state), 'bluesky:state:' + digest), expiresAt: new Date(Date.now() + 10 * 60000),
+          });
+        },
+        async del(key) {
+          await db.delete(blueskyAuthorizations).where(and(eq(blueskyAuthorizations.digest, await tokenHash(key)), eq(blueskyAuthorizations.flowId, flowId)));
+        },
+      },
+      sessionStore: {
+        async get(did) {
+          const [row] = await db.select().from(blueskySessions).where(and(owned, eq(blueskySessions.did, did)));
+          return row ? JSON.parse(await vault.open(row.encrypted, 'bluesky:session:' + flowId)) as NodeSavedSession : undefined;
+        },
+        async set(did, session) {
+          const encrypted = await vault.seal(JSON.stringify(session), 'bluesky:session:' + flowId);
+          if (!context.userId) {
+            const [saved] = await db.update(blueskySessions).set({ encrypted }).where(and(owned, eq(blueskySessions.did, did))).returning({ id: blueskySessions.id });
+            if (!saved) throw new ProviderError(false);
+          } else {
+            await db.insert(blueskySessions).values({
+              id: flowId, workspaceId: context.workspaceId, organizationId: context.organizationId, did, encrypted,
+            }).onConflictDoUpdate({ target: blueskySessions.id, set: { encrypted }, setWhere: eq(blueskySessions.did, did) });
+          }
+        },
+        async del(did) {
+          await db.delete(blueskySessions).where(and(owned, eq(blueskySessions.did, did)));
+        },
+      },
+    });
+  }
+
+  async function begin(human: Human, workspaceId: string, handle?: string) {
+    const space = await workspaceAccess(db, human, workspaceId, 'manage');
+    if (space.status !== 'active') throw new AppError(409, 'This workspace is archived.');
+    const now = new Date();
+    await db.delete(blueskyAuthorizations).where(and(eq(blueskyAuthorizations.workspaceId, workspaceId), lt(blueskyAuthorizations.expiresAt, now)));
+    await db.delete(blueskySessions).where(and(eq(blueskySessions.workspaceId, workspaceId), isNull(blueskySessions.attachedAt),
+      lt(blueskySessions.createdAt, new Date(now.getTime() - 30 * 60000))));
+    const oauth = await client(crypto.randomUUID(), { workspaceId, organizationId: space.organizationId, userId: human.id });
+    try {
+      const url = await oauth.authorize(handle || 'https://bsky.social', { scope: 'atproto ' + scope, signal: AbortSignal.timeout(15000) });
+      if (!hostedService(url)) throw new ProviderError(false);
+      return url.href;
+    } catch { throw new AppError(409, 'Bluesky could not authorize this managed account. Check the handle and try again.'); }
+  }
+
+  async function finish(human: Human, query: URLSearchParams) {
+    const state = query.get('state');
+    if (!state || state.length > 512 || !query.has('code')) throw new AppError(400, 'Invalid Bluesky callback.');
+    const [attempt] = await db.update(blueskyAuthorizations).set({ claimedAt: new Date() }).where(and(
+      eq(blueskyAuthorizations.digest, await tokenHash(state)), eq(blueskyAuthorizations.userId, human.id),
+      gt(blueskyAuthorizations.expiresAt, new Date()), isNull(blueskyAuthorizations.claimedAt),
+    )).returning();
+    if (!attempt) throw new AppError(400, 'The Bluesky authorization is expired or already used.');
+    await workspaceAccess(db, human, attempt.workspaceId, 'manage');
+    const oauth = await client(attempt.flowId, { workspaceId: attempt.workspaceId, organizationId: attempt.organizationId, userId: human.id });
+    let identity: { did: string; scopes: string[]; handle: string };
+    try {
+      const { session } = await oauth.callback(query);
+      const info = await session.getTokenInfo(false);
+      if (!session.did.startsWith('did:plc:')) throw new ProviderError(false);
+      const profile = await send('https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor=' + encodeURIComponent(session.did));
+      const data = profile.ok ? z.object({ handle: z.string().max(253) }).safeParse(await profile.json()) : undefined;
+      identity = { did: session.did, scopes: info.scope.split(' '), handle: data?.success ? data.data.handle : session.did };
+    } catch { throw new AppError(409, 'The provider could not complete the Bluesky connection.'); }
+    const credentials = await vault.seal(JSON.stringify({
+      accessToken: attempt.flowId, scopes: identity.scopes, expiresAt: Date.now() + 365 * 86400000,
+    }), `social:${attempt.workspaceId}:bluesky:${identity.did}`);
+    return db.transaction(async tx => {
+      const space = await mutableWorkspace(tx, human, attempt.workspaceId, 'manage');
+      if (space.organizationId !== attempt.organizationId || space.status !== 'active') throw new AppError(409, 'The workspace changed during authorization.');
+      const [session] = await tx.update(blueskySessions).set({ attachedAt: new Date() }).where(and(
+        eq(blueskySessions.id, attempt.flowId), eq(blueskySessions.workspaceId, space.id), eq(blueskySessions.did, identity.did),
+      )).returning({ id: blueskySessions.id });
+      if (!session) throw new AppError(409, 'The Bluesky session expired.');
+      await tx.delete(blueskySessions).where(and(eq(blueskySessions.workspaceId, space.id), eq(blueskySessions.did, identity.did),
+        ne(blueskySessions.id, session.id), isNotNull(blueskySessions.attachedAt)));
+      const fields = { label: identity.handle, username: identity.handle, scopes: identity.scopes, credentials,
+        status: 'connected' as const, updatedAt: new Date(), refreshClaim: null, refreshUntil: null };
+      const [account] = await tx.insert(socialAccounts).values({
+        provider: 'bluesky', externalId: identity.did, workspaceId: space.id, organizationId: space.organizationId, ...fields,
+      }).onConflictDoUpdate({ target: [socialAccounts.workspaceId, socialAccounts.provider, socialAccounts.externalId],
+        set: { ...fields, generation: sql`${socialAccounts.generation} + 1` } }).returning({ id: socialAccounts.id });
+      await tx.insert(auditLogs).values({ organizationId: space.organizationId, actorId: human.id, action: 'social.connected', subjectId: account.id });
+      await publishEvent(tx, { id: account.id, workspaceId: space.id, organizationId: space.organizationId }, 'account.connected', { provider: 'bluesky', accountId: account.id });
+      return { workspaceId: space.id, accountId: account.id };
+    });
+  }
+
+  const adapter: Adapter = {
+    id: 'bluesky', label: 'Bluesky', publishScope: scope,
+    authorize() { throw new AppError(400, 'Enter a Bluesky account handle first.'); },
+    async exchange() { throw new ProviderError(false); },
+    async identity() { throw new ProviderError(false); },
+    async refresh(_, credential) { return { ...credential, expiresAt: Date.now() + 365 * 86400000 }; },
+    validate(body, media, granted) {
+      if (!granted.includes(scope)) return 'Reconnect Bluesky and grant permission to create posts.';
+      if (!body.trim() || Array.from(new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(body)).length > 300 ||
+        new TextEncoder().encode(body).length > 3000) return 'Bluesky requires a post of up to 300 characters.';
+      if (media.length) return 'This Bluesky connection supports text posts.';
+      return null;
+    },
+    async prepare({ externalId, credential, body }) {
+      const [stored] = await db.select().from(blueskySessions).where(and(eq(blueskySessions.id, credential.accessToken),
+        eq(blueskySessions.did, externalId), isNotNull(blueskySessions.attachedAt)));
+      if (!stored) return { kind: 'failed', reason: 'reauthorization_required' };
+      let session;
+      try {
+        session = await (await client(stored.id, stored)).restore(stored.did);
+        const info = await session.getTokenInfo();
+        if (!info.scope.split(' ').includes(scope)) return { kind: 'failed', reason: 'reauthorization_required' };
+      } catch {
+        return { kind: 'failed', reason: 'reauthorization_required' };
+      }
+      return { async request() {
+        try {
+          const response = await session.fetchHandler('/xrpc/com.atproto.repo.createRecord', {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ repo: session.did, collection: 'app.bsky.feed.post',
+              record: { $type: 'app.bsky.feed.post', text: body, createdAt: new Date().toISOString() } }),
+          });
+          if (!response.ok) return rejected(response, true);
+          const { uri } = z.object({ uri: z.string().startsWith(`at://${session.did}/app.bsky.feed.post/`) }).parse(await response.json());
+          return { kind: 'published', externalId: uri };
+        } catch { return { kind: 'outcome_unknown' }; }
+      } };
+    },
+  };
+  return { adapter, begin, finish };
+}

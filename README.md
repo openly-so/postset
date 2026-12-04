@@ -1,0 +1,101 @@
+# Postset
+
+Postset is an open-source workspace for preparing, approving, scheduling, and publishing social posts. It includes a calendar, a Social Inbox for supported accounts, scoped API keys and remote MCP access. Each installation keeps its data, provider credentials, and media in the infrastructure you configure.
+
+## Self-host with Docker
+
+You need Docker with Compose and Node.js 22.23 or later in the Node 22 series for the setup command.
+
+```sh
+npm run setup:docker
+docker compose --profile bundled up -d --build
+docker compose exec web node --experimental-transform-types scripts/docker-entrypoint.ts maintenance bootstrap
+```
+
+Open the one-time setup link in your browser within 30 minutes. Use the same Compose project and `.env` file for upgrades and restarts. The included PostgreSQL instance has no published host port. Local media lives on a separate persistent volume. Compose also starts the publishing scheduler, WebSocket server, and private FFmpeg service.
+
+Edit `.env` to configure the public origin, email, or S3-compatible storage. For an external database, set `DATABASE_URL` first and omit `--profile bundled`. Use a database dedicated to Postset, with TLS for off-host connections and a role allowed to create and modify the application's schema. The configured database and object store must be reachable from the containers.
+
+The default proxy serves HTTP on `127.0.0.1:3000`. For HTTPS, set `APP_URL=https://your-domain.example`, `POSTSET_CADDY_ADDRESS=your-domain.example`, `POSTSET_HTTP_ADDRESS=0.0.0.0:80`, and `POSTSET_HTTPS_ADDRESS=0.0.0.0:443`. Point the domain at the host and allow inbound HTTP/HTTPS so Caddy can issue a certificate.
+
+Run `npm run setup:docker` again after switching to HTTPS to generate the installation’s Bluesky signing key. The command keeps existing secrets and backs up generated values in `.env.local`.
+
+Without SMTP, an operator can issue a one-time reset link.
+
+```sh
+docker compose exec web node --experimental-transform-types scripts/docker-entrypoint.ts maintenance reset user@example.com
+```
+
+Keep `.env` and any `.env.local` backup private. Back up PostgreSQL and the media volume or bucket, and keep a separate protected backup of `POSTSET_ENCRYPTION_KEY`. Restore the original key alongside the corresponding database. The application rejects a key that cannot decrypt the database's validation record.
+
+## Self-host on Cloudflare Workers
+
+Build the web assets with `npm run build`. Set up an HTTPS domain, a dedicated S3-compatible bucket, a TLS-enabled PostgreSQL instance reachable via Cloudflare Tunnel and a Workers VPC service, and a Hyperdrive configuration for that service. Run the migrations from an environment with private database access. The Worker uses the `HYPERDRIVE` binding to connect.
+
+Keep `APP_URL`, `POSTSET_WORKER_NAME`, `POSTSET_HYPERDRIVE_ID`, and application settings in an ignored configuration file. Generate a dedicated `AUTH_SECRET` of at least 32 characters and a base64url-encoded 32-byte `POSTSET_ENCRYPTION_KEY`. Retain both across redeployments. Use S3 keys scoped to the bucket and configure the complete group listed in [.env.example](.env.example).
+
+Authorize Wrangler in the target account. The publishing queue name is the Worker name followed by `-publish`. These commands use the default Worker name.
+
+```sh
+npx wrangler queues create postset-self-hosted-publish
+node --env-file=.env.local infra/cloudflare/configure.mjs
+node --env-file=.env.local infra/cloudflare/upload-secrets.mjs
+npx wrangler deploy --config .wrangler/postset.json
+```
+
+Wrangler may ask you to create an empty Worker when uploading secrets to a new name. The generated configuration attaches the custom domain on the deploy step. PostgreSQL operator credentials belong in the migration environment, and Cloudflare management credentials belong in the provisioning environment.
+
+Set `POSTSET_MEDIA_CONTAINERS=true` when you want the Worker to normalize oversized supported images. Wrangler uses Docker to build the media image. Compatible originals work directly with the supported providers.
+
+To enable outbound webhooks and OAuth client metadata discovery on Workers, run `apps/worker/egress.ts` on a private host accessible through a Workers VPC HTTP service. Put its service ID in `POSTSET_EGRESS_VPC_SERVICE_ID` and give the relay and Worker the same `POSTSET_EGRESS_SECRET`. The relay validates public HTTPS destinations and connects to the validated address.
+
+If Workers cannot reach your SMTP server directly, set `POSTSET_MAIL_VIA_RELAY=true` in the Worker deployment configuration. Supply the SMTP settings and HTTPS `APP_URL` to the private relay as well. You can verify SMTP authentication from the Worker through the relay without sending a message.
+
+## Social providers
+
+| Provider | Publishing | Inbox | OAuth settings |
+| --- | --- | --- | --- |
+| X | Text and up to four supported images | Public mentions and replies with authorized API access | `X_CLIENT_ID`, `X_CLIENT_SECRET` |
+| LinkedIn | Text to a member profile with Share on LinkedIn | Unavailable | `LINKEDIN_CLIENT_ID`, `LINKEDIN_CLIENT_SECRET` |
+| Facebook Pages | Text and an optional JPG or PNG on a selected Page | Public comments and replies on recent posts | `META_APP_ID`, `META_APP_SECRET`, optional `META_INBOX_PERMISSIONS` |
+| Instagram | One JPG and an optional caption on a professional account linked to a Page | Public comments and replies on recent posts | `META_APP_ID`, `META_APP_SECRET`, `META_INSTAGRAM_CONFIG_ID`, optional `META_INBOX_PERMISSIONS` |
+| Threads | Text | Public mentions and replies with advanced app access | `THREADS_APP_ID`, `THREADS_APP_SECRET`, optional `THREADS_INBOX_PERMISSIONS` |
+| Bluesky | Text on Bluesky-hosted accounts | Unavailable | HTTPS `APP_URL` and an installation-specific ES256 `BLUESKY_PRIVATE_JWK` |
+| Pinterest | One supported image on a selected board | Unavailable | `PINTEREST_APP_ID`, `PINTEREST_APP_SECRET`, optional `PINTEREST_SANDBOX` |
+| YouTube | One MP4 with title, visibility and audience | Unavailable | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, optional `YOUTUBE_PUBLIC_UPLOADS` |
+| Google Business Profile | Standard updates on a selected self-hosted location | Reviews and replies | `GOOGLE_BUSINESS_CLIENT_ID`, `GOOGLE_BUSINESS_CLIENT_SECRET` |
+| TikTok | One MP4 via Direct Post or a draft to complete in TikTok | Unavailable | `TIKTOK_CLIENT_KEY`, `TIKTOK_CLIENT_SECRET`, `TIKTOK_DIRECT_POST` or `TIKTOK_DRAFT_UPLOAD` |
+
+Register the exact OAuth redirect `<APP_URL>/api/v1/social/callback/<provider>` for each app. Connect the account in Workspace Settings. Provider scopes, account permissions, and review status determine which operations are available. For X Activity webhook delivery, register `<APP_URL>/webhooks/x` and subscribe to the authorized mention and reply events. Account-level Inbox polling can also be enabled in Settings.
+
+For TikTok, verify ownership of the HTTPS origin or the `<APP_URL>/api/provider-media/` URL prefix in TikTok for Developers. Enable the operations approved for your app. Set `TIKTOK_PUBLIC_POSTS=true` once the app passes the Direct Post audit. A signed-in person confirms each video. Drafts uploaded to TikTok show as sent to the TikTok inbox until TikTok confirms publication. Google Business Profile requires the self-hosted operator’s approved Google project and a signed-in person for updates and replies.
+
+## API, agents, and webhooks
+
+Health and OpenAPI are available at `/api/v1/health` and `/api/v1/openapi.json`. An organization administrator creates a scoped API key under Settings. Send it as a bearer token. For draft creation, an `Idempotency-Key` can be reused with the same input after a network interruption.
+
+Remote agents use Streamable HTTP at `<APP_URL>/mcp` and discover OAuth endpoints through `/.well-known/oauth-protected-resource/mcp`. Register the agent's exact callback and choose its workspace roles, accounts, and scopes. Clients may use an HTTPS client metadata document when discovery is enabled. Access tokens expire after 15 minutes. Refresh tokens rotate and revocation also ends grants to queued operations. Agent media tools return temporary transfer authorization separate from the OAuth access token.
+
+Admins can register outbound webhooks and view delivery history in Settings. Validate `Postset-Signature` against the HMAC-SHA256 of `Postset-Timestamp`, a period, and the original body bytes. Reject stale timestamps and deduplicate using `Postset-Event-Id`. Endpoint secrets appear at creation and rotation.
+
+## Develop and verify
+
+```sh
+npm ci
+npm run db:migrate
+npm run build
+npm run dev:api
+```
+
+Set `APP_URL`, `AUTH_SECRET`, `POSTSET_ENCRYPTION_KEY`, and `DATABASE_URL` in `.env.local` before running the local API. Use `npm run dev:worker` to run background jobs. The Node application serves the compiled web assets and HTTP API on the configured origin. For hot reload, use `APP_URL=http://localhost:5173 PORT=3000 npm run dev:api` in one terminal and `npm run dev` in another.
+
+```sh
+npm run lint
+npm run typecheck
+npm test
+npm run build:worker
+```
+
+Set `POSTSET_TEST_DATABASE_URL` to a disposable PostgreSQL instance for the integration test. The test role needs permission to create a temporary database. The test removes only the database it creates.
+
+Postset is licensed under the [GNU Affero General Public License](LICENSE). Manrope is distributed under the [SIL Open Font License](apps/web/public/licenses/manrope-OFL.txt).

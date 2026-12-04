@@ -1,0 +1,1 @@
+ALTER TABLE "post_targets" ADD COLUMN "youtube_options" jsonb;

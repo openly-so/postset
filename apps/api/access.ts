@@ -1,0 +1,181 @@
+import { OpenAPIHono } from '@hono/zod-openapi';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
+import { z } from 'zod';
+import { createAccessInput, scopes } from '../../packages/contracts/access.ts';
+import { draftCreate, draftUpdate } from '../../packages/contracts/posts.ts';
+import { mediaIntent } from '../../packages/contracts/media.ts';
+import { beginUpload, completeMedia, getMedia } from '../../packages/application/media.ts';
+import { mediaTransfer } from './media-transfer.ts';
+import { inboxFilters, replyInput } from '../../packages/contracts/inbox.ts';
+import { assignThread, listInbox, readThread, queueReply, resolveThread } from '../../packages/inbox/service.ts';
+import { rescheduleInput, scheduleInput } from '../../packages/contracts/publishing.ts';
+import { adminFor, AppError, listWorkspaces, type Human } from '../../packages/application/identity.ts';
+import { listCredentials, makeCredential, principalForAgentToken, requireScope, revokeCredential } from '../../packages/application/access.ts';
+import { authorizationConsent, authorizationQuery, getOAuthTokens, oauthAuthorize, tokenInput,
+  verifyClientDocument, type ClientDocumentReader } from '../../packages/application/oauth.ts';
+import { createDraft, listDrafts, updateDraft } from '../../packages/application/drafts.ts';
+import { listAccounts, type SocialServices } from '../../packages/application/social.ts';
+import { cancelScheduledPost, publicationList, reschedulePost, schedulePost } from '../../packages/publishing/schedule.ts';
+import type { Database } from '../../packages/database/index.ts';
+import type { Storage } from '../../packages/storage/index.ts';
+
+export function bearer(value?: string) {
+  const match = /^Bearer ([A-Za-z0-9_-]+)$/i.exec(value ?? '');
+  return match?.[1];
+}
+
+export function publicAccessRoutes(
+  appUrl: string, db: Database, services: SocialServices, canPublish: (human: Human) => Promise<boolean>, mode: 'self-hosted' | 'cloud',
+  clientMetadata: boolean, storage?: Storage,
+) {
+  const app = new OpenAPIHono();
+  const resource = appUrl + '/mcp';
+  const metadata = appUrl + '/.well-known/oauth-protected-resource/mcp';
+
+  app.get('/.well-known/oauth-protected-resource/mcp', context => context.json({
+    resource, authorization_servers: [appUrl], scopes_supported: scopes, bearer_methods_supported: ['header'],
+  }));
+  app.get('/.well-known/oauth-authorization-server', context => context.json({
+    issuer: appUrl, authorization_endpoint: appUrl + '/oauth/authorize', token_endpoint: appUrl + '/oauth/token',
+    response_types_supported: ['code'], grant_types_supported: ['authorization_code', 'refresh_token'],
+    token_endpoint_auth_methods_supported: ['none'], code_challenge_methods_supported: ['S256'],
+    client_id_metadata_document_supported: clientMetadata,
+    scopes_supported: scopes,
+  }));
+  app.post('/oauth/token', async context => {
+    context.header('Cache-Control', 'no-store');
+    context.header('Pragma', 'no-cache');
+    if (!context.req.header('content-type')?.toLowerCase().startsWith('application/x-www-form-urlencoded')) {
+      return context.json({ error: 'invalid_request' }, 400);
+    }
+    const raw = await context.req.text();
+    if (raw.length > 12000) return context.json({ error: 'invalid_request' }, 400);
+    const decoded = new URLSearchParams(raw);
+    if (new Set(decoded.keys()).size !== [...decoded.keys()].length) return context.json({ error: 'invalid_request' }, 400);
+    const input = tokenInput.safeParse(Object.fromEntries(decoded));
+    if (!input.success) return context.json({ error: 'invalid_request' }, 400);
+    try {
+      return context.json(await getOAuthTokens(db, input.data, resource));
+    } catch (error) {
+      if (!(error instanceof AppError)) throw error;
+      return context.json({ error: error.code, error_description: error.message }, error.status);
+    }
+  });
+
+  app.all('/mcp', async context => {
+    const origin = context.req.header('origin');
+    if (origin && origin !== appUrl) return context.json({ error: 'invalid_origin' }, 403);
+    const token = bearer(context.req.header('authorization'));
+    const agent = token ? await principalForAgentToken(db, token, resource) : null;
+    if (!agent) {
+      context.header('WWW-Authenticate', `Bearer resource_metadata="${metadata}"${token ? ', error="invalid_token"' : ''}`);
+      return context.json({ error: 'unauthorized' }, 401);
+    }
+    // Session-free Streamable HTTP keeps each request independent and grants are resolved before tool dispatch.
+    const mcp = new McpServer({ name: 'postset', version: '0.1.0' });
+    const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+    const output = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }] });
+    function tool<Input extends Record<string, z.ZodType>>(name: string, description: string, input: Input,
+      handle: (args: { [K in keyof Input]: z.infer<Input[K]> }) => Promise<unknown>) {
+      mcp.registerTool(name, { description, inputSchema: z.object(input) }, async (args: unknown) => {
+        try {
+          // Revalidate after decoding the MCP message, so a revocation between requests is immediate.
+          if (!token || !await principalForAgentToken(db, token, resource)) throw new AppError(403, 'The agent grant was revoked.');
+          return output(await handle(args as { [K in keyof Input]: z.infer<Input[K]> }));
+        } catch (error) {
+          return {
+            isError: true, ...output({
+              error: error instanceof AppError ? error.code : 'internal_error',
+              detail: error instanceof AppError ? error.message : 'Postset could not complete this tool call.',
+            }),
+          };
+        }
+      });
+    }
+    tool('postset.list_workspaces', 'List the workspaces granted to this agent', {}, async () => {
+      requireScope(agent, 'workspaces:read');
+      return { workspaces: await listWorkspaces(db, agent) };
+    });
+    tool('postset.list_social_accounts', 'List connected accounts and publishing permissions', {
+      workspaceId: z.uuid(),
+    }, args => listAccounts(db, agent, args.workspaceId, services));
+    tool('postset.get_social_capabilities', 'Inspect a social account available to this agent', {
+      workspaceId: z.uuid(), accountId: z.uuid(),
+    }, async args => {
+      const result = await listAccounts(db, agent, args.workspaceId, services);
+      const account = result.accounts.find(candidate => candidate.id === args.accountId);
+      if (!account) throw new AppError(404, 'Social account not found.', 'not_found');
+      return { account };
+    });
+    tool('postset.list_posts', 'Read visible drafts and the publication state of each destination', {
+      workspaceId: z.uuid().optional(),
+    }, async args => {
+      const [drafts, posts] = await Promise.all([listDrafts(db, agent), publicationList(db, agent, args.workspaceId)]);
+      return { drafts: args.workspaceId ? drafts.filter(draft => draft.workspaceId === args.workspaceId) : drafts, posts };
+    });
+    tool('postset.create_draft', 'Save a draft in a granted workspace', {
+      ...draftCreate.shape, idempotencyKey: z.string().regex(/^[!-~]{1,128}$/).optional(),
+    }, ({ idempotencyKey, ...args }) => createDraft(db, agent, args, idempotencyKey));
+    tool('postset.update_draft', 'Update an existing draft using its current revision', {
+      postId: z.uuid(), ...draftUpdate.shape,
+    }, ({ postId, ...args }) => updateDraft(db, agent, postId, args));
+    tool('postset.schedule_post', 'Schedule a draft or send it for the required approval', {
+      postId: z.uuid(), ...scheduleInput.shape,
+    }, async ({ postId, ...args }) => {
+      if (!await canPublish(agent)) throw new AppError(409, 'Publishing is unavailable for this organization.');
+      return schedulePost(db, agent, postId, args, services);
+    });
+    tool('postset.cancel_post', 'Cancel the remaining scheduled destinations of an accessible post', { postId: z.uuid() },
+      args => cancelScheduledPost(db, agent, args.postId));
+    tool('postset.reschedule_post', 'Change the scheduled time of an accessible post', { postId: z.uuid(), ...rescheduleInput.shape },
+      args => reschedulePost(db, agent, args.postId, args.local));
+    if (storage) {
+      tool('postset.create_media_upload', 'Create an intent and temporary authorization for a media upload', mediaIntent.shape, async args => {
+        requireScope(agent, 'media:write');
+        const asset = await beginUpload(db, agent, args);
+        return mediaTransfer(services.vault, agent, appUrl, asset.id, 'write');
+      });
+      tool('postset.complete_media_upload', 'Confirm that uploaded media is ready for use in a draft', { mediaId: z.uuid() }, async args => {
+        requireScope(agent, 'media:write');
+        return completeMedia(db, agent, args.mediaId);
+      });
+      tool('postset.get_media_link', 'Get a short-lived URL and authorization for an accessible media asset', { mediaId: z.uuid() }, async args => {
+        requireScope(agent, 'media:read');
+        const existing = await getMedia(db, storage, agent, args.mediaId);
+        await existing.stream.cancel();
+        return mediaTransfer(services.vault, agent, appUrl, args.mediaId, 'read');
+      });
+    }
+    tool('postset.list_inbox_threads', 'List Inbox conversations available to this agent', inboxFilters.shape,
+      args => listInbox(db, agent, args, mode));
+    tool('postset.read_inbox_thread', 'Read visible messages in one Inbox conversation',
+      { threadId: z.uuid() }, args => readThread(db, agent, args.threadId, mode, services.config.policy));
+    tool('postset.reply_to_inbox_thread', 'Queue a reply to an incoming Inbox message',
+      { threadId: z.uuid(), ...replyInput.shape }, ({ threadId, ...args }) => queueReply(db, agent, threadId, args, mode, services));
+    tool('postset.assign_inbox_thread', 'Assign a conversation to a workspace member', { threadId: z.uuid(), userId: z.string().max(200).nullable() },
+      async ({ threadId, userId }) => { await assignThread(db, agent, threadId, userId, mode); return { assigned: true }; });
+    tool('postset.resolve_inbox_thread', 'Mark a conversation done or reopen it', { threadId: z.uuid(), resolved: z.boolean() },
+      async ({ threadId, resolved }) => { await resolveThread(db, agent, threadId, resolved, mode); return { resolved }; });
+    await mcp.connect(transport);
+    try { return await transport.handleRequest(context.req.raw); }
+    finally { await mcp.close(); }
+  });
+  return app;
+}
+
+export function accessManager(db: Database, human: Human, readDocument?: ClientDocumentReader) {
+  return {
+    list: () => listCredentials(db, human),
+    async create(input: z.infer<typeof createAccessInput>) {
+      if (input.kind === 'agent' && input.clientId) {
+        await adminFor(db, human);
+        await verifyClientDocument(input.clientId, input.redirectUri, readDocument);
+      }
+      return makeCredential(db, human, input);
+    },
+    revoke: (id: string) => revokeCredential(db, human, id),
+    requestConsent: (input: z.infer<typeof authorizationQuery>, resource: string) => authorizationConsent(db, human, input, resource, readDocument),
+    decide: (nonce: string, approved: boolean) => oauthAuthorize(db, human, nonce, approved),
+  };
+}

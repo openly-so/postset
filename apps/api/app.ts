@@ -1,0 +1,323 @@
+import { createRoute, OpenAPIHono, z as openApiSchema } from '@hono/zod-openapi';
+import { and, desc, eq, gt, ne, sql } from 'drizzle-orm';
+import type { Context } from 'hono';
+import type { z } from 'zod';
+import type { Egress } from '../../packages/webhooks/network.ts';
+import { inboxRoutes } from './inbox.ts';
+import { blueskyConnectionRoutes, blueskyDiscovery } from './bluesky.ts';
+import { blueskyProvider } from '../../packages/social/bluesky.ts';
+import { describePublicApi, scopedSecurity } from './openapi.ts';
+import { mediaResponse, mediaTransferRoutes } from './media-transfer.ts';
+import { readProviderMedia } from '../../packages/media/provider-link.ts';
+import { incomingSocial } from './incoming-social.ts';
+import { workspaceManagement } from './workspaces.ts';
+import { webhookRoutes } from './webhooks.ts';
+import { billingRoutes, stripeWebhooks } from './billing.ts';
+import { entitlement } from '../../packages/billing/service.ts';
+import { accessManager, bearer, publicAccessRoutes } from './access.ts';
+import { createAccessInput } from '../../packages/contracts/access.ts';
+import { authorizationQuery } from '../../packages/application/oauth.ts';
+import { onlyHuman, principalForKey, requireScope } from '../../packages/application/access.ts';
+import { publicationRoutes } from './publishing.ts';
+import { adapters } from '../../packages/social/index.ts';
+import type { SocialAdapters } from '../../packages/social/provider.ts';
+import { rewriteDraft } from '../../packages/ai/index.ts';
+import { makeAuth } from '../../packages/auth/index.ts';
+import type { Vault } from '../../packages/auth/secrets.ts';
+import type { Config } from '../../packages/config/index.ts';
+import type { Database } from '../../packages/database/index.ts';
+import { sessions } from '../../packages/database/schema.ts';
+import { mediaIntent } from '../../packages/contracts/media.ts';
+import { beginUpload, completeMedia, getMedia, uploadMedia } from '../../packages/application/media.ts';
+import type { Storage } from '../../packages/storage/index.ts';
+import { draft, draftCreate, draftUpdate } from '../../packages/contracts/posts.ts';
+import { createDraft, listDrafts, updateDraft } from '../../packages/application/drafts.ts';
+import { acceptInput, id, inviteInput, onboardingInput, resetInput, workspaceInput } from '../../packages/contracts/identity.ts';
+import {
+  acceptInvitation, addWorkspace, AppError, createOrganization, inviteMember,
+  listWorkspaceMembers, listWorkspaces, organizationFor, resetFromMaintenance, revokeInvitation, setWorkspaceArchived, workspaceAccess, type Human,
+} from '../../packages/application/identity.ts';
+
+async function input<T>(context: Context, schema: z.ZodType<T>) {
+  if (!context.req.header('content-type')?.toLowerCase().startsWith('application/json')) {
+    throw new AppError(400, 'Send an application/json request');
+  }
+  const parsed = schema.safeParse(await context.req.json().catch(() => undefined));
+  if (!parsed.success) throw new AppError(400, parsed.error.issues[0]?.message ?? 'Invalid request', 'invalid_input');
+  return parsed.data;
+}
+
+export function makeApp(db: Database, config: Config, vault: Vault, storage?: Storage, social: SocialAdapters = adapters, egress?: Egress, canNormalize = false) {
+  const app = new OpenAPIHono<{ Variables: { human: Human } }>({
+    defaultHook(result, context) {
+      if (!result.success) return context.json({ error: {
+        code: 'invalid_input', message: result.error.issues[0]?.message ?? 'Invalid request',
+      } }, 400);
+    },
+  });
+  const auth = makeAuth(db, config, vault);
+  describePublicApi(app.openAPIRegistry, { media: !!storage, webhooks: !!egress });
+  const bluesky = config.bluesky && blueskyProvider(db, vault, config.bluesky);
+  const services = { adapters: bluesky ? { ...social, bluesky: bluesky.adapter } : social, config, vault, canNormalize };
+  const publishEnabled = async (human: Human) => {
+    if (!storage) return false;
+    if (config.mode === 'self-hosted') return true;
+    const membership = await organizationFor(db, human);
+    return !!membership && (await entitlement(db, membership.organizationId, config.mode, !!config.policy)).publishing;
+  };
+  app.route('/', stripeWebhooks(db, config));
+  app.route('/', incomingSocial(db, config));
+  if (config.bluesky) app.route('/', blueskyDiscovery(config.bluesky));
+  app.route('/', publicAccessRoutes(config.appUrl, db, services, publishEnabled, config.mode, !!egress?.readDocument, storage));
+  if (storage) app.route('/', mediaTransferRoutes(db, vault, storage));
+  if (storage) app.on(['GET', 'HEAD'], '/api/provider-media/:token', async context => {
+    const object = await readProviderMedia(db, vault, storage, context.req.param('token'));
+    if (!object) throw new AppError(404, 'Media unavailable.');
+    const response = mediaResponse(object);
+    response.headers.delete('Cross-Origin-Resource-Policy');
+    if (context.req.method === 'HEAD') {
+      await response.body?.cancel();
+      return new Response(null, { headers: response.headers });
+    }
+    return response;
+  });
+
+  app.onError((error, context) => {
+    if (error instanceof AppError) return context.json({ error: { code: error.code, message: error.message } }, error.status);
+    const requestId = crypto.randomUUID();
+    const cause = error.cause;
+    const code = cause && typeof cause === 'object' && 'code' in cause && typeof cause.code === 'string' && /^[A-Z0-9_]{1,48}$/.test(cause.code)
+      ? cause.code : undefined;
+    const responseStatus = 'status' in error && typeof error.status === 'number' ? error.status : undefined;
+    const upstreamCode = 'providerCode' in error && typeof error.providerCode === 'string' ? error.providerCode : undefined;
+    console.error('Request failed', { requestId, path: context.req.routePath, errorType: error.name, code, responseStatus, upstreamCode });
+    return context.json({ error: { code: 'internal_error', message: 'Unexpected server error', requestId } }, 500);
+  });
+  app.use('/api/*', async (context, next) => {
+    context.header('Cache-Control', 'no-store');
+    context.header('X-Content-Type-Options', 'nosniff');
+    context.header('Referrer-Policy', 'no-referrer');
+    await next();
+  });
+  app.on(['GET', 'POST'], '/api/auth/*', context => auth.handler(context.req.raw));
+  app.get('/api/v1/health', async context => {
+    try {
+      await db.execute(sql`select 1`);
+      return context.json({ status: 'ok' });
+    } catch {
+      return context.json({ status: 'unavailable' }, 503);
+    }
+  });
+  app.get('/api/config', context => context.json({ mode: config.mode, emailVerification: !!config.smtp,
+    rewrite: config.mode === 'self-hosted' && !!config.ai, webhookDelivery: !!egress }));
+  app.doc('/api/v1/openapi.json', {
+    openapi: '3.1.0',
+    info: { title: 'Postset API', version: '0.1.0' },
+  });
+  app.use('/api/v1/*', async (context, next) => {
+    const method = context.req.method;
+    const usingKey = bearer(context.req.header('authorization'))?.startsWith('psk_');
+    if (!usingKey && method !== 'GET' && method !== 'HEAD' && context.req.header('origin') !== config.appUrl) {
+      throw new AppError(403, 'Invalid request origin');
+    }
+    await next();
+  });
+  app.post('/api/v1/maintenance/reset', async context => {
+    if (config.mode !== 'self-hosted' || config.smtp) throw new AppError(404, 'Route unavailable');
+    const { token, password } = await input(context, resetInput);
+    await resetFromMaintenance(db, token, password);
+    return context.body(null, 204);
+  });
+  app.use('/api/v1/*', async (context, next) => {
+    const token = bearer(context.req.header('authorization'));
+    if (context.req.header('authorization')) {
+      const principal = token ? await principalForKey(db, token) : null;
+      if (!principal) throw new AppError(401, 'Invalid API key.');
+      const path = context.req.path;
+      const allowed = /^\/api\/v1\/(drafts(?:\/[0-9a-f-]+)?|publications(?:\/[0-9a-f-]+\/(?:schedule|cancel|reschedule))?|inbox(?:\/[0-9a-f-]+(?:\/(?:assignees|resolve|reply|assign))?)?|workspaces(?:\/[0-9a-f-]+\/accounts)?|media(?:\/intents|\/[0-9a-f-]+\/(?:content|complete)))$/i.test(path);
+      if (!allowed || (context.req.method !== 'GET' && /\/(?:workspaces|accounts)$/.test(path))) {
+        throw new AppError(403, 'This endpoint requires a human session.');
+      }
+      context.set('human', principal);
+      return next();
+    }
+    const session = await auth.api.getSession({ headers: context.req.raw.headers });
+    if (!session) throw new AppError(401, 'Sign in to continue');
+    if (config.smtp && !session.user.emailVerified) throw new AppError(403, 'Verify your email first');
+    context.set('human', session.user);
+    await next();
+  });
+  app.get('/api/v1/me', async context => {
+    const human = context.get('human');
+    const organization = (await organizationFor(db, human)) ?? null;
+    return context.json({ user: human, organization });
+  });
+  app.get('/api/v1/sessions', async context => {
+    const human = context.get('human');
+    onlyHuman(human);
+    const current = await auth.api.getSession({ headers: context.req.raw.headers });
+    const list = await db.select({ id: sessions.id, userAgent: sessions.userAgent, expiresAt: sessions.expiresAt,
+      updatedAt: sessions.updatedAt }).from(sessions).where(and(eq(sessions.userId, human.id), gt(sessions.expiresAt, new Date())))
+      .orderBy(desc(sessions.updatedAt)).limit(50);
+    return context.json({ sessions: list.map(item => ({ ...item, current: item.id === current?.session.id })) });
+  });
+  app.post('/api/v1/sessions/:sessionId/revoke', async context => {
+    const human = context.get('human');
+    onlyHuman(human);
+    const current = await auth.api.getSession({ headers: context.req.raw.headers });
+    if (!current) throw new AppError(401, 'Sign in to continue.');
+    const target = openApiSchema.string().min(1).max(200).safeParse(context.req.param('sessionId'));
+    if (!target.success) throw new AppError(404, 'Session not found.');
+    const [closed] = await db.delete(sessions).where(and(eq(sessions.id, target.data), eq(sessions.userId, human.id),
+      ne(sessions.id, current.session.id))).returning({ id: sessions.id });
+    if (!closed) throw new AppError(404, 'Session not found.');
+    return context.body(null, 204);
+  });
+  workspaceManagement(app, db, config.mode, input, (headers, password) => auth.api.verifyPassword({ headers, body: { password } }));
+  if (bluesky && config.bluesky) blueskyConnectionRoutes(app, config.bluesky, bluesky, input);
+  app.get('/api/v1/workspaces', async context => {
+    const subject = context.get('human');
+    requireScope(subject, 'workspaces:read');
+    return context.json({ workspaces: await listWorkspaces(db, subject) });
+  });
+  app.get('/api/v1/access', async context => context.json({ credentials: await accessManager(db, context.get('human')).list() }));
+  app.post('/api/v1/access', async context => context.json(
+    await accessManager(db, context.get('human'), egress?.readDocument).create(await input(context, createAccessInput)), 201,
+  ));
+  app.post('/api/v1/access/:id/revoke', async context => {
+    const credential = id.safeParse(context.req.param('id'));
+    if (!credential.success) throw new AppError(404, 'Credential not found.');
+    await accessManager(db, context.get('human')).revoke(credential.data);
+    return context.body(null, 204);
+  });
+  app.post('/api/v1/agents/consent', async context => context.json(
+    await accessManager(db, context.get('human'), egress?.readDocument).requestConsent(await input(context, authorizationQuery), config.appUrl + '/mcp'),
+  ));
+  app.post('/api/v1/agents/consent/decision', async context => {
+    const { nonce, approved } = await input(context, openApiSchema.object({
+      nonce: openApiSchema.string().regex(/^[A-Za-z0-9_-]{43}$/), approved: openApiSchema.boolean(),
+    }));
+    return context.json({ url: await accessManager(db, context.get('human')).decide(nonce, approved) });
+  });
+  app.post('/api/v1/onboarding', async context => {
+    onlyHuman(context.get('human'));
+    const workspace = await createOrganization(db, context.get('human'), await input(context, onboardingInput), config.mode);
+    return context.json({ workspace }, 201);
+  });
+  app.post('/api/v1/workspaces', async context => {
+    const workspace = await addWorkspace(db, context.get('human'), await input(context, workspaceInput),
+      async (tx, organizationId) => (await entitlement(tx, organizationId, config.mode)).workspaceLimit);
+    return context.json({ workspace }, 201);
+  });
+  app.get('/api/v1/workspaces/:id', async context => {
+    const workspaceId = id.safeParse(context.req.param('id'));
+    if (!workspaceId.success) throw new AppError(404, 'Workspace not found');
+    return context.json({ workspace: await workspaceAccess(db, context.get('human'), workspaceId.data) });
+  });
+  app.get('/api/v1/workspaces/:id/members', async context => {
+    const workspaceId = id.safeParse(context.req.param('id'));
+    if (!workspaceId.success) throw new AppError(404, 'Workspace not found');
+    return context.json(await listWorkspaceMembers(db, context.get('human'), workspaceId.data));
+  });
+  app.post('/api/v1/workspaces/:id/status', async context => {
+    const workspaceId = id.safeParse(context.req.param('id'));
+    if (!workspaceId.success) throw new AppError(404, 'Workspace not found');
+    const { archived } = await input(context, openApiSchema.object({ archived: openApiSchema.boolean() }));
+    return context.json({ workspace: await setWorkspaceArchived(db, context.get('human'), workspaceId.data, archived) });
+  });
+  app.post('/api/v1/workspaces/:id/invitations/:invitationId/revoke', async context => {
+    const workspaceId = id.safeParse(context.req.param('id'));
+    const invitationId = id.safeParse(context.req.param('invitationId'));
+    if (!workspaceId.success || !invitationId.success) throw new AppError(404, 'Invitation not found');
+    await revokeInvitation(db, context.get('human'), workspaceId.data, invitationId.data);
+    return context.body(null, 204);
+  });
+  if (config.mode === 'self-hosted' && config.ai) {
+    const ai = config.ai;
+    app.post('/api/v1/workspaces/:id/rewrite', async context => {
+      const workspaceId = id.safeParse(context.req.param('id'));
+      if (!workspaceId.success) throw new AppError(404, 'Workspace not found');
+      await workspaceAccess(db, context.get('human'), workspaceId.data, 'compose');
+      const { content } = await input(context, openApiSchema.object({ content: openApiSchema.string().trim().min(1).max(20000) }));
+      try {
+        return context.json({ content: await rewriteDraft(ai, content) });
+      } catch {
+        throw new AppError(503, 'The rewrite service could not complete your request.');
+      }
+    });
+  }
+  app.post('/api/v1/workspaces/:id/invitations', async context => {
+    const workspaceId = id.safeParse(context.req.param('id'));
+    if (!workspaceId.success) throw new AppError(404, 'Workspace not found');
+    const token = await inviteMember(db, context.get('human'), workspaceId.data, await input(context, inviteInput));
+    const url = new URL('/invitation', config.appUrl);
+    url.hash = `token=${token}`;
+    return context.json({ url: url.href }, 201);
+  });
+  app.post('/api/v1/invitations/accept', async context => {
+    const { token } = await input(context, acceptInput);
+    return context.json({ workspace: await acceptInvitation(db, context.get('human'), token) });
+  });
+  app.openapi(createRoute({
+    method: 'get', path: '/api/v1/drafts',
+    security: scopedSecurity,
+    responses: { 200: { description: 'Accessible drafts', content: { 'application/json': { schema: openApiSchema.object({ drafts: openApiSchema.array(draft) }) } } } },
+  }), async context => {
+    const drafts = await listDrafts(db, context.get('human'));
+    return context.json({ drafts: drafts.map(row => ({ ...row, updatedAt: row.updatedAt.toISOString() })) }, 200);
+  });
+  app.openapi(createRoute({
+    method: 'post', path: '/api/v1/drafts',
+    security: scopedSecurity,
+    request: {
+      headers: openApiSchema.object({ 'Idempotency-Key': openApiSchema.string().regex(/^[!-~]{1,128}$/).optional() }),
+      body: { required: true, content: { 'application/json': { schema: draftCreate } } },
+    },
+    responses: { 201: { description: 'Draft created', content: { 'application/json': { schema: openApiSchema.object({ draft }) } } } },
+  }), async context => {
+    const row = await createDraft(db, context.get('human'), context.req.valid('json'), context.req.valid('header')['Idempotency-Key']);
+    return context.json({ draft: row }, 201);
+  });
+  app.openapi(createRoute({
+    method: 'post', path: '/api/v1/drafts/{id}',
+    security: scopedSecurity,
+    request: { params: openApiSchema.object({ id }), body: { required: true, content: { 'application/json': { schema: draftUpdate } } } },
+    responses: { 200: { description: 'Draft updated', content: { 'application/json': { schema: openApiSchema.object({ draft }) } } } },
+  }), async context => {
+    const row = await updateDraft(db, context.get('human'), context.req.valid('param').id, context.req.valid('json'));
+    return context.json({ draft: { ...row, updatedAt: row.updatedAt.toISOString() } }, 200);
+  });
+  if (storage) {
+    app.post('/api/v1/media/intents', async context => {
+      requireScope(context.get('human'), 'media:write');
+      const item = await beginUpload(db, context.get('human'), await input(context, mediaIntent));
+      return context.json({ id: item.id, uploadUrl: `/api/v1/media/${item.id}/content` }, 201);
+    });
+    app.put('/api/v1/media/:id/content', async context => {
+      requireScope(context.get('human'), 'media:write');
+      const asset = id.safeParse(context.req.param('id'));
+      if (!asset.success) throw new AppError(404, 'Media not found');
+      await uploadMedia(db, storage, context.get('human'), asset.data, context.req.raw);
+      return context.body(null, 204);
+    });
+    app.post('/api/v1/media/:id/complete', async context => {
+      requireScope(context.get('human'), 'media:write');
+      const asset = id.safeParse(context.req.param('id'));
+      if (!asset.success) throw new AppError(404, 'Media not found');
+      return context.json(await completeMedia(db, context.get('human'), asset.data));
+    });
+    app.get('/api/v1/media/:id/content', async context => {
+      requireScope(context.get('human'), 'media:read');
+      const asset = id.safeParse(context.req.param('id'));
+      if (!asset.success) throw new AppError(404, 'Media not found');
+      const object = await getMedia(db, storage, context.get('human'), asset.data);
+      return mediaResponse(object);
+    });
+  }
+  publicationRoutes(app, db, services, publishEnabled, input);
+  billingRoutes(app, db, config, input);
+  inboxRoutes(app, db, services, config.mode, input);
+  if (egress) webhookRoutes(app, db, vault, egress, input);
+  app.all('/api/*', context => context.json({ error: { code: 'not_found', message: 'Route not found' } }, 404));
+  return app;
+}
