@@ -36,7 +36,6 @@ if (env.POSTSET_MEDIA_CONTAINERS === 'true') {
   config.containers = [{
     class_name: 'MediaContainer', scheduling_policy: 'durable_object',
     images: { base: { dockerfile: '../apps/media/Dockerfile', build_context: '../apps/media' } },
-    max_instances: 3,
   }];
 }
 if (env.POSTSET_MODE === 'cloud') config.vars.POSTSET_MODE = 'cloud';
