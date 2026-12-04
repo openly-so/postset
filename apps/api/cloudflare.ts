@@ -34,6 +34,28 @@ function errorCode(error: unknown) {
   return typeof error.code === 'string' && /^[A-Z0-9_]{2,40}$/.test(error.code) ? error.code : undefined;
 }
 
+const databaseUnavailable = new Set(['58000', '08000', '08001', '08006', '57P01', 'CONNECT_TIMEOUT', 'CONNECTION_CLOSED', 'ECONNRESET']);
+
+function causeCode(error: unknown) {
+  return errorCode(error) ?? errorCode(error instanceof Error ? error.cause : undefined);
+}
+
+async function backgroundDatabase(config: ReturnType<typeof loadConfig>) {
+  const vault = await createVault(config.encryptionKey);
+  for (let attempt = 0; ; attempt++) {
+    const connection = connect(config.databaseUrl, 3, 'worker');
+    try {
+      await validateVault(connection.db, vault);
+      return { connection, vault };
+    } catch (error) {
+      await connection.close();
+      const code = causeCode(error);
+      if (attempt || !code || !databaseUnavailable.has(code)) throw error;
+      console.warn('Postset Worker reconnecting to PostgreSQL', { code });
+    }
+  }
+}
+
 export default {
   async fetch(request: Request, env: WorkerEnv, context: WorkerContext) {
     const path = new URL(request.url).pathname;
@@ -69,10 +91,10 @@ export default {
 
   async scheduled(_event: unknown, env: WorkerEnv) {
     const config = loadConfig(env, 'worker');
-    const connection = connect(config.databaseUrl, 3, 'worker');
+    let close: (() => Promise<void>) | undefined;
     try {
-      const vault = await createVault(config.encryptionKey);
-      await validateVault(connection.db, vault);
+      const { connection, vault } = await backgroundDatabase(config);
+      close = connection.close;
       if (env.PUBLISH_QUEUE) {
         const queue = env.PUBLISH_QUEUE;
         await dispatchPublishing(connection.db, jobId => queue.send({ jobId }));
@@ -99,19 +121,15 @@ export default {
         if (!await deliverEmail(connection.db, config.smtp, vault, mail)) break;
       }
     } catch (error) {
-      console.error('Postset Worker maintenance failed', { code: errorCode(error) ?? errorCode(error instanceof Error ? error.cause : undefined) });
+      console.error('Postset Worker maintenance failed', { code: causeCode(error) });
       throw new Error('Postset Worker maintenance failed');
-    } finally {
-      await connection.close();
-    }
+    } finally { await close?.(); }
   },
 
   async queue(batch: { messages: { body: unknown; ack(): void; retry(): void }[] }, env: WorkerEnv) {
     const config = loadConfig(env, 'worker');
-    const connection = connect(config.databaseUrl, 4, 'worker');
+    const { connection, vault } = await backgroundDatabase(config);
     try {
-      const vault = await createVault(config.encryptionKey);
-      await validateVault(connection.db, vault);
       const storage = s3Storage(config.storage!);
       const social = config.bluesky ? { ...adapters, bluesky: blueskyProvider(connection.db, vault, config.bluesky).adapter } : adapters;
       for (const message of batch.messages) {
