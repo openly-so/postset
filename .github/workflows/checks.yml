@@ -26,7 +26,6 @@ jobs:
           --health-retries 10
     env:
       WRANGLER_SEND_METRICS: 'false'
-      POSTSET_TEST_DATABASE_URL: postgresql://postset:postset-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postset
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -37,5 +36,7 @@ jobs:
       - run: npm run lint
       - run: npm run typecheck
       - run: npm test
+        env:
+          POSTSET_TEST_DATABASE_URL: postgresql://postset:postset-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postset
       - run: npm run build
       - run: npm run build:worker
