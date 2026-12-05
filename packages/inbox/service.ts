@@ -9,7 +9,7 @@ import { reconcileCredits } from '../billing/usage.ts';
 import type { inboxFilters, replyInput } from '../contracts/inbox.ts';
 import type { reconcileInput } from '../contracts/publishing.ts';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
-import { auditLogs, inboxMessages, inboxReadMarks, inboxSync, inboxThreads, organizationMemberships, socialAccounts, users } from '../database/schema.ts';
+import { auditLogs, inboxMessages, inboxReadMarks, inboxSync, inboxThreads, mediaAssets, organizationMemberships, postMedia, postTargets, posts, savedReplies, socialAccounts, users, workspaces } from '../database/schema.ts';
 import { publishEvent } from '../publishing/state.ts';
 import type { InboundMessage } from '../social/provider.ts';
 
@@ -29,22 +29,44 @@ export async function listInbox(db: Database, human: Human, filter: z.infer<type
   const member = filter.workspaceId
     ? [await access(db, human, filter.workspaceId, mode, false)]
     : (await listWorkspaces(db, human)).filter(workspace => workspace.role !== 'viewer');
-  if (!member.length || !(await entitlement(db, member[0].organizationId, mode)).inbox) return { threads: [] };
+  const empty = { open: 0, mine: 0, unassigned: 0, leads: 0, done: 0, unread: 0 };
+  if (!member.length || !(await entitlement(db, member[0].organizationId, mode)).inbox) return { threads: [], counts: empty, accounts: {} };
   const clauses = member.map(item => and(eq(inboxThreads.workspaceId, item.id),
     item.accountScope === null ? undefined : inArray(inboxThreads.accountId, item.accountScope)));
+  const scope = and(eq(inboxThreads.organizationId, member[0].organizationId), or(...clauses),
+    human.delegation ? sql`${socialAccounts.provider} <> 'google_business'` : undefined);
+  const view = filter.view;
   const matches = filter.query ? `%${filter.query.replace(/[\\%_]/g, character => '\\' + character)}%` : undefined;
+  const unread = sql`(${inboxReadMarks.readAt} is null or ${inboxReadMarks.readAt} < ${inboxThreads.updatedAt})`;
   const rows = await db.select({ thread: inboxThreads, provider: socialAccounts.provider, account: socialAccounts.label, readAt: inboxReadMarks.readAt })
     .from(inboxThreads).innerJoin(socialAccounts, eq(inboxThreads.accountId, socialAccounts.id))
     .leftJoin(inboxReadMarks, and(eq(inboxReadMarks.threadId, inboxThreads.id), eq(inboxReadMarks.userId, human.id)))
-    .where(and(
-      eq(inboxThreads.organizationId, member[0].organizationId), or(...clauses),
-      human.delegation ? sql`${socialAccounts.provider} <> 'google_business'` : undefined,
+    .where(and(scope,
       filter.accountId ? eq(inboxThreads.accountId, filter.accountId) : undefined,
-      filter.status === 'open' ? isNull(inboxThreads.resolvedAt)
-        : filter.status === 'resolved' ? isNotNull(inboxThreads.resolvedAt) : undefined,
+      view === 'done' || (!view && filter.status === 'resolved') ? isNotNull(inboxThreads.resolvedAt)
+        : view || filter.status === 'open' ? isNull(inboxThreads.resolvedAt) : undefined,
+      view === 'mine' ? eq(inboxThreads.assignedTo, human.id) : view === 'unassigned' ? isNull(inboxThreads.assignedTo) : undefined,
+      view === 'leads' ? eq(inboxThreads.label, 'lead') : undefined,
       matches ? or(ilike(inboxThreads.author, matches), ilike(inboxThreads.snippet, matches)) : undefined,
     )).orderBy(filter.sort === 'oldest' ? asc(inboxThreads.updatedAt) : desc(inboxThreads.updatedAt)).limit(150);
-  return { threads: rows.map(({ thread, readAt, ...item }) => ({ ...thread, ...item, unread: !readAt || readAt < thread.updatedAt })) };
+  const tallies = await db.select({
+    accountId: inboxThreads.accountId,
+    open: sql<number>`count(*) filter (where ${inboxThreads.resolvedAt} is null)::int`,
+    mine: sql<number>`count(*) filter (where ${inboxThreads.resolvedAt} is null and ${inboxThreads.assignedTo} = ${human.id})::int`,
+    unassigned: sql<number>`count(*) filter (where ${inboxThreads.resolvedAt} is null and ${inboxThreads.assignedTo} is null)::int`,
+    leads: sql<number>`count(*) filter (where ${inboxThreads.resolvedAt} is null and ${inboxThreads.label} = 'lead')::int`,
+    done: sql<number>`count(*) filter (where ${inboxThreads.resolvedAt} is not null)::int`,
+    unread: sql<number>`count(*) filter (where ${inboxThreads.resolvedAt} is null and ${unread})::int`,
+  }).from(inboxThreads).innerJoin(socialAccounts, eq(inboxThreads.accountId, socialAccounts.id))
+    .leftJoin(inboxReadMarks, and(eq(inboxReadMarks.threadId, inboxThreads.id), eq(inboxReadMarks.userId, human.id)))
+    .where(scope).groupBy(inboxThreads.accountId);
+  const counts = { ...empty };
+  const accounts: Record<string, number> = {};
+  for (const { accountId, ...row } of tallies) {
+    for (const key of Object.keys(counts) as (keyof typeof counts)[]) counts[key] += row[key];
+    accounts[accountId] = row.unread;
+  }
+  return { threads: rows.map(({ thread, readAt, ...item }) => ({ ...thread, ...item, unread: !readAt || readAt < thread.updatedAt })), counts, accounts };
 }
 
 export async function markThreadRead(db: Database, human: Human, threadId: string, mode: Mode) {
@@ -82,8 +104,22 @@ export async function readThread(db: Database, human: Human, threadId: string, m
     .from(socialAccounts).where(eq(socialAccounts.id, thread.accountId));
   const canSend = account?.inbox && account.status === 'connected' &&
     (mode === 'self-hosted' || policy?.costs[account.provider]?.reply !== undefined);
+  const [[post], [others], [assignee]] = await Promise.all([
+    thread.postTargetId ? db.select({
+      id: posts.id, body: postTargets.body, externalId: postTargets.externalId, publishedAt: postTargets.publishedAt,
+      account: socialAccounts.label, username: socialAccounts.username, provider: socialAccounts.provider,
+    }).from(postTargets).innerJoin(posts, eq(posts.id, postTargets.postId)).innerJoin(socialAccounts, eq(socialAccounts.id, postTargets.accountId))
+      .where(and(eq(postTargets.id, thread.postTargetId), eq(postTargets.workspaceId, thread.workspaceId))) : Promise.resolve([]),
+    db.select({ total: sql<number>`count(*)::int` }).from(inboxThreads)
+      .where(and(eq(inboxThreads.workspaceId, thread.workspaceId), eq(inboxThreads.author, thread.author))),
+    thread.assignedTo ? db.select({ name: users.name }).from(users).where(eq(users.id, thread.assignedTo)) : Promise.resolve([]),
+  ]);
+  const media = post ? await db.select({ id: mediaAssets.id, mimeType: mediaAssets.mimeType }).from(postMedia)
+    .innerJoin(mediaAssets, eq(mediaAssets.id, postMedia.mediaId)).where(eq(postMedia.postId, post.id)).orderBy(postMedia.position).limit(4) : [];
   return {
-    conversation: thread, messages: rows.reverse(),
+    conversation: { ...thread, provider: account?.provider ?? null, assignee: assignee?.name ?? null, authorThreads: others?.total ?? 1 },
+    post: post ? { ...post, publishedAt: post.publishedAt?.toISOString() ?? null, media } : null,
+    messages: rows.reverse(),
     canReconcile: !human.delegation && workspace.role === 'admin',
     canReply: !!canSend && workspace.status === 'active' && !thread.resolvedAt &&
       (!human.delegation || human.delegation.scopes.includes('inbox:reply')),
@@ -138,9 +174,13 @@ export async function enableInbox(db: Database, human: Human, workspaceId: strin
 }
 
 export async function storeInbound(tx: DatabaseTransaction, account: Account, input: InboundMessage) {
+  const root = input.post ?? input.thread;
+  const [target] = account.provider === 'google_business' ? [] : await tx.select({ id: postTargets.id }).from(postTargets)
+    .where(and(eq(postTargets.accountId, account.id), eq(postTargets.externalId, root))).limit(1);
   const values = {
     accountId: account.id, workspaceId: account.workspaceId, organizationId: account.organizationId, externalId: input.thread,
     author: input.author, snippet: input.body, updatedAt: input.createdAt,
+    kind: account.provider === 'google_business' ? 'review' as const : target ? 'comment' as const : 'mention' as const, postTargetId: target?.id,
   };
   const [created] = await tx.insert(inboxThreads).values(values).onConflictDoNothing().returning();
   const thread = created ?? (await tx.select().from(inboxThreads).where(and(eq(inboxThreads.accountId, account.id), eq(inboxThreads.externalId, input.thread))))[0];
@@ -238,4 +278,54 @@ export async function assignThread(db: Database, human: Human, threadId: string,
     await tx.update(inboxThreads).set({ assignedTo: userId }).where(eq(inboxThreads.id, thread.id));
     await publishEvent(tx, thread, 'inbox.conversation.assigned', { accountId: thread.accountId });
   });
+}
+
+export async function labelThread(db: Database, human: Human, threadId: string, label: typeof inboxThreads.$inferSelect['label'], mode: Mode) {
+  requireScope(human, 'inbox:resolve');
+  await db.transaction(async tx => {
+    const { thread } = await threadAccess(tx, human, threadId, mode, false);
+    await mutableWorkspace(tx, human, thread.workspaceId, 'compose');
+    await tx.update(inboxThreads).set({ label }).where(eq(inboxThreads.id, thread.id));
+    await publishEvent(tx, thread, 'inbox.conversation.labeled', { accountId: thread.accountId });
+  });
+}
+
+export async function listSavedReplies(db: Database, human: Human, workspaceId: string, mode: Mode) {
+  requireScope(human, 'inbox:read');
+  const workspace = await access(db, human, workspaceId, mode, false);
+  return db.select({ id: savedReplies.id, title: savedReplies.title, body: savedReplies.body }).from(savedReplies)
+    .where(and(eq(savedReplies.workspaceId, workspace.id), eq(savedReplies.organizationId, workspace.organizationId))).orderBy(asc(savedReplies.title));
+}
+
+export async function saveReply(db: Database, human: Human, workspaceId: string, input: { title: string; body: string }, mode: Mode) {
+  onlyHuman(human);
+  await access(db, human, workspaceId, mode, true);
+  return db.transaction(async tx => {
+    const workspace = await mutableWorkspace(tx, human, workspaceId, 'compose');
+    const [row] = await tx.insert(savedReplies).values({ ...input, workspaceId: workspace.id, organizationId: workspace.organizationId, createdBy: human.id })
+      .returning({ id: savedReplies.id, title: savedReplies.title, body: savedReplies.body });
+    return row;
+  });
+}
+
+/** Authors remove their own saved replies; Supervisors and Admins may remove any. */
+export async function deleteSavedReply(db: Database, human: Human, workspaceId: string, replyId: string, mode: Mode) {
+  onlyHuman(human);
+  await access(db, human, workspaceId, mode, true);
+  await db.transaction(async tx => {
+    const [row] = await tx.select({ createdBy: savedReplies.createdBy }).from(savedReplies)
+      .where(and(eq(savedReplies.id, replyId), eq(savedReplies.workspaceId, workspaceId)));
+    if (!row) throw new AppError(404, 'Saved reply not found.');
+    const workspace = await mutableWorkspace(tx, human, workspaceId, row.createdBy === human.id ? 'compose' : 'approve');
+    await tx.delete(savedReplies).where(and(eq(savedReplies.id, replyId), eq(savedReplies.workspaceId, workspace.id)));
+  });
+}
+
+/** The context the reply assistant sees: our post and the latest messages, oldest first. */
+export async function threadContext(db: Database, human: Human, threadId: string, mode: Mode) {
+  requireScope(human, 'inbox:reply');
+  const { thread, workspace } = await threadAccess(db, human, threadId, mode, true);
+  const detail = await readThread(db, human, threadId, mode);
+  const [space] = await db.select({ name: workspaces.name }).from(workspaces).where(eq(workspaces.id, workspace.id));
+  return { thread, workspace: space?.name ?? '', post: detail.post?.body ?? null, provider: detail.conversation.provider, messages: detail.messages.slice(-12) };
 }

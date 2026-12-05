@@ -1,9 +1,11 @@
+import { latestPushed, listNotifications, markRead, readInput, removePushSubscriptions, savePushSubscription, subscriptionInput } from '../../packages/application/notifications.ts';
 import { createRoute, OpenAPIHono, z as openApiSchema } from '@hono/zod-openapi';
 import { and, desc, eq, gt, ne, sql } from 'drizzle-orm';
 import type { Context } from 'hono';
 import type { z } from 'zod';
 import type { Egress } from '../../packages/webhooks/network.ts';
 import { inboxRoutes } from './inbox.ts';
+import { securityRoutes } from './security.ts';
 import { blueskyConnectionRoutes, blueskyDiscovery } from './bluesky.ts';
 import { blueskyProvider } from '../../packages/social/bluesky.ts';
 import { describePublicApi, scopedSecurity } from './openapi.ts';
@@ -16,12 +18,12 @@ import { billingRoutes, stripeWebhooks } from './billing.ts';
 import { entitlement } from '../../packages/billing/service.ts';
 import { accessManager, bearer, publicAccessRoutes } from './access.ts';
 import { createAccessInput } from '../../packages/contracts/access.ts';
-import { authorizationQuery } from '../../packages/application/oauth.ts';
+import { agentRegistration, authorizationQuery } from '../../packages/application/oauth.ts';
 import { onlyHuman, principalForKey, requireScope } from '../../packages/application/access.ts';
 import { publicationRoutes } from './publishing.ts';
 import { adapters } from '../../packages/social/index.ts';
 import type { SocialAdapters } from '../../packages/social/provider.ts';
-import { rewriteDraft } from '../../packages/ai/index.ts';
+import { rewriteDraft, rewriteStyles, type RewriteStyle } from '../../packages/ai/index.ts';
 import { makeAuth } from '../../packages/auth/index.ts';
 import type { Vault } from '../../packages/auth/secrets.ts';
 import type { Config } from '../../packages/config/index.ts';
@@ -31,10 +33,12 @@ import { mediaIntent } from '../../packages/contracts/media.ts';
 import { beginUpload, completeMedia, getMedia, uploadMedia } from '../../packages/application/media.ts';
 import type { Storage } from '../../packages/storage/index.ts';
 import { draft, draftCreate, draftUpdate } from '../../packages/contracts/posts.ts';
-import { createDraft, listDrafts, updateDraft } from '../../packages/application/drafts.ts';
-import { acceptInput, id, inviteInput, onboardingInput, resetInput, workspaceInput } from '../../packages/contracts/identity.ts';
+import { createDraft, deleteDraft, listDrafts, updateDraft } from '../../packages/application/drafts.ts';
+import { acceptInput, id, inviteInput, invitesInput, memberUpdate, onboardingInput, resetInput, workspaceInput } from '../../packages/contracts/identity.ts';
+import { invitePeople, removeMember, updateMember } from '../../packages/application/members.ts';
+import { queueEmail } from '../../packages/email/index.ts';
 import {
-  acceptInvitation, addWorkspace, AppError, createOrganization, inviteMember,
+  acceptInvitation, addWorkspace, invitationPreview, AppError, createOrganization, inviteMember,
   listWorkspaceMembers, listWorkspaces, organizationFor, resetFromMaintenance, revokeInvitation, setWorkspaceArchived, workspaceAccess, type Human,
 } from '../../packages/application/identity.ts';
 
@@ -108,8 +112,8 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
       return context.json({ status: 'unavailable' }, 503);
     }
   });
-  app.get('/api/config', context => context.json({ mode: config.mode, emailVerification: !!config.smtp,
-    rewrite: config.mode === 'self-hosted' && !!config.ai, webhookDelivery: !!egress }));
+  app.get('/api/config', context => context.json({ mode: config.mode, emailVerification: !!config.smtp, google: !!config.googleLogin, legal: config.legal ?? null,
+    rewrite: config.mode === 'self-hosted' && !!config.ai, webhookDelivery: !!egress, pushKey: config.push?.publicKey ?? null }));
   app.doc('/api/v1/openapi.json', {
     openapi: '3.1.0',
     info: { title: 'Postset API', version: '0.1.0' },
@@ -157,7 +161,7 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
     onlyHuman(human);
     const current = await auth.api.getSession({ headers: context.req.raw.headers });
     const list = await db.select({ id: sessions.id, userAgent: sessions.userAgent, expiresAt: sessions.expiresAt,
-      updatedAt: sessions.updatedAt }).from(sessions).where(and(eq(sessions.userId, human.id), gt(sessions.expiresAt, new Date())))
+      updatedAt: sessions.updatedAt, location: sessions.location, ipAddress: sessions.ipAddress }).from(sessions).where(and(eq(sessions.userId, human.id), gt(sessions.expiresAt, new Date())))
       .orderBy(desc(sessions.updatedAt)).limit(50);
     return context.json({ sessions: list.map(item => ({ ...item, current: item.id === current?.session.id })) });
   });
@@ -171,6 +175,24 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
     const [closed] = await db.delete(sessions).where(and(eq(sessions.id, target.data), eq(sessions.userId, human.id),
       ne(sessions.id, current.session.id))).returning({ id: sessions.id });
     if (!closed) throw new AppError(404, 'Session not found.');
+    return context.body(null, 204);
+  });
+  securityRoutes(app, db, auth, !!config.googleLogin, input);
+  app.get('/api/v1/notifications', async context => context.json(await listNotifications(db, context.get('human'))));
+  app.get('/api/v1/notifications/latest-push', async context => context.json({ notification: await latestPushed(db, context.get('human')) }));
+  app.post('/api/v1/notifications/read', async context => {
+    const { ids } = await input(context, readInput);
+    await markRead(db, context.get('human'), ids);
+    return context.body(null, 204);
+  });
+  app.post('/api/v1/me/push-subscriptions', async context => {
+    if (!config.push) throw new AppError(503, 'Push notifications are not configured on this server.');
+    const { endpoint } = await input(context, subscriptionInput);
+    await savePushSubscription(db, context.get('human'), endpoint);
+    return context.body(null, 204);
+  });
+  app.post('/api/v1/me/push-subscriptions/remove', async context => {
+    await removePushSubscriptions(db, context.get('human'));
     return context.body(null, 204);
   });
   workspaceManagement(app, db, config.mode, input, (headers, password) => auth.api.verifyPassword({ headers, body: { password } }));
@@ -194,10 +216,10 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
     await accessManager(db, context.get('human'), egress?.readDocument).requestConsent(await input(context, authorizationQuery), config.appUrl + '/mcp'),
   ));
   app.post('/api/v1/agents/consent/decision', async context => {
-    const { nonce, approved } = await input(context, openApiSchema.object({
-      nonce: openApiSchema.string().regex(/^[A-Za-z0-9_-]{43}$/), approved: openApiSchema.boolean(),
+    const { nonce, approved, registration } = await input(context, openApiSchema.object({
+      nonce: openApiSchema.string().regex(/^[A-Za-z0-9_-]{43}$/), approved: openApiSchema.boolean(), registration: agentRegistration.optional(),
     }));
-    return context.json({ url: await accessManager(db, context.get('human')).decide(nonce, approved) });
+    return context.json({ url: await accessManager(db, context.get('human')).decide(nonce, approved, registration) });
   });
   app.post('/api/v1/onboarding', async context => {
     onlyHuman(context.get('human'));
@@ -238,9 +260,12 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
       const workspaceId = id.safeParse(context.req.param('id'));
       if (!workspaceId.success) throw new AppError(404, 'Workspace not found');
       await workspaceAccess(db, context.get('human'), workspaceId.data, 'compose');
-      const { content } = await input(context, openApiSchema.object({ content: openApiSchema.string().trim().min(1).max(20000) }));
+      const { content, style } = await input(context, openApiSchema.object({
+        content: openApiSchema.string().trim().min(1).max(20000),
+        style: openApiSchema.enum(Object.keys(rewriteStyles) as [RewriteStyle, ...RewriteStyle[]]).default('clarity'),
+      }));
       try {
-        return context.json({ content: await rewriteDraft(ai, content) });
+        return context.json({ content: await rewriteDraft(ai, content, fetch, style) });
       } catch {
         throw new AppError(503, 'The rewrite service could not complete your request.');
       }
@@ -253,6 +278,42 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
     const url = new URL('/invitation', config.appUrl);
     url.hash = `token=${token}`;
     return context.json({ url: url.href }, 201);
+  });
+  app.post('/api/v1/workspaces/:id/invitations/batch', async context => {
+    const workspaceId = id.safeParse(context.req.param('id'));
+    if (!workspaceId.success) throw new AppError(404, 'Workspace not found');
+    const body = await input(context, invitesInput);
+    const result = await invitePeople(db, context.get('human'), workspaceId.data, body);
+    const links = result.invited.map(person => {
+      const url = new URL('/invitation', config.appUrl);
+      url.hash = `token=${person.token}`;
+      return { email: person.email, name: person.name, url: url.href };
+    });
+    const emailed = body.send && !!config.smtp;
+    if (emailed) {
+      for (const link of links) {
+        await queueEmail(db, vault, link.email, 'invite', JSON.stringify({ url: link.url, inviter: result.inviter, workspace: result.workspace, role: body.role, name: link.name }), 24 * 60);
+      }
+    }
+    return context.json({ invitations: links, emailed }, 201);
+  });
+  app.post('/api/v1/workspaces/:id/members/:userId', async context => {
+    const workspaceId = id.safeParse(context.req.param('id'));
+    const userId = openApiSchema.string().min(1).max(200).safeParse(context.req.param('userId'));
+    if (!workspaceId.success || !userId.success) throw new AppError(404, 'Member not found');
+    await updateMember(db, context.get('human'), workspaceId.data, userId.data, await input(context, memberUpdate));
+    return context.body(null, 204);
+  });
+  app.post('/api/v1/workspaces/:id/members/:userId/remove', async context => {
+    const workspaceId = id.safeParse(context.req.param('id'));
+    const userId = openApiSchema.string().min(1).max(200).safeParse(context.req.param('userId'));
+    if (!workspaceId.success || !userId.success) throw new AppError(404, 'Member not found');
+    await removeMember(db, context.get('human'), workspaceId.data, userId.data);
+    return context.body(null, 204);
+  });
+  app.post('/api/v1/invitations/preview', async context => {
+    const { token } = await input(context, acceptInput);
+    return context.json({ invitation: await invitationPreview(db, context.get('human'), token) });
   });
   app.post('/api/v1/invitations/accept', async context => {
     const { token } = await input(context, acceptInput);
@@ -287,6 +348,12 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
     const row = await updateDraft(db, context.get('human'), context.req.valid('param').id, context.req.valid('json'));
     return context.json({ draft: { ...row, updatedAt: row.updatedAt.toISOString() } }, 200);
   });
+  app.post('/api/v1/drafts/:id/delete', async context => {
+    const draftId = id.safeParse(context.req.param('id'));
+    if (!draftId.success) throw new AppError(404, 'Draft not found');
+    await deleteDraft(db, context.get('human'), draftId.data);
+    return context.body(null, 204);
+  });
   if (storage) {
     app.post('/api/v1/media/intents', async context => {
       requireScope(context.get('human'), 'media:write');
@@ -316,7 +383,7 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
   }
   publicationRoutes(app, db, services, publishEnabled, input);
   billingRoutes(app, db, config, input);
-  inboxRoutes(app, db, services, config.mode, input);
+  inboxRoutes(app, db, services, config.mode, input, config.mode === 'self-hosted' ? config.ai : undefined);
   if (egress) webhookRoutes(app, db, vault, egress, input);
   app.all('/api/*', context => context.json({ error: { code: 'not_found', message: 'Route not found' } }, 404));
   return app;

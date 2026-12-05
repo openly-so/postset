@@ -20,6 +20,8 @@ The default proxy serves HTTP on `127.0.0.1:3000`. For HTTPS, set `APP_URL=https
 
 Run `npm run setup:docker` again after switching to HTTPS to generate the installation’s Bluesky signing key. The command keeps existing secrets and backs up generated values in `.env.local`.
 
+People sign in with a passkey, Google or a 6-digit code sent by email. Email codes need SMTP; without it, sign-in falls back to a password. To offer Google sign-in, create an OAuth client, register `<APP_URL>/api/auth/callback/google`, and set `GOOGLE_LOGIN_CLIENT_ID` and `GOOGLE_LOGIN_CLIENT_SECRET`. Set `POSTSET_TERMS_URL` and `POSTSET_PRIVACY_URL` to show your terms on the sign-up page.
+
 Without SMTP, an operator can issue a one-time reset link.
 
 ```sh

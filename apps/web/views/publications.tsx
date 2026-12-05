@@ -1,14 +1,16 @@
-import { CheckCircle2 } from 'lucide-react';
 import { useState } from 'react';
-import { request } from '../client.ts';
+import { request, type Workspace } from '../client.ts';
+import { ApprovalsPage } from './approvals.tsx';
 import { Network } from './social.tsx';
 import { ReconcileForm } from './reconcile.tsx';
 import type { PostStatus, TargetStatus } from '../../../packages/contracts/publishing.ts';
+import type { Review } from './composer.tsx';
 
 export type Publication = {
   id: string; workspaceId: string; workspaceName: string; timezone: string;
-  body: string; status: PostStatus; scheduledAt: string; canReview: boolean; canManage: boolean; canReconcile: boolean; canReschedule: boolean;
-  targets: { id: string; accountId: string; label: string; provider: string; body: string; status: TargetStatus; externalId: string | null; failure: string | null }[];
+  body: string; status: PostStatus; scheduledAt: string; campaignId: string | null; canReview: boolean; canManage: boolean; canReconcile: boolean; canReschedule: boolean;
+  author: { id: string; name: string; agent: string | null }; submittedAt: string; review: Review | null; media: { id: string; mimeType: string }[];
+  targets: { id: string; accountId: string; label: string; username: string | null; provider: string; body: string; status: TargetStatus; externalId: string | null; failure: string | null }[];
 };
 
 const failureLabels: Record<string, string> = {
@@ -94,17 +96,6 @@ export function PublicationDetail({ post, onChange }: { post: Publication; onCha
   </div>;
 }
 
-export function Approvals({ posts, select }: { posts: Publication[]; select: (post: Publication) => void }) {
-  const [query, setQuery] = useState('');
-  const pending = posts.filter(post => post.status === 'pending_approval' && post.canReview);
-  return <>
-    <header className="workspace-header"><h1>Approvals</h1></header>
-    <div className="dashboard-body">
-      <section className="panel fields"><label className="field">Search pending posts<input value={query} onChange={event => setQuery(event.target.value)} /></label>
-        {pending.filter(post => post.body.toLowerCase().includes(query.toLowerCase())).map(post =>
-          <PublicationItem key={post.id} post={post} chosen={() => select(post)} />)}
-        {!pending.length && <div className="empty-box"><CheckCircle2 size={22} /><p>No posts are waiting for your review.</p></div>}
-      </section>
-    </div>
-  </>;
+export function Approvals({ workspace, posts, changed, hour12 }: { workspace: Workspace; posts: Publication[]; changed: () => void; hour12: boolean }) {
+  return <ApprovalsPage workspace={workspace} posts={posts} changed={changed} hour12={hour12} />;
 }

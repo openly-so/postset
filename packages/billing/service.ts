@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { AppError, adminFor, type Human } from '../application/identity.ts';
 import { type Interval, type Plan, plans } from '../contracts/billing.ts';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
-import { billingCustomers, billingSubscriptions, creditBuckets, creditLedger, planPrices, stripeEvents } from '../database/schema.ts';
+import { billingCustomers, billingSubscriptions, creditBuckets, creditLedger, planPrices, stripeEvents, workspaces } from '../database/schema.ts';
 import type { StripeConfig } from './config.ts';
 import { stripeClient, type Stripe } from './stripe.ts';
 
@@ -155,6 +155,24 @@ export async function accrueMonthlyCredits(db: Database, organizationId: string)
   });
 }
 
+/** Mirrors one Stripe subscription into Postset. Returns nothing when its price isn't in the catalog. */
+async function storeSubscription(tx: DatabaseTransaction, organizationId: string, actual: Subscription) {
+  const item = actual.items.data[0];
+  const [price] = await tx.select().from(planPrices).where(eq(planPrices.stripePriceId, item.price.id));
+  if (!price) return undefined;
+  const fields = {
+    stripePriceId: price.stripePriceId, status: actual.status, updatedAt: new Date(),
+    startsAt: new Date(item.current_period_start * 1000), endsAt: new Date(item.current_period_end * 1000),
+    trialStart: actual.trial_start ? new Date(actual.trial_start * 1000) : null,
+    trialEnd: actual.trial_end ? new Date(actual.trial_end * 1000) : null, cancelAtPeriodEnd: actual.cancel_at_period_end,
+  };
+  const [subscription] = await tx.insert(billingSubscriptions).values({ id: actual.id, organizationId, ...fields })
+    .onConflictDoUpdate({ target: billingSubscriptions.id, set: fields, setWhere: eq(billingSubscriptions.organizationId, organizationId) })
+    .returning();
+  if (!subscription) throw new AppError(409, 'Stripe subscription organization mismatch.');
+  return { subscription, price };
+}
+
 export async function applyStripeEvent(db: Database, payload: unknown, billing: Billing) {
   const event = eventSchema.parse(payload);
   if (event.livemode !== billing.config.livemode) return;
@@ -174,19 +192,9 @@ export async function applyStripeEvent(db: Database, payload: unknown, billing: 
     await registerCatalog(tx, billing.config);
     const actual: Subscription = await billing.stripe.subscription(suppliedId);
     if (actual.customer !== customer) throw new AppError(400, 'Stripe customer mismatch.');
-    const item = actual.items.data[0];
-    const [price] = await tx.select().from(planPrices).where(eq(planPrices.stripePriceId, item.price.id));
-    if (!price) return;
-    const fields = {
-      stripePriceId: price.stripePriceId, status: actual.status, updatedAt: new Date(),
-      startsAt: new Date(item.current_period_start * 1000), endsAt: new Date(item.current_period_end * 1000),
-      trialStart: actual.trial_start ? new Date(actual.trial_start * 1000) : null,
-      trialEnd: actual.trial_end ? new Date(actual.trial_end * 1000) : null, cancelAtPeriodEnd: actual.cancel_at_period_end,
-    };
-    const [subscription] = await tx.insert(billingSubscriptions).values({ id: actual.id, organizationId: owner.organizationId, ...fields })
-      .onConflictDoUpdate({ target: billingSubscriptions.id, set: fields, setWhere: eq(billingSubscriptions.organizationId, owner.organizationId) })
-      .returning();
-    if (!subscription) throw new AppError(409, 'Stripe subscription organization mismatch.');
+    const stored = await storeSubscription(tx, owner.organizationId, actual);
+    if (!stored) return;
+    const { subscription, price } = stored;
     if (event.type === 'checkout.session.completed' && owner.checkoutId === event.data.object.id) {
       await tx.update(billingCustomers).set({ checkoutId: null, checkoutAt: null, checkoutPlan: null, checkoutInterval: null })
         .where(eq(billingCustomers.organizationId, owner.organizationId));
@@ -197,4 +205,113 @@ export async function applyStripeEvent(db: Database, payload: unknown, billing: 
 
 export function billingService(config: StripeConfig, appUrl: string): Billing {
   return { config, appUrl, stripe: stripeClient(config) };
+}
+
+async function activeWorkspaces(db: Store, organizationId: string) {
+  const [row] = await db.select({ total: sql<number>`count(*)::int` }).from(workspaces)
+    .where(and(eq(workspaces.organizationId, organizationId), eq(workspaces.status, 'active')));
+  return row?.total ?? 0;
+}
+
+async function customerId(db: Store, organizationId: string) {
+  const [row] = await db.select({ id: billingCustomers.stripeCustomerId }).from(billingCustomers).where(eq(billingCustomers.organizationId, organizationId));
+  return row?.id ?? null;
+}
+
+/**
+ * Everything the Billing page shows: plan, period, usage against limits, and the card and invoices Stripe holds.
+ * Card and invoices are read from Stripe on each visit; if Stripe is unreachable the page still shows Postset's own data.
+ */
+export async function billingDetails(db: Database, human: Human, billing?: Billing) {
+  const admin = await adminFor(db, human);
+  const state = await billingState(db, human);
+  const now = new Date();
+  const [granted] = await db.select({ amount: sql<number>`coalesce(sum(${creditBuckets.granted}), 0)::integer` }).from(creditBuckets).where(and(
+    eq(creditBuckets.organizationId, admin.organizationId), lte(creditBuckets.startsAt, now), gt(creditBuckets.expiresAt, now)));
+  const record = await currentSubscription(db, admin.organizationId);
+  const used = await activeWorkspaces(db, admin.organizationId);
+  const customer = await customerId(db, admin.organizationId);
+  let account: { email: string | null; card: { brand: string; last4: string; expMonth: number; expYear: number } | null } | null = null;
+  let invoices: { id: string; number: string | null; date: string; amount: number; currency: string; status: string | null; plan: Plan | null; interval: Interval | null; pdf: string | null; url: string | null }[] = [];
+  let stripeUnavailable = false;
+  if (billing && customer) {
+    try {
+      const [details, list, prices] = await Promise.all([billing.stripe.account(customer), billing.stripe.invoices(customer), db.select().from(planPrices)]);
+      const card = details.invoice_settings.default_payment_method?.card;
+      account = { email: details.email, card: card ? { brand: card.brand, last4: card.last4, expMonth: card.exp_month, expYear: card.exp_year } : null };
+      invoices = list.data.filter(invoice => invoice.status !== 'draft').map(invoice => {
+        const priceId = invoice.lines?.data[0]?.pricing?.price_details?.price;
+        const price = prices.find(item => item.stripePriceId === priceId);
+        return {
+          id: invoice.id, number: invoice.number, date: new Date(invoice.created * 1000).toISOString(), amount: invoice.total, currency: invoice.currency,
+          status: invoice.status, plan: price?.plan ?? null, interval: price?.interval ?? null, pdf: invoice.invoice_pdf ?? null, url: invoice.hosted_invoice_url ?? null,
+        };
+      });
+    } catch { stripeUnavailable = true; }
+  }
+  const plan = record ? plans[record.price.plan] : undefined;
+  return {
+    ...state,
+    subscription: record ? {
+      ...state.subscription!, startsAt: record.subscription.startsAt, trialStart: record.subscription.trialStart,
+      cancelAtPeriodEnd: record.subscription.cancelAtPeriodEnd, amount: record.price.amount,
+    } : null,
+    usage: { credits: { available: state.credits, granted: granted?.amount ?? 0 }, workspaces: { used, limit: plan ? plan.workspaces : 1 }, inbox: plan?.inbox ?? false },
+    account, invoices, stripeUnavailable, customer: !!customer,
+  };
+}
+
+async function liveSubscription(db: Database, human: Human) {
+  const admin = await adminFor(db, human);
+  const record = await currentSubscription(db, admin.organizationId);
+  if (!record) throw new AppError(409, 'Choose a plan first.');
+  return { admin, record };
+}
+
+/**
+ * Moves the subscription to another plan or billing period. Stripe prorates the difference on the next invoice;
+ * a trial keeps its end date. Moving to a plan with fewer workspaces than are in use is refused.
+ */
+export async function changePlan(db: Database, human: Human, plan: Plan, interval: Interval, billing: Billing) {
+  const { admin, record } = await liveSubscription(db, human);
+  if (record.price.plan === plan && record.price.interval === interval) throw new AppError(409, 'You’re already on this plan.');
+  const limit = plans[plan].workspaces;
+  const used = await activeWorkspaces(db, admin.organizationId);
+  if (limit !== null && used > limit) {
+    throw new AppError(409, `${plans[plan].title} includes ${limit} workspaces and you have ${used}. Archive ${used - limit} first.`);
+  }
+  await db.transaction(tx => registerCatalog(tx, billing.config));
+  const current = await billing.stripe.subscription(record.subscription.id);
+  const item = current.items.data[0];
+  if (!item?.id) throw new AppError(409, 'Stripe returned an unexpected subscription.');
+  const actual = await billing.stripe.updateSubscription(record.subscription.id, {
+    'items[0][id]': item.id, 'items[0][price]': billing.config.prices[plan][interval], proration_behavior: 'create_prorations',
+    cancel_at_period_end: 'false',
+  }, `postset:plan:${record.subscription.id}:${plan}:${interval}:${Math.floor(Date.now() / 60000)}`);
+  await db.transaction(async tx => {
+    const stored = await storeSubscription(tx, admin.organizationId, actual);
+    if (stored) await grantCredits(tx, admin.organizationId, stored.subscription, stored.price, new Date());
+  });
+}
+
+/** Cancels at the end of the current period (or trial), or undoes that before it happens. */
+export async function setCancellation(db: Database, human: Human, cancel: boolean, billing: Billing) {
+  const { admin, record } = await liveSubscription(db, human);
+  const actual = await billing.stripe.updateSubscription(record.subscription.id, { cancel_at_period_end: String(cancel) },
+    `postset:cancel:${record.subscription.id}:${cancel}:${Math.floor(Date.now() / 60000)}`);
+  await db.transaction(tx => storeSubscription(tx, admin.organizationId, actual));
+}
+
+export async function setBillingEmail(db: Database, human: Human, email: string, billing: Billing) {
+  const admin = await adminFor(db, human);
+  const customer = await customerId(db, admin.organizationId);
+  if (!customer) throw new AppError(409, 'Choose a plan first.');
+  await billing.stripe.setEmail(customer, email);
+}
+
+export async function paymentMethodPortal(db: Database, human: Human, billing: Billing) {
+  const admin = await adminFor(db, human);
+  const customer = await customerId(db, admin.organizationId);
+  if (!customer) throw new AppError(409, 'Choose a plan first.');
+  return billing.stripe.portal(customer, billing.appUrl, 'payment_method_update');
 }

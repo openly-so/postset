@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { rewriteDraft } from '../packages/ai/index.ts';
+import { rewriteDraft, suggestReply } from '../packages/ai/index.ts';
 
 const config = {
   AI_BASE_URL: 'https://gateway.example.test/v1',
@@ -30,4 +30,26 @@ test('authorization failures never retry with the backup model', async () => {
     return new Response(null, { status: 401 });
   }));
   assert.equal(calls, 1);
+});
+
+const conversation = {
+  workspace: 'Acme Studio', provider: 'x', post: '40% off today only.', style: 'draft' as const,
+  messages: [{ direction: 'inbound' as const, author: 'maya', text: 'Does the 40% apply to annual plans?' }],
+};
+
+test('a suggested reply returns the drafted text and the label of the latest message', async () => {
+  let prompt = '';
+  const result = await suggestReply(config, conversation, async (_url, request) => {
+    prompt = JSON.parse(String(request?.body)).messages[1].content;
+    return Response.json({ choices: [{ message: { content: 'Sure!\n{"reply": "Yes, annual plans too.", "label": "question"}' } }] });
+  });
+  assert.deepEqual(result, { reply: 'Yes, annual plans too.', label: 'question' });
+  assert.match(prompt, /Our post:\n40% off today only\./);
+  assert.match(prompt, /maya: Does the 40% apply/);
+});
+
+test('a suggestion that is not JSON is used as the reply without a label', async () => {
+  const result = await suggestReply(config, { ...conversation, style: 'shorter', text: 'Yes it does apply.' },
+    async () => Response.json({ choices: [{ message: { content: 'Yes, it applies.' } }] }));
+  assert.deepEqual(result, { reply: 'Yes, it applies.', label: null });
 });

@@ -1,5 +1,7 @@
+import { setPushKey } from './push.ts';
 import '@fontsource-variable/manrope';
 import './style.css';
+import './app.css';
 import { StrictMode, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { request, RequestError, type Identity, type PublicConfig } from './client.ts';
@@ -35,7 +37,7 @@ function App() {
         throw reason;
       }),
     ]).then(([settings, human]) => {
-      if (current) { setConfig(settings); setIdentity(human); setError(''); }
+      if (current) { setPushKey(settings.pushKey ?? null); setConfig(settings); setIdentity(human); setError(''); }
     }).catch(reason => { if (current) setError(reason.message); });
     return () => { current = false; };
   }, [revision]);
@@ -55,7 +57,7 @@ function App() {
       setRevision(value => value + 1);
     }} />;
   }
-  return <Dashboard identity={identity} rewrite={config.rewrite} cloud={config.mode === 'cloud'} webhookDelivery={config.webhookDelivery} />;
+  return <Dashboard identity={identity} rewrite={config.rewrite} cloud={config.mode === 'cloud'} webhookDelivery={config.webhookDelivery} email={config.emailVerification} />;
 }
 
 createRoot(document.getElementById('root')!).render(<StrictMode><App /></StrictMode>);

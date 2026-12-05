@@ -33,7 +33,7 @@ function xInbox(send: typeof fetch): InboxAdapter {
       const usernames = new Map(items.includes?.users.map(user => [user.id, `@${user.username}`]));
       return {
         messages: items.data.filter(post => post.author_id !== externalId).map(post => ({
-          id: post.id, thread: post.conversation_id, body: post.text, createdAt: new Date(post.created_at),
+          id: post.id, thread: post.conversation_id, post: post.conversation_id, body: post.text, createdAt: new Date(post.created_at),
           author: usernames.get(post.author_id) ?? 'X user',
         })),
         next: items.meta?.next_token, newest: items.meta?.newest_id,

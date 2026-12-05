@@ -1,3 +1,4 @@
+import { notifyReconnect } from '../application/notifications.ts';
 import { and, asc, eq, inArray, isNotNull, lte, sql } from 'drizzle-orm';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
 import { posts, postTargets, publishAttempts, scheduledJobs, socialAccounts, users, workspaces } from '../database/schema.ts';
@@ -107,6 +108,7 @@ async function finish(tx: DatabaseTransaction, locked: Locked, result: Result, n
       eq(socialAccounts.id, target.accountId), eq(socialAccounts.generation, target.accountGeneration),
       eq(socialAccounts.status, 'connected'),
     ));
+    await notifyReconnect(tx, target.accountId);
   }
   const aggregate = await syncPostState(tx, post);
   await publishEvent(tx, post, 'post.target.changed', { targetId: target.id, accountId: target.accountId, status, failure });

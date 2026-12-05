@@ -82,6 +82,11 @@ export function loadConfig(raw: Record<string, unknown>, runtime: Runtime) {
   const storage = runtime === 'worker' || storageKeys.some(key => env[key])
     ? parse(storageSchema, env, 'S3') : undefined;
   const smtp = loadSmtp(env, mode === 'cloud');
+  const vapidKey = z.string().regex(/^[A-Za-z0-9_-]+$/);
+  const push = env.POSTSET_VAPID_PUBLIC_KEY || env.POSTSET_VAPID_PRIVATE_KEY ? {
+    publicKey: parse(vapidKey.length(87), env.POSTSET_VAPID_PUBLIC_KEY, 'POSTSET_VAPID_PUBLIC_KEY'),
+    privateKey: parse(vapidKey.length(43), env.POSTSET_VAPID_PRIVATE_KEY, 'POSTSET_VAPID_PRIVATE_KEY'),
+  } : undefined;
   const ai = Object.keys(aiSchema.shape).some(key => env[key]) ? parse(aiSchema, env, 'AI') : undefined;
   const social = Object.fromEntries(Object.entries(providers).flatMap(([provider, [id, key]]) => {
     if (provider === 'google_business' && mode === 'cloud') return [];
@@ -105,11 +110,17 @@ export function loadConfig(raw: Record<string, unknown>, runtime: Runtime) {
     }]];
   }));
 
+  const googleLogin = env.GOOGLE_LOGIN_CLIENT_ID || env.GOOGLE_LOGIN_CLIENT_SECRET ? {
+    clientId: parse(setting, env.GOOGLE_LOGIN_CLIENT_ID, 'GOOGLE_LOGIN_CLIENT_ID'),
+    clientSecret: parse(setting, env.GOOGLE_LOGIN_CLIENT_SECRET, 'GOOGLE_LOGIN_CLIENT_SECRET'),
+  } : undefined;
+  const legal = env.POSTSET_TERMS_URL && env.POSTSET_PRIVACY_URL
+    ? { terms: parse(url, env.POSTSET_TERMS_URL, 'POSTSET_TERMS_URL'), privacy: parse(url, env.POSTSET_PRIVACY_URL, 'POSTSET_PRIVACY_URL') } : undefined;
   const bluesky = blueskyConfig(env.BLUESKY_PRIVATE_JWK, new URL(appUrl).origin);
   if (bluesky) social.bluesky = { id: bluesky.origin + '/.well-known/bluesky-client.json', secret: String(env.BLUESKY_PRIVATE_JWK) };
   return {
     runtime, mode, billing: loadStripeConfig(env, mode), policy: loadCreditPolicy(env.POSTSET_CREDIT_POLICY, mode),
-    appUrl: new URL(appUrl).origin, authSecret, databaseUrl, storage, smtp, ai, social, bluesky,
+    appUrl: new URL(appUrl).origin, authSecret, databaseUrl, storage, smtp, push, ai, social, bluesky, googleLogin, legal,
     tregToken: mode === 'self-hosted' ? env.TREG_TOKEN as string | undefined : undefined,
     encryptionKey: env.POSTSET_ENCRYPTION_KEY as string | undefined,
   };

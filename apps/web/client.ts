@@ -2,6 +2,7 @@ export type Workspace = {
   id: string;
   name: string;
   timezone: string;
+  image?: string | null;
   status: 'active' | 'archived' | 'trashed';
   role: 'admin' | 'supervisor' | 'editor' | 'viewer';
   requiresApproval: boolean;
@@ -30,4 +31,4 @@ export async function request<T>(path: string, body?: unknown): Promise<T> {
   return result as T;
 }
 
-export type PublicConfig = { mode: 'cloud' | 'self-hosted'; emailVerification: boolean; rewrite: boolean; webhookDelivery: boolean };
+export type PublicConfig = { mode: 'cloud' | 'self-hosted'; emailVerification: boolean; google: boolean; legal: { terms: string; privacy: string } | null; rewrite: boolean; webhookDelivery: boolean; pushKey?: string | null };

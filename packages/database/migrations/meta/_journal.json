@@ -134,6 +134,97 @@
       "when": 1796417188107,
       "tag": "0018_tiktok_options",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1796430108912,
+      "tag": "0019_user_preferences",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1796430295098,
+      "tag": "0020_campaigns",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1796430489062,
+      "tag": "0021_planned_drafts",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1796430758165,
+      "tag": "0022_analytics",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1796432218267,
+      "tag": "0023_passkeys",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1796432502207,
+      "tag": "0024_workspace_image",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1796436274355,
+      "tag": "0025_inbox_triage",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1796437653148,
+      "tag": "0026_security",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1796438312067,
+      "tag": "0027_credential_usage",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1796438538716,
+      "tag": "0028_agent_registration",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1796439359219,
+      "tag": "0029_invitation_access",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1796440917363,
+      "tag": "0030_account_metrics_checked",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "7",
+      "when": 1796441085330,
+      "tag": "0031_notifications",
+      "breakpoints": true
     }
   ]
 }

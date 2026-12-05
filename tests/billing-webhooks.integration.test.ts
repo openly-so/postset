@@ -4,7 +4,7 @@ import { eq } from 'drizzle-orm';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import postgres from 'postgres';
 import { createVault, randomToken } from '../packages/auth/secrets.ts';
-import { billingService, applyStripeEvent, billingState, entitlement, startCheckout } from '../packages/billing/service.ts';
+import { billingService, applyStripeEvent, billingDetails, billingState, changePlan, entitlement, setCancellation, startCheckout } from '../packages/billing/service.ts';
 import { verifyStripeSignature } from '../packages/billing/stripe.ts';
 import { reconcileCredits, reserveCredits, settleCredits } from '../packages/billing/usage.ts';
 import { connect } from '../packages/database/index.ts';
@@ -43,6 +43,8 @@ test('Stripe sandbox fixture grants a trial exactly once and outbox delivery is 
     assert.deepEqual(await entitlement(db, organization.id, 'cloud'), { publishing: false, inbox: false, workspaceLimit: 1 });
     const now = Math.floor(Date.now() / 1000);
     let status = 'trialing';
+    let price = 'price_pm';
+    let cancelling = false;
     let checkouts = 0;
     const billing = {
       ...billingService(config, 'https://postset.fixture.invalid'),
@@ -54,10 +56,23 @@ test('Stripe sandbox fixture grants a trial exactly once and outbox delivery is 
         async subscription() {
           return {
             id: 'sub_fixture', customer: 'cus_fixture', livemode: false as const, status,
-            trial_start: now - 60, trial_end: now + 604800, cancel_at_period_end: false,
-            items: { data: [{ current_period_start: now - 60, current_period_end: now + 604800, price: { id: 'price_pm' } }] },
+            trial_start: now - 60, trial_end: now + 604800, cancel_at_period_end: cancelling,
+            items: { data: [{ id: 'si_fixture', current_period_start: now - 60, current_period_end: now + 604800, price: { id: price } }] },
           };
         },
+        async updateSubscription(_: string, fields: Record<string, string>) {
+          if (fields['items[0][price]']) price = fields['items[0][price]'];
+          cancelling = fields.cancel_at_period_end === 'true';
+          return billing.stripe.subscription();
+        },
+        async account() {
+          return { email: 'billing@fixture.invalid', invoice_settings: { default_payment_method: { card: { brand: 'visa', last4: '4242', exp_month: 8, exp_year: 2028 } } } };
+        },
+        async invoices() {
+          return { data: [{ id: 'in_fixture', number: 'INV-0001', created: now, total: 1900, currency: 'usd', status: 'paid',
+            invoice_pdf: 'https://pay.stripe.com/invoice/fixture/pdf', hosted_invoice_url: null, lines: { data: [{ pricing: { price_details: { price: 'price_pm' } } }] } }] };
+        },
+        async setEmail() { return { id: 'cus_fixture' }; },
       },
     };
     const [first, second] = await Promise.all([
@@ -76,6 +91,25 @@ test('Stripe sandbox fixture grants a trial exactly once and outbox delivery is 
     assert.equal((await billingState(db, human)).credits, 30);
     assert.deepEqual(await entitlement(db, organization.id, 'cloud'), { publishing: false, inbox: true, workspaceLimit: 10 });
     assert.equal((await entitlement(db, organization.id, 'cloud', true)).publishing, true);
+
+    // Billing shows usage against the plan, the card on file and past invoices.
+    const details = await billingDetails(db, human, billing);
+    assert.deepEqual(details.usage, { credits: { available: 30, granted: 30 }, workspaces: { used: 1, limit: 10 }, inbox: true });
+    assert.equal(details.account?.card?.last4, '4242');
+    assert.deepEqual(details.invoices.map(invoice => [invoice.plan, invoice.interval, invoice.amount]), [['pro', 'month', 1900]]);
+    // A smaller plan is refused while more workspaces are in use; switching to annual Agency works.
+    await db.insert(workspaces).values([1, 2, 3].map(index => ({
+      name: `Extra ${index}`, slug: `extra-${index}`, timezone: 'UTC', organizationId: organization.id, createdBy: human.id,
+    })));
+    await assert.rejects(changePlan(db, human, 'starter', 'month', billing), /Archive 1 first/);
+    await assert.rejects(changePlan(db, human, 'pro', 'month', billing), /already on this plan/);
+    await changePlan(db, human, 'agency', 'year', billing);
+    assert.deepEqual([(await billingState(db, human)).subscription?.plan, (await billingState(db, human)).subscription?.interval], ['agency', 'year']);
+    await setCancellation(db, human, true, billing);
+    assert.equal((await billingDetails(db, human, billing)).subscription?.cancelAtPeriodEnd, true);
+    await setCancellation(db, human, false, billing);
+    assert.equal((await billingDetails(db, human, billing)).subscription?.cancelAtPeriodEnd, false);
+    price = 'price_pm';
     status = 'canceled';
     await applyStripeEvent(db, {
       id: 'evt_x2', type: 'customer.subscription.updated', livemode: false,

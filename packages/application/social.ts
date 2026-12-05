@@ -1,9 +1,10 @@
-import { and, eq, gt, or, lt, isNull, sql } from 'drizzle-orm';
+import { notifyReconnect } from './notifications.ts';
+import { and, eq, gt, or, lt, isNull, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Vault } from '../auth/secrets.ts';
 import { randomToken, tokenHash } from '../auth/secrets.ts';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
-import { auditLogs, blueskySessions, socialAccounts, socialDiscovery, socialOAuthAttempts } from '../database/schema.ts';
+import { accessCredentials, accessWorkspaceGrants, accountMetrics, auditLogs, blueskySessions, organizationMemberships, socialAccounts, socialDiscovery, socialOAuthAttempts, workspaceMemberships } from '../database/schema.ts';
 import {
   candidateSchema, credentialSchema, ProviderError, type Adapter, type Candidate, type Client, type Credential, type EnabledSocial,
   type SocialAdapters,
@@ -28,9 +29,11 @@ const accountContext = (workspaceId: string, provider: string, externalId: strin
 export async function listAccounts(db: Database, human: Human, workspaceId: string, services: SocialServices) {
   requireScope(human, 'social_accounts:read');
   const workspace = await workspaceAccess(db, human, workspaceId);
-  const rows = await db.select(publicAccount).from(socialAccounts)
+  const followers = sql<number | null>`(select ${accountMetrics.followers} from ${accountMetrics} where ${accountMetrics.accountId} = ${socialAccounts.id} order by ${accountMetrics.day} desc limit 1)`;
+  const rows = await db.select({ ...publicAccount, followers, createdAt: socialAccounts.createdAt }).from(socialAccounts)
     .where(and(eq(socialAccounts.workspaceId, workspaceId), eq(socialAccounts.organizationId, workspace.organizationId)))
-    .orderBy(socialAccounts.label);
+    .orderBy(socialAccounts.createdAt);
+  const usage = human.delegation ? null : await accountUsage(db, workspace.organizationId, workspaceId);
   return {
     accounts: rows.filter(account => canAccessAccount(workspace, account.id) && (!human.delegation || account.provider !== 'google_business'))
       .map(({ scopes, ...account }) => {
@@ -39,12 +42,27 @@ export async function listAccounts(db: Database, human: Human, workspaceId: stri
         const available = !!adapter && !!client && account.status === 'connected' && supportsPublishing(adapter, client, scopes)
           && (!human.delegation || account.provider !== 'tiktok');
       return { ...account, canPublish: available, supportsInbox: !!client && !!adapter?.inbox?.permits(scopes, client),
+        usedBy: usage ? usage(account.id) : null,
         publicVideo: account.provider === 'youtube' && !!services.config.social.youtube?.allowPublicVideo };
     }),
     providers: Object.values(services.adapters).flatMap(adapter => adapter && services.config.social[adapter.id] &&
       (!human.delegation || adapter.id !== 'google_business')
       ? [{ id: adapter.id, label: adapter.label }] : []),
   };
+}
+
+/** Counts the people and agents that can post to each account of a workspace. */
+async function accountUsage(db: Database, organizationId: string, workspaceId: string) {
+  const [admins, members, agents] = await Promise.all([
+    db.$count(organizationMemberships, and(eq(organizationMemberships.organizationId, organizationId), eq(organizationMemberships.role, 'admin'))),
+    db.select({ scope: workspaceMemberships.accountScope }).from(workspaceMemberships)
+      .where(and(eq(workspaceMemberships.workspaceId, workspaceId), ne(workspaceMemberships.role, 'viewer'))),
+    db.select({ scope: accessWorkspaceGrants.accountScope }).from(accessWorkspaceGrants)
+      .innerJoin(accessCredentials, eq(accessCredentials.id, accessWorkspaceGrants.credentialId))
+      .where(and(eq(accessWorkspaceGrants.workspaceId, workspaceId), eq(accessCredentials.kind, 'agent'), isNull(accessCredentials.revokedAt), ne(accessWorkspaceGrants.role, 'viewer'))),
+  ]);
+  const reaches = (accountId: string) => (row: { scope: string[] | null }) => row.scope === null || row.scope.includes(accountId);
+  return (accountId: string) => ({ members: admins + members.filter(reaches(accountId)).length, agents: agents.filter(reaches(accountId)).length });
 }
 
 export async function videoCreator(db: Database, human: Human, workspaceId: string, accountId: string, services: SocialServices) {
@@ -217,6 +235,7 @@ export async function credentialFor(db: Database, account: SocialAccount, adapte
       await db.update(socialAccounts).set({
         status: 'reauthorization_required', credentials: null, refreshClaim: null, refreshUntil: null, updatedAt: new Date(),
       }).where(and(accountVersion, eq(socialAccounts.refreshClaim, account.refreshClaim), or(isNull(socialAccounts.refreshUntil), lt(socialAccounts.refreshUntil, new Date()))));
+      await notifyReconnect(db, account.id);
       return { kind: 'reauthorize' };
     }
     return { kind: 'wait' };
@@ -237,6 +256,7 @@ export async function credentialFor(db: Database, account: SocialAccount, adapte
       credentials: temporary ? account.credentials : null,
       refreshClaim: null, refreshUntil: null, updatedAt: new Date(),
     }).where(ownership);
+    if (!temporary) await notifyReconnect(db, account.id);
     return temporary ? { kind: 'wait' } : { kind: 'reauthorize' };
   }
 }

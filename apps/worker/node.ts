@@ -14,6 +14,8 @@ import { s3Storage } from '../../packages/storage/index.ts';
 import { deliverReply, expireBusinessReviews, syncInbox } from '../../packages/inbox/worker.ts';
 import { deliverEmail } from '../../packages/email/index.ts';
 import { checkProviderPublications } from '../../packages/publishing/worker.ts';
+import { collectMetrics } from '../../packages/publishing/metrics.ts';
+import { deliverNotificationEmails, deliverPush, pruneNotifications, queueWeeklySummaries } from '../../packages/application/notifications.ts';
 
 const config = loadConfig(process.env, 'node');
 const { db, close } = connect(config.databaseUrl);
@@ -39,6 +41,11 @@ try {
       await deliverReply(db, { adapters, config, vault, mode: config.mode });
       await expireBusinessReviews(db);
       await purgeTrash(db, storage);
+      await collectMetrics(db, { adapters: social, config, vault });
+      await deliverPush(db, config.push, config.appUrl);
+      await deliverNotificationEmails(db, vault, config.appUrl, !!config.smtp);
+      await queueWeeklySummaries(db, vault, config.appUrl, !!config.smtp);
+      if (new Date().getUTCMinutes() === 0) await pruneNotifications(db);
     } catch {
       console.error('Postset background worker could not finish this iteration.');
     }

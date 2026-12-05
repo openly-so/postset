@@ -1,3 +1,4 @@
+import { eventNotice } from '../application/notifications.ts';
 import { eq, sql } from 'drizzle-orm';
 import type { DatabaseTransaction } from '../database/index.ts';
 import { outboxEvents, posts, postTargets } from '../database/schema.ts';
@@ -24,6 +25,7 @@ export async function publishEvent(tx: DatabaseTransaction, post: PostScope, typ
   const signal = JSON.stringify({ workspaceId: post.workspaceId, organizationId: post.organizationId,
     accountId: payload.accountId, inbox: type.startsWith('inbox.') });
   await tx.execute(sql`select pg_notify('postset_events', ${signal})`);
+  await eventNotice(tx, post, type, payload);
 }
 
 export async function syncPostState(tx: DatabaseTransaction, post: PostScope) {

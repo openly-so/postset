@@ -2,7 +2,7 @@ import { sql } from 'drizzle-orm';
 import { postStates, targetStates, type tiktokOptions, type youtubeOptions } from '../contracts/publishing.ts';
 import type { z } from 'zod';
 import {
-  bigint, boolean, check, foreignKey, index, integer, jsonb, pgTable, text, timestamp,
+  bigint, boolean, type AnyPgColumn, check, foreignKey, index, integer, jsonb, pgTable, text, timestamp,
   unique, uniqueIndex, uuid,
 } from 'drizzle-orm/pg-core';
 
@@ -16,6 +16,7 @@ export const users = pgTable('auth_users', {
   email: text('email').notNull(),
   emailVerified: boolean('email_verified').default(false).notNull(),
   image: text('image'),
+  twoFactorEnabled: boolean('two_factor_enabled').default(false),
   createdAt: created(),
   updatedAt: updated(),
 }, t => [uniqueIndex('auth_users_email_ci').on(sql`lower(${t.email})`)]);
@@ -27,9 +28,38 @@ export const sessions = pgTable('auth_sessions', {
   expiresAt: time('expires_at').notNull(),
   ipAddress: text('ip_address'),
   userAgent: text('user_agent'),
+  /** Approximate city and country from the edge, when the deployment provides location headers. */
+  location: text('location'),
   createdAt: created(),
   updatedAt: updated(),
 }, t => [index('auth_sessions_user').on(t.userId)]);
+
+/** WebAuthn credentials registered through the Better Auth passkey plugin. */
+export const passkeys = pgTable('auth_passkeys', {
+  id: text('id').primaryKey(),
+  name: text('name'),
+  publicKey: text('public_key').notNull(),
+  userId: text('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  credentialID: text('credential_id').notNull().unique(),
+  counter: integer('counter').notNull(),
+  deviceType: text('device_type').notNull(),
+  backedUp: boolean('backed_up').notNull(),
+  transports: text('transports'),
+  aaguid: text('aaguid'),
+  createdAt: time('created_at').defaultNow(),
+  lastUsedAt: time('last_used_at'),
+}, t => [index('auth_passkeys_user').on(t.userId)]);
+
+/** Authenticator app secrets and backup codes, both sealed by Better Auth's two-factor plugin. */
+export const twoFactors = pgTable('auth_two_factors', {
+  id: text('id').primaryKey(),
+  secret: text('secret').notNull(),
+  backupCodes: text('backup_codes').notNull(),
+  userId: text('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  verified: boolean('verified').default(true),
+  failedVerificationCount: integer('failed_verification_count').default(0),
+  lockedUntil: time('locked_until'),
+}, t => [index('auth_two_factors_user').on(t.userId), index('auth_two_factors_secret').on(t.secret)]);
 
 export const authAccounts = pgTable('auth_accounts', {
   id: text('id').primaryKey(),
@@ -90,6 +120,7 @@ export const workspaces = pgTable('workspaces', {
   name: text('name').notNull(),
   slug: text('slug').notNull(),
   timezone: text('timezone').notNull(),
+  image: text('image'),
   status: text('status', { enum: ['active', 'archived', 'trashed'] }).default('active').notNull(),
   requiresApproval: boolean('requires_approval').default(true).notNull(),
   createdBy: text('created_by').notNull().references(() => users.id),
@@ -157,7 +188,11 @@ export const invitations = pgTable('organization_invitations', {
   organizationId: uuid('organization_id').notNull(),
   workspaceId: uuid('workspace_id').notNull(),
   email: text('email').notNull(),
+  /** The name the inviter typed, offered when the person sets up their profile. */
+  name: text('name'),
   role: text('role', { enum: ['supervisor', 'editor', 'viewer'] }).notNull(),
+  accountScope: uuid('account_scope').array(),
+  canSelfApprove: boolean('can_self_approve').default(false).notNull(),
   hash: text('hash').notNull().unique(),
   createdBy: text('created_by').notNull(),
   createdAt: created(),
@@ -212,6 +247,8 @@ export const posts = pgTable('posts', {
   submittedFamilyId: uuid('submitted_family_id'),
   reviewedBy: text('reviewed_by').references(() => users.id),
   immediate: boolean('immediate').default(false).notNull(),
+  plannedAt: time('planned_at'),
+  campaignId: uuid('campaign_id').references((): AnyPgColumn => campaigns.id, { onDelete: 'set null' }),
   revision: integer('revision').default(1).notNull(),
   createdAt: created(),
   updatedAt: updated(),
@@ -302,6 +339,8 @@ export const socialAccounts = pgTable('social_accounts', {
   generation: integer('generation').default(1).notNull(),
   refreshClaim: uuid('refresh_claim'),
   refreshUntil: time('refresh_until'),
+  /** When follower and post metrics were last requested, so the collector visits each account a few times a day. */
+  metricsCheckedAt: time('metrics_checked_at'),
   createdAt: created(),
   updatedAt: updated(),
 }, t => [
@@ -464,6 +503,9 @@ export const accessCredentials = pgTable('access_credentials', {
   clientId: text('client_id'),
   redirectUri: text('redirect_uri'),
   scopes: text('scopes').array().notNull(),
+  /** Last four characters of an API key, so people can tell keys apart without Postset keeping the key. */
+  hint: text('hint'),
+  lastUsedAt: time('last_used_at'),
   revokedAt: time('revoked_at'),
   createdAt: created(),
 }, t => [
@@ -489,7 +531,10 @@ export const accessWorkspaceGrants = pgTable('access_workspace_grants', {
 
 export const oauthInteractions = pgTable('oauth_interactions', {
   digest: text('digest').primaryKey(),
-  credentialId: uuid('credential_id').notNull().references(() => accessCredentials.id, { onDelete: 'cascade' }),
+  /** Null while a client that published its own metadata waits for an admin to choose its access. */
+  credentialId: uuid('credential_id').references(() => accessCredentials.id, { onDelete: 'cascade' }),
+  clientId: text('client_id'),
+  clientName: text('client_name'),
   userId: text('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
   state: text('state'),
   scopes: text('scopes').array().notNull(),
@@ -664,6 +709,12 @@ export const inboxThreads = pgTable('inbox_threads', {
   externalId: text('external_id').notNull(),
   author: text('author').notNull(),
   snippet: text('snippet').notNull(),
+  /** Where the conversation started: a comment on one of our posts, a mention, a direct message or a review. */
+  kind: text('kind', { enum: ['comment', 'mention', 'message', 'review'] }).default('mention').notNull(),
+  /** A triage label set by the team or suggested by the assistant. */
+  label: text('label', { enum: ['question', 'lead', 'praise', 'complaint'] }),
+  /** The published destination this conversation replies to, when Postset published it. */
+  postTargetId: uuid('post_target_id').references(() => postTargets.id, { onDelete: 'set null' }),
   assignedTo: text('assigned_to'),
   resolvedAt: time('resolved_at'),
   updatedAt: updated(),
@@ -708,6 +759,20 @@ export const inboxMessages = pgTable('inbox_messages', {
   index('inbox_message_due').on(t.dueAt).where(sql`${t.status} in ('pending','sending')`),
 ]);
 
+/** Reusable answers a workspace keeps for common questions. */
+export const savedReplies = pgTable('inbox_saved_replies', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  workspaceId: uuid('workspace_id').notNull(),
+  organizationId: uuid('organization_id').notNull(),
+  title: text('title').notNull(),
+  body: text('body').notNull(),
+  createdBy: text('created_by').references(() => users.id, { onDelete: 'set null' }),
+  createdAt: created(),
+}, t => [
+  foreignKey({ name: 'saved_reply_workspace_org_fk', columns: [t.workspaceId, t.organizationId], foreignColumns: [workspaces.id, workspaces.organizationId] }).onDelete('cascade'),
+  index('saved_reply_workspace').on(t.workspaceId),
+]);
+
 export const inboxReadMarks = pgTable('inbox_read_marks', {
   threadId: uuid('thread_id').notNull().references(() => inboxThreads.id, { onDelete: 'cascade' }),
   userId: text('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
@@ -725,3 +790,99 @@ export const inboxSync = pgTable('inbox_sync', {
   lastSyncAt: time('last_sync_at'),
   failure: text('failure'),
 }, t => [index('inbox_sync_due').on(t.dueAt)]);
+
+export type NotificationPreferences = {
+  channels: { email: boolean; push: boolean };
+  events: Record<string, { inApp: boolean; email: boolean; push: boolean }>;
+  quietHours: { enabled: boolean; from: string; to: string; weekends: boolean };
+};
+
+export const userPreferences = pgTable('user_preferences', {
+  userId: text('user_id').primaryKey().references(() => users.id, { onDelete: 'cascade' }),
+  locale: text('locale').default('en-US').notNull(),
+  theme: text('theme', { enum: ['light', 'dark', 'system'] }).default('light').notNull(),
+  timezone: text('timezone'),
+  weekStartsSunday: boolean('week_starts_sunday').default(false).notNull(),
+  hour12: boolean('hour12').default(false).notNull(),
+  notifications: jsonb('notifications').$type<NotificationPreferences>(),
+  updatedAt: updated(),
+}, t => [check('user_preferences_theme', sql`${t.theme} in ('light','dark','system')`)]);
+
+export const campaigns = pgTable('campaigns', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  workspaceId: uuid('workspace_id').notNull(),
+  organizationId: uuid('organization_id').notNull(),
+  name: text('name').notNull(),
+  color: text('color').notNull(),
+  createdBy: text('created_by').notNull().references(() => users.id),
+  archivedAt: time('archived_at'),
+  createdAt: created(),
+}, t => [
+  foreignKey({ name: 'campaign_workspace_org_fk', columns: [t.workspaceId, t.organizationId], foreignColumns: [workspaces.id, workspaces.organizationId] }).onDelete('cascade'),
+  unique().on(t.workspaceId, t.name),
+  check('campaign_color', sql`${t.color} ~ '^#[0-9a-f]{6}$'`),
+  index('campaigns_workspace').on(t.workspaceId),
+]);
+
+/** Daily cumulative snapshot of a published destination's reach, collected from the provider. */
+export const postMetrics = pgTable('post_metrics', {
+  targetId: uuid('target_id').notNull().references(() => postTargets.id, { onDelete: 'cascade' }),
+  workspaceId: uuid('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  day: text('day').notNull(),
+  impressions: integer('impressions').notNull(),
+  engagements: integer('engagements').notNull(),
+  collectedAt: time('collected_at').defaultNow().notNull(),
+}, t => [
+  unique().on(t.targetId, t.day),
+  index('post_metrics_workspace_day').on(t.workspaceId, t.day),
+  check('post_metrics_day', sql`${t.day} ~ '^\\d{4}-\\d{2}-\\d{2}$'`),
+]);
+
+/** Daily follower count of a connected account. */
+export const accountMetrics = pgTable('account_metrics', {
+  accountId: uuid('account_id').notNull().references(() => socialAccounts.id, { onDelete: 'cascade' }),
+  workspaceId: uuid('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  day: text('day').notNull(),
+  followers: integer('followers').notNull(),
+  collectedAt: time('collected_at').defaultNow().notNull(),
+}, t => [
+  unique().on(t.accountId, t.day),
+  index('account_metrics_workspace_day').on(t.workspaceId, t.day),
+  check('account_metrics_day', sql`${t.day} ~ '^\\d{4}-\\d{2}-\\d{2}$'`),
+]);
+
+/**
+ * One notice for one person. Rows are written only for channels the person keeps on; `push` and `email` are
+ * pending-delivery markers that the background worker clears.
+ */
+export const notifications = pgTable('notifications', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  userId: text('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  workspaceId: uuid('workspace_id').references(() => workspaces.id, { onDelete: 'cascade' }),
+  event: text('event').notNull(),
+  /** Stops the same notice being sent twice, such as one weekly summary per week. */
+  key: text('key').notNull(),
+  title: text('title').notNull(),
+  body: text('body').notNull(),
+  url: text('url').notNull(),
+  inApp: boolean('in_app').default(true).notNull(),
+  push: text('push', { enum: ['none', 'pending', 'sent', 'skipped'] }).default('none').notNull(),
+  email: text('email', { enum: ['none', 'pending', 'sent'] }).default('none').notNull(),
+  createdAt: created(),
+  readAt: time('read_at'),
+}, t => [
+  unique().on(t.userId, t.key),
+  index('notifications_user_recent').on(t.userId, t.createdAt),
+  index('notifications_push_pending').on(t.push, t.createdAt),
+  index('notifications_email_pending').on(t.email, t.createdAt),
+  check('notifications_push', sql`${t.push} in ('none','pending','sent','skipped')`),
+]);
+
+/** A browser that accepted push notifications. Postset sends an empty push; the browser then reads the notice from the API. */
+export const pushSubscriptions = pgTable('push_subscriptions', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  userId: text('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  endpoint: text('endpoint').notNull().unique(),
+  createdAt: created(),
+  lastSuccessAt: time('last_success_at'),
+}, t => [index('push_subscriptions_user').on(t.userId)]);

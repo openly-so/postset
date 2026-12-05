@@ -4,9 +4,12 @@ import type { loadSmtp } from '../config/index.ts';
 import type { Database } from '../database/index.ts';
 import { emailDeliveries } from '../database/schema.ts';
 import type { Vault } from '../auth/secrets.ts';
+import { codeEmail, inviteEmail, noticeEmail, resetEmail, weeklyEmail } from './templates.ts';
 
 type Smtp = NonNullable<ReturnType<typeof loadSmtp>>;
-export type Mail = { id: string; recipient: string; template: 'otp' | 'reset'; value: string };
+export const templates = ['otp', 'reset', 'invite', 'weekly', 'notice'] as const;
+export type Template = typeof templates[number];
+export type Mail = { id: string; recipient: string; template: Template; value: string };
 export type MailTransport = (mail: Mail) => Promise<void>;
 
 function smtpConnection(smtp: Smtp) {
@@ -27,12 +30,14 @@ export function smtpMail(smtp: Smtp): MailTransport {
   return async mail => {
     const transport = smtpConnection(smtp);
     try {
-      const otp = mail.template === 'otp';
+      const content = mail.template === 'otp' ? codeEmail(mail.recipient, mail.value)
+        : mail.template === 'reset' ? resetEmail(mail.recipient, mail.value)
+          : mail.template === 'invite' ? inviteEmail(mail.recipient, JSON.parse(mail.value))
+            : mail.template === 'notice' ? noticeEmail(mail.recipient, JSON.parse(mail.value))
+              : weeklyEmail(mail.recipient, JSON.parse(mail.value));
       await transport.sendMail({
         from: { name: smtp.EMAIL_FROM_NAME, address: smtp.EMAIL_FROM },
-        to: mail.recipient, messageId: `<${mail.id}@${smtp.EMAIL_FROM.split('@')[1]}>`,
-        subject: otp ? 'Verify your Postset email' : 'Reset your Postset password',
-        text: otp ? `Your Postset verification code is ${mail.value}. It expires in 10 minutes.` : `Reset your Postset password within 30 minutes: ${mail.value}`,
+        to: mail.recipient, messageId: `<${mail.id}@${smtp.EMAIL_FROM.split('@')[1]}>`, ...content,
       });
     } finally { transport.close(); }
   };
@@ -75,9 +80,9 @@ export async function deliverEmail(db: Database, smtp: Smtp | undefined, vault: 
 
   const owned = and(eq(emailDeliveries.id, row.id), eq(emailDeliveries.lease, lease));
   try {
-    if (row.template !== 'otp' && row.template !== 'reset') throw new Error('Unsupported email template.');
+    if (!(templates as readonly string[]).includes(row.template)) throw new Error('Unsupported email template.');
     const value = await vault.open(row.encrypted, `email:${row.template}:${row.recipient}`);
-    await transport({ id: row.id, recipient: row.recipient, template: row.template, value });
+    await transport({ id: row.id, recipient: row.recipient, template: row.template as Template, value });
     await db.update(emailDeliveries).set({ status: 'sent', encrypted: '', lease: null }).where(owned);
   } catch {
     const retryAt = new Date(Date.now() + 15_000 * (2 ** row.attempts));
@@ -87,4 +92,11 @@ export async function deliverEmail(db: Database, smtp: Smtp | undefined, vault: 
     }).where(owned);
   }
   return true;
+}
+
+/** Seals a message for the delivery worker. Postset only emails when SMTP or the mail relay is configured. */
+export async function queueEmail(db: Database, vault: Vault, recipient: string, template: Template, value: string, minutes: number) {
+  await db.insert(emailDeliveries).values({
+    recipient, template, encrypted: await vault.seal(value, `email:${template}:${recipient}`), expiresAt: new Date(Date.now() + minutes * 60_000),
+  });
 }

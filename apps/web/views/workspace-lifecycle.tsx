@@ -1,19 +1,28 @@
 import { useEffect, useState, type FormEvent } from 'react';
+import { ArrowLeftRight, Copy, Download, Info, Trash2, X } from 'lucide-react';
 import { request, type Workspace } from '../client.ts';
+import { CopyButton } from './access.tsx';
+import { Modal } from './dashboard.tsx';
 
-type Impact = { posts: number; files: number; conversations: number; members: number; grants: number; accounts: { id: string; label: string }[] };
+type Impact = { posts: number; files: number; conversations: number; members: number; people: number; grants: number; agents: number; accounts: { id: string; label: string }[] };
 type Transfer = { id: string; name: string; fromOrganizationId: string; toOrganizationId: string; expiresAt: string };
 type Trash = { id: string; name: string; restoreBefore: string };
 const date = new Intl.DateTimeFormat('en', { dateStyle: 'medium' });
 
-export function LifecycleForm({ workspace, action, saved }: { workspace: Workspace; action: 'trash' | 'transfer'; saved: () => void }) {
+/** Delete and transfer confirmations. Both need the person's password, so a stolen session alone can't remove a workspace. */
+export function LifecycleForm({ workspace, action, close, saved }: { workspace: Workspace; action: 'trash' | 'transfer'; close: () => void; saved: () => void }) {
   const [impact, setImpact] = useState<Impact>();
+  const [hasPassword, setHasPassword] = useState<boolean>();
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   useEffect(() => {
     let current = true;
     request<Impact>(`/api/v1/workspaces/${workspace.id}/lifecycle`)
       .then(value => { if (current) setImpact(value); }).catch(reason => { if (current) setError(reason.message); });
+    request<{ password: { set: boolean } }>('/api/v1/security').then(value => { if (current) setHasPassword(value.password.set); }).catch(() => {});
     return () => { current = false; };
   }, [workspace.id]);
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -21,29 +30,55 @@ export function LifecycleForm({ workspace, action, saved }: { workspace: Workspa
     setBusy(true);
     setError('');
     try {
-      await request(`/api/v1/workspaces/${workspace.id}/${action}`, Object.fromEntries(new FormData(event.currentTarget)));
+      await request(`/api/v1/workspaces/${workspace.id}/${action}`, action === 'trash' ? { name, password } : { email: email.trim(), password });
       saved();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'The workspace could not be updated.');
     } finally { setBusy(false); }
   }
-  return <form className="action-form" onSubmit={submit}>
-    <p>{action === 'trash'
-      ? 'Scheduled activity stops immediately and access is removed. An admin can recover the workspace for 30 days.'
-      : 'The receiving administrator has seven days to accept. The workspace arrives archived so they can reconnect accounts and review planned posts.'}</p>
-    {impact && <ul>
-      <li>{impact.posts} posts, {impact.conversations} conversations and {impact.files} files</li>
-      <li>{impact.members} member assignments and {impact.grants} active API and agent grants are removed.</li>
-      {!!impact.accounts.length && <li>Accounts to reconnect. {impact.accounts.map(account => account.label).join(', ')}</li>}
-    </ul>}
-    {action === 'trash'
-      ? <><a href={`/api/v1/workspaces/${workspace.id}/export`}>Download workspace data</a>
-        <label className="field">Type {workspace.name} to continue <input name="name" required maxLength={100} /></label></>
-      : <label className="field">Receiving administrator’s email <input name="email" type="email" required autoComplete="email" /></label>}
-    <label className="field">Your password <input name="password" type="password" required autoComplete="current-password" maxLength={128} /></label>
-    {error && <p className="error" role="alert">{error}</p>}
-    <button className="primary" disabled={busy || !impact}>{action === 'trash' ? 'Move to trash' : 'Request transfer'}</button>
-  </form>;
+  const trash = action === 'trash';
+  const ready = !!impact && hasPassword !== false && !!password && (trash ? name === workspace.name : !!email.trim());
+  const passwordField = hasPassword === false
+    ? <p className="lc-hint"><Info size={14} />Add a password in Security first. Postset asks for it before removing or moving a workspace.</p>
+    : <label className="iv-field"><b>Your password</b>
+      <input className="input" type="password" required maxLength={128} autoComplete="current-password" value={password} onChange={event => setPassword(event.target.value)} /></label>;
+  return <Modal onClose={close} className="iv-modal lc-modal">
+    <header className="iv-head lc-head"><span className={`lc-icon ${trash ? 'danger' : ''}`}>{trash ? <Trash2 size={17} /> : <ArrowLeftRight size={17} />}</span>
+      <div><h2 id="modal-heading">{trash ? `Delete ${workspace.name}?` : 'Transfer ownership'}</h2>
+        <p>{trash ? 'Everyone in the workspace loses access immediately. An Admin can restore it from the trash for 30 days.'
+          : `Move ${workspace.name} to an Admin of another Postset organization, such as a client taking over their brand.`}</p></div>
+      <button type="button" className="sq-btn" aria-label="Close dialog" onClick={close}><X size={16} /></button></header>
+    <form onSubmit={submit}>
+      <div className="lc-body">
+        {trash ? <>
+          <div className="lc-impact"><b className="lc-label">This will remove</b>
+            {impact ? <ul>
+              <li><b>{impact.posts}</b><span>scheduled posts and drafts will be deleted</span></li>
+              <li><b>{impact.accounts.length}</b><span>connected account{impact.accounts.length === 1 ? '' : 's'} will be disconnected</span></li>
+              <li><b>{impact.people}</b><span>{impact.people === 1 ? 'person' : 'people'}{impact.agents ? ` and ${impact.agents} agent${impact.agents === 1 ? '' : 's'}` : ''} will lose access</span></li>
+              <li><b>All</b><span>inbox history and analytics will be erased</span></li>
+            </ul> : <p role="status">Counting…</p>}</div>
+          <div className="lc-export"><Download size={15} /><span>Download your posts and analytics before deleting.</span><span className="page-spacer" />
+            <a className="btn btn-sm" href={`/api/v1/workspaces/${workspace.id}/export`}>Export data</a></div>
+          <label className="iv-field"><span className="lc-confirm"><span>Type <b>{workspace.name}</b> to confirm</span>
+            <CopyButton value={workspace.name} label={<Copy size={13} />} className="sq-btn lc-copy" /></span>
+            <input className="input" required maxLength={100} value={name} onChange={event => setName(event.target.value)} autoComplete="off" autoFocus /></label>
+        </> : <>
+          <label className="iv-field"><b>New owner’s email</b>
+            <input className="input" type="email" required autoComplete="off" value={email} onChange={event => setEmail(event.target.value)} placeholder="admin@client.com" autoFocus />
+            <span>They must be an Admin of their own Postset organization.</span></label>
+          <p className="lc-hint"><Info size={14} /><span>They have 7 days to accept. {workspace.name} arrives archived{impact?.accounts.length
+            ? ` and its ${impact.accounts.length} account${impact.accounts.length === 1 ? '' : 's'} need reconnecting` : ''}. Your team{impact?.agents ? ' and agents' : ''} lose access when they accept.</span></p>
+        </>}
+        {passwordField}
+        {error && <p className="error" role="alert">{error}</p>}
+      </div>
+      <footer className="iv-foot"><span className="page-spacer" />
+        <button type="button" className="btn btn-lg" onClick={close}>Cancel</button>
+        <button className={`btn btn-lg ${trash ? 'btn-danger' : 'btn-dark'}`} disabled={busy || !ready}>
+          {busy ? (trash ? 'Deleting…' : 'Sending…') : trash ? 'Delete workspace' : 'Request transfer'}</button></footer>
+    </form>
+  </Modal>;
 }
 
 export function WorkspaceRecovery({ organizationId, revision, changed }: { organizationId: string; revision: number; changed: () => void }) {

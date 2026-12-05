@@ -1,14 +1,14 @@
 import { Temporal } from '@js-temporal/polyfill';
 import { expectedMedia } from '../media/normalize.ts';
 import { reconcileCredits } from '../billing/usage.ts';
-import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, notInArray, or } from 'drizzle-orm';
 import type { z } from 'zod';
 import type { approvalInput, reconcileInput, scheduleInput } from '../contracts/publishing.ts';
 import { AppError, listWorkspaces, mutableWorkspace, workspaceAccess, type Access, type Human } from '../application/identity.ts';
 import { onlyHuman, requireScope } from '../application/access.ts';
 import { canAccessAccount, supportsPublishing, type SocialServices } from '../application/social.ts';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
-import { auditLogs, mediaAssets, posts, postApprovals, postMedia, postTargets, publishAttempts, scheduledJobs, socialAccounts } from '../database/schema.ts';
+import { accessCredentials, auditLogs, mediaAssets, posts, postApprovals, postMedia, postTargets, publishAttempts, scheduledJobs, socialAccounts, users } from '../database/schema.ts';
 import { derivedStatus, publishEvent, syncPostState } from './state.ts';
 
 type Post = typeof posts.$inferSelect;
@@ -250,9 +250,24 @@ export async function publicationList(db: Database, human: Human, workspaceId?: 
   if (!visiblePosts.length) return [];
   const targets = await db.select({
     id: postTargets.id, postId: postTargets.postId, accountId: postTargets.accountId, provider: socialAccounts.provider,
-    label: socialAccounts.label, body: postTargets.body, status: postTargets.status, externalId: postTargets.externalId, failure: postTargets.failure,
+    label: socialAccounts.label, username: socialAccounts.username, body: postTargets.body, status: postTargets.status,
+    externalId: postTargets.externalId, failure: postTargets.failure,
   }).from(postTargets).innerJoin(socialAccounts, eq(postTargets.accountId, socialAccounts.id))
     .where(inArray(postTargets.postId, visiblePosts.map(post => post.id)));
+  const people = [...new Set(visiblePosts.flatMap(post => [post.createdBy, post.submittedBy ?? post.createdBy]))];
+  const agents = [...new Set(visiblePosts.flatMap(post => post.submittedCredentialId ? [post.submittedCredentialId] : []))];
+  const [names, agentNames, reviews] = await Promise.all([
+    db.select({ id: users.id, name: users.name }).from(users).where(inArray(users.id, people)),
+    agents.length ? db.select({ id: accessCredentials.id, name: accessCredentials.name }).from(accessCredentials)
+      .where(inArray(accessCredentials.id, agents)) : [],
+    db.select({ postId: postApprovals.postId, decision: postApprovals.decision, note: postApprovals.note, createdAt: postApprovals.createdAt,
+      reviewer: users.name }).from(postApprovals).innerJoin(users, eq(postApprovals.reviewerId, users.id))
+      .where(inArray(postApprovals.postId, visiblePosts.map(post => post.id))).orderBy(desc(postApprovals.createdAt)),
+  ]);
+  const nameOf = (id: string) => names.find(person => person.id === id)?.name ?? '';
+  const media = await db.select({ postId: postMedia.postId, id: mediaAssets.id, mimeType: mediaAssets.mimeType }).from(postMedia)
+    .innerJoin(mediaAssets, eq(postMedia.mediaId, mediaAssets.id)).where(inArray(postMedia.postId, visiblePosts.map(post => post.id)))
+    .orderBy(asc(postMedia.position));
   return visiblePosts.flatMap(post => {
     const access = workspaces.find(workspace => workspace.id === post.workspaceId)!;
     const scoped = targets.filter(target => target.postId === post.id && canAccessAccount(access, target.accountId) &&
@@ -261,7 +276,11 @@ export async function publicationList(db: Database, human: Human, workspaceId?: 
     return [{
       id: post.id, workspaceId: post.workspaceId, workspaceName: access.name, timezone: access.timezone,
       body: scoped.every(target => target.body === post.body.trim()) ? post.body : scoped[0].body,
-      status: derivedStatus(scoped.map(target => target.status)), scheduledAt: post.scheduledAt,
+      status: derivedStatus(scoped.map(target => target.status)), scheduledAt: post.scheduledAt, campaignId: post.campaignId,
+      author: { id: post.submittedBy ?? post.createdBy, name: nameOf(post.submittedBy ?? post.createdBy),
+        agent: agentNames.find(agent => agent.id === post.submittedCredentialId)?.name ?? null },
+      submittedAt: post.updatedAt, review: reviews.find(review => review.postId === post.id) ?? null,
+      media: media.filter(item => item.postId === post.id).map(({ id, mimeType }) => ({ id, mimeType })),
       targets: scoped, canReconcile: !human.delegation && access.role === 'admin',
       canReschedule: access.status === 'active' && ['scheduled', 'pending_approval'].includes(post.status) &&
         (['admin', 'supervisor'].includes(access.role) || (access.role === 'editor' && post.submittedBy === human.id &&

@@ -1,10 +1,10 @@
-import { and, eq, gt, inArray, isNull } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import { randomToken, tokenHash } from '../auth/secrets.ts';
 import { scopes, type Scope, type createAccessInput } from '../contracts/access.ts';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
 import {
-  accessCredentials, accessWorkspaceGrants, auditLogs, oauthFamilies, oauthTokens, organizationMemberships,
+  accessCredentials, accessWorkspaceGrants, auditLogs, inboxMessages, oauthFamilies, oauthTokens, organizationMemberships,
   socialAccounts, users, workspaces,
 } from '../database/schema.ts';
 import { AppError, adminFor, type Human } from './identity.ts';
@@ -24,42 +24,95 @@ export function onlyHuman(subject: Human) {
   if (subject.delegation) throw new AppError(403, 'This action requires an interactive account session.');
 }
 
+/** Checks the grants against the organization and stores a credential with them. */
+export async function insertCredential(tx: DatabaseTransaction, organizationId: string, human: Human, input: z.infer<typeof createAccessInput>,
+  key: string | null, clientId: string | null) {
+  const ids = input.workspaces.map(grant => grant.workspaceId);
+  const permitted = await tx.select({ id: workspaces.id }).from(workspaces)
+    .where(and(eq(workspaces.organizationId, organizationId), eq(workspaces.status, 'active'), inArray(workspaces.id, ids)));
+  if (permitted.length !== ids.length) throw new AppError(400, 'One or more selected workspaces are unavailable.');
+  for (const grant of input.workspaces) {
+    if (!grant.accountScope?.length) continue;
+    const accounts = await tx.select({ id: socialAccounts.id }).from(socialAccounts)
+      .where(and(eq(socialAccounts.workspaceId, grant.workspaceId), inArray(socialAccounts.id, grant.accountScope)));
+    if (accounts.length !== new Set(grant.accountScope).size) throw new AppError(400, 'One or more selected social accounts are unavailable.');
+  }
+  const [credential] = await tx.insert(accessCredentials).values({
+    organizationId, ownerId: human.id, kind: input.kind, name: input.name,
+    scopes: input.scopes, digest: key ? await tokenHash(key) : null, hint: key ? key.slice(-4) : null, clientId,
+    redirectUri: input.kind === 'agent' ? input.redirectUri : null,
+  }).onConflictDoNothing().returning();
+  if (!credential) throw new AppError(409, 'This OAuth client already has a grant for this organization.');
+  await tx.insert(accessWorkspaceGrants).values(input.workspaces.map(grant => ({ ...grant, organizationId, credentialId: credential.id })));
+  await tx.insert(auditLogs).values({ organizationId, actorId: human.id, action: 'access.created', subjectId: credential.id, credentialId: credential.id });
+  return credential;
+}
+
 export async function makeCredential(db: Database, human: Human, input: z.infer<typeof createAccessInput>) {
   onlyHuman(human);
   const admin = await adminFor(db, human);
   const key = input.kind === 'api_key' ? `psk_${randomToken()}` : null;
   const clientId = input.kind === 'agent' ? input.clientId ?? `postset_${randomToken()}` : null;
   return db.transaction(async tx => {
-    const ids = input.workspaces.map(grant => grant.workspaceId);
-    const permitted = await tx.select({ id: workspaces.id }).from(workspaces)
-      .where(and(eq(workspaces.organizationId, admin.organizationId), eq(workspaces.status, 'active'), inArray(workspaces.id, ids)));
-    if (permitted.length !== ids.length) throw new AppError(400, 'One or more selected workspaces are unavailable.');
-    for (const grant of input.workspaces) {
-      if (!grant.accountScope?.length) continue;
-      const accounts = await tx.select({ id: socialAccounts.id }).from(socialAccounts)
-        .where(and(eq(socialAccounts.workspaceId, grant.workspaceId), inArray(socialAccounts.id, grant.accountScope)));
-      if (accounts.length !== new Set(grant.accountScope).size) throw new AppError(400, 'One or more selected social accounts are unavailable.');
-    }
-    const [credential] = await tx.insert(accessCredentials).values({
-      organizationId: admin.organizationId, ownerId: human.id, kind: input.kind, name: input.name,
-      scopes: input.scopes, digest: key ? await tokenHash(key) : null, clientId,
-      redirectUri: input.kind === 'agent' ? input.redirectUri : null,
-    }).onConflictDoNothing().returning();
-    if (!credential) throw new AppError(409, 'This OAuth client already has a grant for this organization.');
-    await tx.insert(accessWorkspaceGrants).values(input.workspaces.map(grant => ({ ...grant, organizationId: admin.organizationId, credentialId: credential.id })));
-    await tx.insert(auditLogs).values({ organizationId: admin.organizationId, actorId: human.id, action: 'access.created', subjectId: credential.id, credentialId: credential.id });
+    const credential = await insertCredential(tx, admin.organizationId, human, input, key, clientId);
     return { id: credential.id, name: credential.name, clientId, key };
   });
 }
 
+const activityVerbs: Record<string, [string, string]> = {
+  'draft.created': ['Drafted', 'post'], 'draft.updated': ['Edited', 'draft'], 'draft.deleted': ['Deleted', 'draft'],
+  'post.scheduled': ['Scheduled', 'post'], 'post.rescheduled': ['Rescheduled', 'post'], 'post.target.reconciled': ['Checked', 'post'],
+  'inbox.reply.reconciled': ['Checked', 'reply'],
+};
+
+/** Credentials in the admin's organization with their workspace grants, creator, last use and latest action. */
 export async function listCredentials(db: Database, human: Human) {
   onlyHuman(human);
   const admin = await adminFor(db, human);
-  return db.select({
+  const credentials = await db.select({
     id: accessCredentials.id, name: accessCredentials.name, clientId: accessCredentials.clientId,
     kind: accessCredentials.kind, scopes: accessCredentials.scopes, redirectUri: accessCredentials.redirectUri,
-    revokedAt: accessCredentials.revokedAt, createdAt: accessCredentials.createdAt,
-  }).from(accessCredentials).where(eq(accessCredentials.organizationId, admin.organizationId));
+    revokedAt: accessCredentials.revokedAt, createdAt: accessCredentials.createdAt, hint: accessCredentials.hint,
+    lastUsedAt: accessCredentials.lastUsedAt, createdBy: users.name,
+  }).from(accessCredentials).leftJoin(users, eq(users.id, accessCredentials.ownerId))
+    .where(eq(accessCredentials.organizationId, admin.organizationId)).orderBy(desc(accessCredentials.createdAt));
+  const ids = credentials.map(credential => credential.id);
+  if (!ids.length) return [];
+  const since = new Date(Date.now() - 30 * 86400_000);
+  const [grants, actions, replies] = await Promise.all([
+    db.select({
+      credentialId: accessWorkspaceGrants.credentialId, workspaceId: workspaces.id, workspace: workspaces.name, image: workspaces.image,
+      role: accessWorkspaceGrants.role, canSelfApprove: accessWorkspaceGrants.canSelfApprove, accounts: accessWorkspaceGrants.accountScope,
+    }).from(accessWorkspaceGrants).innerJoin(workspaces, eq(workspaces.id, accessWorkspaceGrants.workspaceId))
+      .where(inArray(accessWorkspaceGrants.credentialId, ids)).orderBy(workspaces.name),
+    db.select({ credentialId: auditLogs.credentialId, action: auditLogs.action, total: sql<number>`count(*)::int`, at: sql<Date>`max(${auditLogs.createdAt})` })
+      .from(auditLogs).where(and(inArray(auditLogs.credentialId, ids), inArray(auditLogs.action, Object.keys(activityVerbs)), gt(auditLogs.createdAt, since)))
+      .groupBy(auditLogs.credentialId, auditLogs.action),
+    db.select({ credentialId: inboxMessages.credentialId, total: sql<number>`count(*)::int`, at: sql<Date>`max(${inboxMessages.createdAt})` })
+      .from(inboxMessages).where(and(inArray(inboxMessages.credentialId, ids), eq(inboxMessages.direction, 'outbound'), gt(inboxMessages.createdAt, since)))
+      .groupBy(inboxMessages.credentialId),
+  ]);
+  const plural = (total: number, noun: string) => `${total} ${noun}${total === 1 ? '' : 's'}`;
+  const latest = new Map<string, { text: string; at: Date }>();
+  const offer = (id: string | null, text: string, at: Date) => {
+    if (!id) return;
+    const current = latest.get(id);
+    if (!current || new Date(at) > current.at) latest.set(id, { text, at: new Date(at) });
+  };
+  for (const row of actions) { const [verb, noun] = activityVerbs[row.action]; offer(row.credentialId, `${verb} ${plural(row.total, noun)}`, row.at); }
+  for (const row of replies) offer(row.credentialId, `Replied to ${plural(row.total, 'message')}`, row.at);
+  return credentials.map(credential => ({
+    ...credential,
+    workspaces: grants.filter(grant => grant.credentialId === credential.id).map(({ accounts, ...grant }) => ({ ...grant, credentialId: undefined, accounts: accounts?.length ?? null })),
+    lastActivity: latest.get(credential.id) ?? null,
+  }));
+}
+
+// Touch at most once a minute, so busy integrations don't write on every request.
+async function touch(db: Store, id: string) {
+  const now = new Date();
+  await db.update(accessCredentials).set({ lastUsedAt: now }).where(and(eq(accessCredentials.id, id),
+    or(isNull(accessCredentials.lastUsedAt), lt(accessCredentials.lastUsedAt, new Date(now.getTime() - 60_000)))));
 }
 
 export async function revokeCredential(db: Database, human: Human, id: string) {
@@ -100,7 +153,9 @@ export async function principalForKey(db: Store, key: string) {
   if (!/^psk_[\w-]{43}$/.test(key)) return null;
   const [credential] = await db.select().from(accessCredentials).where(and(
     eq(accessCredentials.digest, await tokenHash(key)), eq(accessCredentials.kind, 'api_key')));
-  return credential ? principal(db, credential) : null;
+  const found = credential ? await principal(db, credential) : null;
+  if (found) await touch(db, credential.id);
+  return found;
 }
 
 export async function principalForAgentToken(db: Store, token: string, resource: string) {
@@ -110,7 +165,9 @@ export async function principalForAgentToken(db: Store, token: string, resource:
     .innerJoin(accessCredentials, eq(oauthFamilies.credentialId, accessCredentials.id))
     .where(and(eq(oauthTokens.digest, await tokenHash(token)), eq(oauthTokens.kind, 'access'),
       gt(oauthTokens.expiresAt, new Date()), eq(oauthFamilies.resource, resource)));
-  return record ? principal(db, record.credential, record.family) : null;
+  const found = record ? await principal(db, record.credential, record.family) : null;
+  if (found) await touch(db, record.credential.id);
+  return found;
 }
 
 export async function principalForJob(db: Store, id: string, familyId: string | null) {

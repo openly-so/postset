@@ -41,7 +41,7 @@ const allowed: Record<Operation, WorkspaceRole[]> = {
 
 const {
   organizationMemberships: memberships, workspaceMemberships: workspaceMembers, workspaces,
-  maintenanceTokens, organizations, invitations, auditLogs, users, sessions, authAccounts,
+  maintenanceTokens, organizations, invitations, auditLogs, users, sessions, authAccounts, socialAccounts,
 } = schema;
 
 function slug(name: string) {
@@ -159,7 +159,7 @@ export async function createOrganization(db: Database, human: Human, input: z.in
     const [organization] = await tx.insert(organizations).values({ name, slug: slug(name), createdBy: human.id }).returning();
     await tx.insert(memberships).values({ organizationId: organization.id, role: 'admin', userId: human.id });
     const [workspace] = await tx.insert(workspaces).values({
-      name: input.name, timezone: input.timezone, slug: slug(input.name), organizationId: organization.id, createdBy: human.id,
+      name: input.name, timezone: input.timezone, image: input.image, slug: slug(input.name), organizationId: organization.id, createdBy: human.id,
     }).returning();
     await tx.insert(auditLogs).values({ organizationId: organization.id, actorId: human.id, action: 'organization.created', subjectId: organization.id });
     return workspace;
@@ -194,6 +194,11 @@ export async function inviteMember(db: Database, human: Human, workspaceId: stri
   await db.transaction(async tx => {
     const workspace = await mutableWorkspace(tx, human, workspaceId, 'manage');
     if (workspace.status !== 'active') throw new AppError(409, 'This workspace is archived');
+    if (input.accountScope?.length) {
+      const owned = await tx.select({ id: socialAccounts.id }).from(socialAccounts)
+        .where(and(eq(socialAccounts.workspaceId, workspaceId), inArray(socialAccounts.id, input.accountScope)));
+      if (owned.length !== new Set(input.accountScope).size) throw new AppError(400, 'One or more selected social accounts are unavailable.');
+    }
     await tx.update(invitations).set({ revokedAt: new Date() }).where(and(
       eq(invitations.workspaceId, workspaceId), eq(invitations.email, input.email),
       isNull(invitations.acceptedAt), isNull(invitations.revokedAt),
@@ -228,12 +233,26 @@ export async function acceptInvitation(db: Database, human: Human, token: string
     if (existing?.role !== 'admin') {
       await tx.insert(workspaceMembers).values({
         workspaceId: workspace.id, organizationId: invitation.organizationId, userId: human.id, role: invitation.role,
+        accountScope: invitation.accountScope, canSelfApprove: invitation.role === 'editor' && invitation.canSelfApprove,
       }).onConflictDoNothing();
     }
     await tx.update(invitations).set({ acceptedAt: new Date() }).where(eq(invitations.id, invitation.id));
     await tx.insert(auditLogs).values({ organizationId: invitation.organizationId, actorId: human.id, action: 'invitation.accepted', subjectId: invitation.id });
     return workspace;
   });
+}
+
+/** What an invitation offers, for the person holding its link. Reveals nothing once it is used, revoked or expired. */
+export async function invitationPreview(db: Database, human: Human, token: string) {
+  const [row] = await db.select({
+    email: invitations.email, name: invitations.name, role: invitations.role, expiresAt: invitations.expiresAt,
+    workspace: workspaces.name, workspaceImage: workspaces.image, requiresApproval: workspaces.requiresApproval, inviter: users.name, inviterImage: users.image,
+  }).from(invitations)
+    .innerJoin(workspaces, and(eq(workspaces.id, invitations.workspaceId), eq(workspaces.status, 'active')))
+    .innerJoin(users, eq(users.id, invitations.createdBy))
+    .where(and(eq(invitations.hash, await tokenHash(token)), isNull(invitations.acceptedAt), isNull(invitations.revokedAt), gt(invitations.expiresAt, new Date())));
+  if (!row) throw new AppError(404, 'This invitation is no longer available. Ask for a new link.');
+  return { ...row, expiresAt: row.expiresAt.toISOString(), matches: row.email.toLowerCase() === human.email.toLowerCase() };
 }
 
 export async function resetFromMaintenance(db: Database, token: string, password: string) {
@@ -259,20 +278,30 @@ export async function resetFromMaintenance(db: Database, token: string, password
 
 export async function listWorkspaceMembers(db: Database, human: Human, workspaceId: string) {
   const workspace = await workspaceAccess(db, human, workspaceId, 'manage');
-  const admins = await db.select({ id: users.id, name: users.name, email: users.email })
+  const lastActive = sql<Date | null>`(select max(${sessions.updatedAt}) from ${sessions} where ${sessions.userId} = ${users.id})`;
+  const admins = await db.select({ id: users.id, name: users.name, email: users.email, image: users.image, lastActive })
     .from(memberships).innerJoin(users, eq(users.id, memberships.userId))
     .where(and(eq(memberships.organizationId, workspace.organizationId), eq(memberships.role, 'admin')));
-  const scoped = await db.select({ id: users.id, name: users.name, email: users.email, role: workspaceMembers.role })
+  const scoped = await db.select({ id: users.id, name: users.name, email: users.email, image: users.image, lastActive, role: workspaceMembers.role,
+    accountScope: workspaceMembers.accountScope, canSelfApprove: workspaceMembers.canSelfApprove })
     .from(workspaceMembers).innerJoin(users, eq(users.id, workspaceMembers.userId))
     .where(and(eq(workspaceMembers.workspaceId, workspace.id), eq(workspaceMembers.organizationId, workspace.organizationId)));
   const adminIds = new Set(admins.map(admin => admin.id));
-  const pending = await db.select({ id: invitations.id, email: invitations.email, role: invitations.role, expiresAt: invitations.expiresAt })
-    .from(invitations).where(and(eq(invitations.workspaceId, workspace.id), eq(invitations.organizationId, workspace.organizationId),
+  const pending = await db.select({ id: invitations.id, email: invitations.email, name: invitations.name, role: invitations.role,
+    expiresAt: invitations.expiresAt, createdAt: invitations.createdAt, invitedBy: users.name, accountScope: invitations.accountScope })
+    .from(invitations).leftJoin(users, eq(users.id, invitations.createdBy))
+    .where(and(eq(invitations.workspaceId, workspace.id), eq(invitations.organizationId, workspace.organizationId),
       isNull(invitations.acceptedAt), isNull(invitations.revokedAt), gt(invitations.expiresAt, new Date())))
     .orderBy(invitations.createdAt);
+  const accounts = await db.select({ id: socialAccounts.id, label: socialAccounts.label, provider: socialAccounts.provider, username: socialAccounts.username })
+    .from(socialAccounts).where(and(eq(socialAccounts.workspaceId, workspace.id), ne(socialAccounts.status, 'disconnected')));
   return {
-    members: [...admins.map(admin => ({ ...admin, role: 'admin' as const })), ...scoped.filter(member => !adminIds.has(member.id))],
+    members: [
+      ...admins.map(admin => ({ ...admin, role: 'admin' as const, accountScope: null, canSelfApprove: false })),
+      ...scoped.filter(member => !adminIds.has(member.id)),
+    ],
     invitations: pending,
+    accounts,
   };
 }
 

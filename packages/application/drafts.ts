@@ -4,13 +4,14 @@ import type { Database, DatabaseTransaction } from '../database/index.ts';
 import { publishEvent } from '../publishing/state.ts';
 import { requireScope } from './access.ts';
 import { tokenHash } from '../auth/secrets.ts';
-import { auditLogs, idempotencyRequests, mediaAssets, postMedia, posts } from '../database/schema.ts';
+import { auditLogs, idempotencyRequests, mediaAssets, postApprovals, postMedia, posts, users } from '../database/schema.ts';
 import type { draftCreate, draftUpdate } from '../contracts/posts.ts';
 import { AppError, listWorkspaces, mutableWorkspace, type Human } from './identity.ts';
+import { checkCampaign } from './campaigns.ts';
 
 type Attachment = { id: string; filename: string; mimeType: string };
 
-const columns = { id: posts.id, workspaceId: posts.workspaceId, body: posts.body, revision: posts.revision, updatedAt: posts.updatedAt };
+const columns = { id: posts.id, workspaceId: posts.workspaceId, body: posts.body, revision: posts.revision, updatedAt: posts.updatedAt, createdBy: posts.createdBy, campaignId: posts.campaignId, plannedAt: posts.plannedAt };
 
 async function attachments(db: Database | DatabaseTransaction, ids: string[]) {
   const groups = new Map<string, Attachment[]>();
@@ -51,7 +52,10 @@ export async function listDrafts(db: Database, human: Human) {
     inArray(posts.workspaceId, workspaces.map(workspace => workspace.id)), eq(posts.status, 'draft'),
   )).orderBy(desc(posts.updatedAt)).limit(200);
   const media = await attachments(db, visible.map(draft => draft.id));
-  return visible.map(draft => ({ ...draft, media: media.get(draft.id) ?? [] }));
+  const reviews = visible.length ? await db.select({ postId: postApprovals.postId, decision: postApprovals.decision, note: postApprovals.note,
+    createdAt: postApprovals.createdAt, reviewer: users.name }).from(postApprovals).innerJoin(users, eq(postApprovals.reviewerId, users.id))
+    .where(inArray(postApprovals.postId, visible.map(draft => draft.id))).orderBy(desc(postApprovals.createdAt)) : [];
+  return visible.map(draft => ({ ...draft, media: media.get(draft.id) ?? [], review: reviews.find(review => review.postId === draft.id) ?? null }));
 }
 
 export async function createDraft(db: Database, human: Human, input: z.infer<typeof draftCreate>, key?: string) {
@@ -77,6 +81,7 @@ export async function createDraft(db: Database, human: Human, input: z.infer<typ
     }
     const [post] = await tx.insert(posts).values({
       body: input.body, workspaceId: input.workspaceId, organizationId: workspace.organizationId, createdBy: human.id,
+      campaignId: await checkCampaign(tx, workspace.id, input.campaignId), plannedAt: input.plannedAt ? new Date(input.plannedAt) : null,
     }).returning(columns);
     if (human.delegation) await tx.insert(auditLogs).values({
       organizationId: workspace.organizationId, actorId: human.id, credentialId: human.delegation.id,
@@ -98,6 +103,8 @@ export async function updateDraft(db: Database, human: Human, postId: string, in
     const workspace = await mutableWorkspace(tx, human, entry.workspaceId, 'compose');
     const [post] = await tx.update(posts).set({
       body: input.body, revision: sql`${posts.revision} + 1`, updatedAt: new Date(),
+      ...(input.campaignId !== undefined ? { campaignId: await checkCampaign(tx, workspace.id, input.campaignId) } : {}),
+      ...(input.plannedAt !== undefined ? { plannedAt: input.plannedAt ? new Date(input.plannedAt) : null } : {}),
     }).where(and(
       eq(posts.id, postId), eq(posts.workspaceId, workspace.id), eq(posts.organizationId, workspace.organizationId),
       eq(posts.status, 'draft'), eq(posts.revision, input.revision),
@@ -110,5 +117,23 @@ export async function updateDraft(db: Database, human: Human, postId: string, in
     if (input.mediaIds) await replaceMedia(tx, post.id, workspace.id, workspace.organizationId, input.mediaIds);
     await publishEvent(tx, { id: post.id, workspaceId: workspace.id, organizationId: workspace.organizationId }, 'post.updated');
     return { ...post, media: (await attachments(tx, [post.id])).get(post.id) ?? [] };
+  });
+}
+
+/** Discards a draft. Authors may discard their own drafts; Supervisors and Admins may discard any. */
+export async function deleteDraft(db: Database, human: Human, postId: string) {
+  requireScope(human, 'posts:write');
+  return db.transaction(async tx => {
+    const [entry] = await tx.select({ workspaceId: posts.workspaceId, createdBy: posts.createdBy }).from(posts).where(and(eq(posts.id, postId), eq(posts.status, 'draft')));
+    if (!entry) throw new AppError(404, 'Draft not found');
+    const workspace = await mutableWorkspace(tx, human, entry.workspaceId, entry.createdBy === human.id ? 'compose' : 'approve');
+    const [removed] = await tx.delete(posts).where(and(
+      eq(posts.id, postId), eq(posts.workspaceId, workspace.id), eq(posts.organizationId, workspace.organizationId), eq(posts.status, 'draft'),
+    )).returning({ id: posts.id });
+    if (!removed) throw new AppError(404, 'Draft not found');
+    await tx.insert(auditLogs).values({
+      organizationId: workspace.organizationId, actorId: human.id, credentialId: human.delegation?.id, action: 'draft.deleted', subjectId: postId,
+    });
+    await publishEvent(tx, { id: postId, workspaceId: workspace.id, organizationId: workspace.organizationId }, 'post.deleted');
   });
 }

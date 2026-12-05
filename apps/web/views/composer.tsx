@@ -1,7 +1,9 @@
-import { ImagePlus, Sparkles, X } from 'lucide-react';
-import { useEffect, useEffectEvent, useRef, useState, type FormEvent } from 'react';
+import { CalendarDays, Check, ChevronDown, Clock3, Plus, Sparkles, Trash2, X } from 'lucide-react';
+import { useEffect, useEffectEvent, useRef, useState, type CSSProperties, type FormEvent } from 'react';
 import { request, type Workspace } from '../client.ts';
-import { Network, useAccounts } from './social.tsx';
+import { NetworkDot, networkColor, networkName } from '../ui.tsx';
+import { useAccounts, type SocialAccount } from './social.tsx';
+import { localToInstant, useCampaigns } from './calendar.tsx';
 import type { TiktokOptions, YoutubeOptions } from '../../../packages/social/provider.ts';
 import { TiktokFields } from './tiktok.tsx';
 
@@ -11,10 +13,21 @@ type Destination = { body?: string; includeMedia: boolean; youtube?: YoutubeOpti
 const privateVideo: YoutubeOptions = { title: '', visibility: 'private', madeForKids: false };
 
 export type Attachment = { id: string; filename: string; mimeType: string };
-export type Draft = { id: string; workspaceId: string; body: string; revision: number; updatedAt: string; media: Attachment[] };
+export type Review = { decision: 'approve' | 'reject' | 'request_changes'; note: string | null; createdAt: string; reviewer: string };
+export type Draft = { id: string; workspaceId: string; body: string; revision: number; updatedAt: string; media: Attachment[]; createdBy?: string; review?: Review | null; campaignId?: string | null; plannedAt?: string | null };
 
 const allowedTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'video/mp4']);
 const mediaPath = (id: string) => `/api/v1/media/${id}/content`;
+/** Character limits each network enforces on a post's text. */
+const limits: Record<string, number> = { x: 280, bluesky: 300, threads: 500, pinterest: 800, google_business: 1500, instagram: 2200, tiktok: 2200, linkedin: 3000, youtube: 5000, facebook: 63206 };
+const actions: Record<string, string[]> = {
+  x: ['Reply', 'Repost', 'Like', 'Share'], bluesky: ['Reply', 'Repost', 'Like', 'Share'], threads: ['Like', 'Reply', 'Repost', 'Share'],
+  linkedin: ['Like', 'Comment', 'Repost', 'Send'], instagram: ['Like', 'Comment', 'Share', 'Save'], facebook: ['Like', 'Comment', 'Share'],
+};
+const thumbs = ['linear-gradient(135deg,#ffe3d6,#ffd0e0)', 'linear-gradient(135deg,#dbe7ff,#e6dcff)', 'linear-gradient(135deg,#cdf5e6,#e0f2fe)', 'linear-gradient(135deg,#fde68a,#fed7aa)'];
+const slots = [[6, 9], [9, 12], [12, 15], [15, 18], [18, 21], [21, 24]];
+const weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+const pad = (value: number) => String(value).padStart(2, '0');
 
 async function attach(workspaceId: string, file: File) {
   if (!file.size || file.size > 25 * 1024 * 1024 || !allowedTypes.has(file.type)) {
@@ -32,30 +45,81 @@ async function attach(workspaceId: string, file: File) {
   return { id: intent.id, filename: file.name, mimeType: file.type };
 }
 
-export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, rewrite }: {
+/** The wall-clock value of an instant in a time zone, as a datetime-local string. */
+function zonedLocal(iso: string, zone: string) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: zone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+    .formatToParts(new Date(iso)).map(part => [part.type, part.value]));
+  return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
+}
+function describe(local: string, zone: string) {
+  if (!local) return '';
+  const [date, time] = local.split('T');
+  const day = new Intl.DateTimeFormat('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' }).format(new Date(date + 'T12:00:00Z'));
+  const abbreviation = new Intl.DateTimeFormat('en-US', { timeZone: zone, timeZoneName: 'short' }).formatToParts(localToInstant(local, zone))
+    .find(part => part.type === 'timeZoneName')?.value ?? '';
+  return { day, time, abbreviation };
+}
+const weekdayOf = (local: string) => (new Date(local.slice(0, 10) + 'T12:00:00Z').getUTCDay() + 6) % 7;
+
+function useBestTimes(workspaceId: string) {
+  const [grid, setGrid] = useState<number[][]>();
+  useEffect(() => {
+    let live = true;
+    request<{ bestTimes: number[][] }>(`/api/v1/workspaces/${workspaceId}/analytics?days=90`).then(result => { if (live) setGrid(result.bestTimes); }).catch(() => undefined);
+    return () => { live = false; };
+  }, [workspaceId]);
+  return grid;
+}
+
+function Preview({ account, workspace, body, media }: { account?: SocialAccount; workspace: string; body: string; media: Attachment[] }) {
+  const provider = account?.provider;
+  return <article className="cp-card">
+    <header><span className="cp-avatar">{(account?.label || workspace).slice(0, 1).toUpperCase()}</span>
+      <span className="cp-who"><b>{account?.label || workspace}</b><small>{account?.username ? `@${account.username.replace(/^@/, '')} · ` : ''}now</small></span>
+      {provider && <NetworkDot provider={provider} size={24} />}</header>
+    <p>{body || <span className="muted">Your post will appear here.</span>}</p>
+    {!!media.length && <div className={`cp-media n${Math.min(media.length, 4)}`}>{media.slice(0, 4).map((item, index) => item.mimeType.startsWith('image/')
+      ? <img key={item.id} src={mediaPath(item.id)} alt={item.filename} />
+      : <video key={item.id} src={mediaPath(item.id)} muted style={{ background: thumbs[index % 4] }} />)}</div>}
+    <footer aria-hidden="true">{(actions[provider ?? ''] ?? ['Like', 'Comment', 'Share']).map(label => <span key={label}>{label}</span>)}</footer>
+  </article>;
+}
+
+export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, rewrite, close, connect }: {
   draft?: Draft; workspaces: Workspace[]; selected: string; onSave: () => void; onDraftSaved: (draft: Draft) => void; rewrite: boolean;
+  close?: () => void; connect?: () => void;
 }) {
   const preferred = workspaces.find(item => item.id === selected);
   const [workspaceId, setWorkspaceId] = useState(draft?.workspaceId ?? preferred?.id ?? workspaces[0]?.id ?? '');
+  const workspace = workspaces.find(item => item.id === workspaceId);
+  const zone = workspace?.timezone ?? 'UTC';
   const [body, setBody] = useState(draft?.body ?? '');
   const [media, setMedia] = useState(draft?.media ?? []);
+  const [campaignId, setCampaignId] = useState<string | null>(draft?.campaignId ?? null);
+  const [localDate, setLocalDate] = useState(draft?.plannedAt ? zonedLocal(draft.plannedAt, zone) : '');
   const [error, setError] = useState('');
   const [activity, setActivity] = useState('');
   const [persisted, setPersisted] = useState(draft);
-  const completed = useRef<{ workspaceId: string; body: string; mediaIds: string[]; draft: Draft } | undefined>(draft
-    ? { workspaceId: draft.workspaceId, body: draft.body, mediaIds: draft.media.map(item => item.id), draft } : undefined);
+  const [mode, setMode] = useState<'same' | 'custom'>('same');
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  type Snapshot = { workspaceId: string; body: string; mediaIds: string[]; campaignId: string | null; plannedAt: string | null; draft: Draft };
+  const completed = useRef<Snapshot | undefined>(draft ? {
+    workspaceId: draft.workspaceId, body: draft.body, mediaIds: draft.media.map(item => item.id),
+    campaignId: draft.campaignId ?? null, plannedAt: draft.plannedAt ?? null, draft,
+  } : undefined);
   const saving = useRef<Promise<Draft> | null>(null);
   const lock = useRef(false);
+  const picker = useRef<HTMLInputElement>(null);
   const [destinations, setDestinations] = useState<Record<string, Destination>>({});
-  const [previewId, setPreviewId] = useState('');
-  const [localDate, setLocalDate] = useState('');
+  const [focusId, setFocusId] = useState('');
   const load = useAccounts(workspaceId);
+  const [campaigns] = useCampaigns(workspaceId);
+  const best = useBestTimes(workspaceId);
   const available = load?.result?.accounts.filter(account => account.canPublish) ?? [];
   const active = available.filter(account => destinations[account.id]);
-  const preview = active.find(account => account.id === previewId) ?? active[0];
-  const previewBody = (preview ? destinations[preview.id]?.body : undefined) ?? body;
-  const showMedia = !preview || destinations[preview.id].includeMedia;
-  const workspace = workspaces.find(item => item.id === workspaceId);
+  const focus = active.find(account => account.id === focusId) ?? active[0];
+  const focusBody = (focus ? destinations[focus.id]?.body : undefined) ?? body;
+  const previewMedia = !focus || destinations[focus.id].includeMedia ? media : [];
   const readonly = !workspace || workspace.role === 'viewer' || workspace.status !== 'active';
   const review = workspace?.role === 'editor' && workspace.requiresApproval && !workspace.canSelfApprove;
   const video = media.length === 1 && media[0].mimeType === 'video/mp4' ? mediaPath(media[0].id) : undefined;
@@ -63,6 +127,22 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
     const destination = destinations[account.id];
     return !!destination.confirmation && destination.confirmation.video === video && destination.confirmation.caption === (destination.body ?? body);
   });
+  const plannedAt = localDate ? localToInstant(localDate, zone).toISOString() : null;
+  const strictest = active.reduce<SocialAccount | undefined>((current, account) => (limits[account.provider] ?? Infinity) < (limits[current?.provider ?? ''] ?? Infinity) ? account : current, undefined);
+  const counted = mode === 'custom' && focus ? focus : strictest;
+  const countedText = mode === 'custom' && focus ? focusBody : (counted ? destinations[counted.id]?.body ?? body : body);
+  const limit = counted ? limits[counted.provider] : undefined;
+  const length = Array.from(countedText).length;
+  const when = describe(localDate, zone);
+  const peak = best ? Math.max(0, ...best.flat()) : 0;
+  const bestSlot = (() => {
+    if (!best || !peak) return null;
+    const row = localDate ? weekdayOf(localDate) : best.findIndex(cells => cells.includes(peak));
+    const values = best[row] ?? [];
+    const column = values.indexOf(Math.max(...values));
+    if (column < 0 || !values[column]) return null;
+    return { row, start: slots[column][0], end: slots[column][1] };
+  })();
 
   async function run(label: string, action: () => Promise<void>) {
     if (lock.current) return;
@@ -78,13 +158,13 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
     const mediaIds = media.map(item => item.id);
     if (saving.current) await saving.current;
     const previous = completed.current;
-    if (previous?.workspaceId === workspaceId && previous.body === body &&
-      previous.mediaIds.join(',') === mediaIds.join(',')) return previous.draft;
+    if (previous?.workspaceId === workspaceId && previous.body === body && previous.mediaIds.join(',') === mediaIds.join(',')
+      && previous.campaignId === campaignId && previous.plannedAt === plannedAt) return previous.draft;
     const path = previous ? `/api/v1/drafts/${previous.draft.id}` : '/api/v1/drafts';
     const pending = request<{ draft: Draft }>(path, previous
-      ? { body, mediaIds, revision: previous.draft.revision }
-      : { workspaceId, body, mediaIds }).then(({ draft: latest }) => {
-      completed.current = { body, workspaceId, mediaIds, draft: latest };
+      ? { body, mediaIds, campaignId, plannedAt, revision: previous.draft.revision }
+      : { workspaceId, body, mediaIds, campaignId, plannedAt }).then(({ draft: latest }) => {
+      completed.current = { body, workspaceId, mediaIds, campaignId, plannedAt, draft: latest };
       setPersisted(latest);
       onDraftSaved(latest);
       return latest;
@@ -101,13 +181,13 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
     if (readonly || (!persisted && !body.trim() && !media.length) || activity || error) return;
     const handle = window.setTimeout(autosave, 1400);
     return () => window.clearTimeout(handle);
-  }, [body, media, workspaceId, readonly, activity, error, persisted]);
+  }, [body, media, workspaceId, campaignId, plannedAt, readonly, activity, error, persisted]);
 
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (activity || readonly) return;
+  function finish() {
+    if (readonly || (!persisted && !body.trim() && !media.length)) { close?.(); return; }
     void run('Saving draft…', async () => { await save(); onSave(); });
   }
+  function submit(event: FormEvent<HTMLFormElement>) { event.preventDefault(); finish(); }
 
   function publish(type: 'now' | 'scheduled') {
     if (!confirmed || !active.length || (type === 'scheduled' && !localDate)) return;
@@ -125,116 +205,151 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
     });
   }
 
-  return <form className="composer" onSubmit={submit}>
-    <div className="composer-editor">
-      <label className="field">Workspace
-        <select value={workspaceId} onChange={event => { setWorkspaceId(event.target.value); setDestinations({}); setPreviewId(''); }} disabled={readonly || !!persisted || !!media.length || !!activity}>
-          {workspaces.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
-        </select>
-      </label>
-      {!readonly && !!available.length && load?.result?.canSchedule && <fieldset className="destination-picker">
-        <legend>Post to</legend>
-        {available.map(account => <button key={account.id} className="destination-option" type="button" aria-pressed={!!destinations[account.id]}
-          title={account.label} aria-label={`Post to ${account.label}`} onClick={() => {
-            const next = { ...destinations };
-            if (next[account.id]) delete next[account.id];
-            else next[account.id] = { includeMedia: account.provider !== 'linkedin', ...(account.provider === 'youtube' ? { youtube: privateVideo } : {}) };
-            setDestinations(next);
-            setPreviewId(account.id);
-          }}><Network provider={account.provider} /></button>)}
-      </fieldset>}
-      <div className="composer-box">
-        <label className="field">Content
-          <textarea value={body} readOnly={readonly} disabled={!!activity} maxLength={20000} onChange={event => setBody(event.target.value)} placeholder="What are you sharing?" rows={8} />
-        </label>
-        <div className="attachment-list">
-          {media.map(item => <div key={item.id} className="attachment">
-            <a href={mediaPath(item.id)}>{item.mimeType.startsWith('image/') ? <img src={mediaPath(item.id)} alt={item.filename} /> : item.filename}</a>
-            {!readonly && <button className="icon-button" disabled={!!activity} type="button" aria-label={`Remove ${item.filename}`}
-              onClick={() => setMedia(list => list.filter(entry => entry.id !== item.id))}><X size={15} /></button>}
-          </div>)}
-          {!readonly && media.length < 4 && <label className="secondary attachment-picker">
-            <ImagePlus size={17} /> Add media
-            <input type="file" className="sr-only" aria-label="Add media" accept="image/png,image/jpeg,image/webp,video/mp4" disabled={!!activity}
-              onChange={event => {
-                const file = event.target.files?.[0];
-                event.target.value = '';
-                if (file) void run('Uploading media…', async () => {
-                  const uploaded = await attach(workspaceId, file);
-                  setMedia(list => [...list, uploaded]);
-                });
-              }} />
-          </label>}
-        </div>
-        {rewrite && !readonly && <div className="composer-tools">
-          <button className="secondary" type="button" disabled={!!activity || !body.trim()} onClick={() => void run('Rewriting…', async () => {
-            const result = await request<{ content: string }>(`/api/v1/workspaces/${workspaceId}/rewrite`, { content: body });
-            setBody(result.content);
-          })}><Sparkles size={16} /> Rewrite with AI</button>
+  function toggle(account: SocialAccount) {
+    const next = { ...destinations };
+    if (next[account.id]) delete next[account.id];
+    else next[account.id] = { includeMedia: account.provider !== 'linkedin', ...(account.provider === 'youtube' ? { youtube: privateVideo } : {}) };
+    setDestinations(next);
+    setFocusId(account.id);
+    if (!Object.keys(next).length) setMode('same');
+  }
+  const update = (id: string, patch: Partial<Destination>) => setDestinations(previous => ({ ...previous, [id]: { ...previous[id], ...patch } }));
+  const editing = mode === 'custom' && focus;
+  const text = editing ? destinations[focus.id]?.body ?? body : body;
+
+  return <form className="cp" onSubmit={submit}>
+    <header className="cp-head">
+      <h2 id="modal-heading">{draft ? 'Edit post' : 'New post'}</h2>
+      {!readonly && <span className={`cp-status ${persisted ? 'saved' : ''}`}><i />{activity === 'Saving draft…' ? 'Saving…' : persisted ? 'Draft · autosaved' : 'New draft'}</span>}
+      {workspaces.length > 1 && !persisted && !media.length && <label className="cp-space"><span className="sr-only">Workspace</span>
+        <select value={workspaceId} disabled={!!activity} onChange={event => { setWorkspaceId(event.target.value); setDestinations({}); setFocusId(''); setCampaignId(null); }}>
+          {workspaces.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}</select><ChevronDown size={14} /></label>}
+      <span className="page-spacer" />
+      <button type="button" className="sq-btn" aria-label="Close" onClick={finish}><X size={17} /></button>
+    </header>
+    <div className="cp-body">
+      <div className="cp-left">
+        {!readonly && <div className="cp-group"><span className="cp-label">Post to</span>
+          <div className="cp-accounts">
+            {available.map(account => {
+              const on = !!destinations[account.id];
+              return <button key={account.id} type="button" className={on ? 'cp-acct on' : 'cp-acct'} aria-pressed={on} disabled={!load?.result?.canSchedule}
+                title={`${account.label} · ${networkName(account.provider)}`} aria-label={`Post to ${account.label} on ${networkName(account.provider)}`} style={{ '--net-ring': networkColor(account.provider) } as CSSProperties} onClick={() => toggle(account)}>
+                <NetworkDot provider={account.provider} size={42} />{on && <i><Check size={9} strokeWidth={3.5} /></i>}</button>;
+            })}
+            {connect && workspace?.role !== 'editor' && <button type="button" className="cp-acct add" aria-label="Connect another account" title="Connect another account" onClick={connect}><Plus size={16} /></button>}
+          </div>
+          {load?.result && !available.length && <p className="muted small">No connected accounts can publish yet. {connect && workspace?.role !== 'editor' ? 'Connect one to schedule this post.' : 'Ask an Admin to connect one.'}</p>}
+          {load?.result && available.length > 0 && !load.result.canSchedule && <p className="muted small">Publishing isn’t available on this workspace yet. You can still write and save drafts.</p>}
         </div>}
-      </div>
-      {!!active.length && <div className="fields">
-        {active.map(account => <details className="destination-detail" key={account.id} open={account.provider === 'tiktok' || undefined}>
-          <summary>{account.label} settings</summary>
-          <label className="field">Custom text for {account.label}
-            <textarea rows={3} value={destinations[account.id]?.body ?? ''} maxLength={20000} placeholder="Use the main content"
-              onChange={event => setDestinations(previous => ({ ...previous, [account.id]: {
-                ...previous[account.id], body: event.target.value || undefined,
-              } }))} />
-          </label>
-          {!['linkedin', 'youtube', 'tiktok'].includes(account.provider) && <label className="check-field"><input type="checkbox" checked={destinations[account.id].includeMedia}
-            onChange={event => setDestinations(previous => ({ ...previous, [account.id]: {
-              ...previous[account.id], includeMedia: event.target.checked,
-            } }))} /> Include media</label>}
-          {account.provider === 'youtube' && <div className="fields">
-            <label className="field">Video title <input maxLength={100} value={destinations[account.id].youtube?.title ?? ''}
-              onChange={event => setDestinations(previous => ({ ...previous, [account.id]: {
-                ...previous[account.id], youtube: { ...previous[account.id].youtube ?? privateVideo, title: event.target.value },
-              } }))} /></label>
-            <label className="field">Visibility <select value={destinations[account.id].youtube?.visibility ?? 'private'}
-              onChange={event => {
-                const visibility = event.target.value as YoutubeOptions['visibility'];
-                setDestinations(previous => ({ ...previous, [account.id]: {
-                  ...previous[account.id], youtube: { ...previous[account.id].youtube ?? privateVideo, visibility },
-                } }));
-              }}>
+        <div className="cp-box">
+          <div className="cp-tabs" role="tablist">
+            <button type="button" role="tab" aria-selected={mode === 'same'} onClick={() => setMode('same')}>Same text everywhere</button>
+            <button type="button" role="tab" aria-selected={mode === 'custom'} disabled={!active.length} title={active.length ? undefined : 'Choose networks first'}
+              onClick={() => setMode('custom')}>Customize per network</button>
+            {mode === 'custom' && <span className="cp-nets">{active.map(account => <button type="button" key={account.id} aria-pressed={focus?.id === account.id}
+              aria-label={`Edit text for ${account.label} on ${networkName(account.provider)}`} onClick={() => setFocusId(account.id)}>
+              <NetworkDot provider={account.provider} size={22} />{destinations[account.id]?.body !== undefined && <i />}</button>)}</span>}
+          </div>
+          <textarea value={text} readOnly={readonly} disabled={!!activity} maxLength={20000} rows={6} aria-label={editing ? `Text for ${focus.label}` : 'Post text'}
+            placeholder={editing ? 'Uses the shared text until you change it' : 'What are you sharing?'}
+            onChange={event => editing ? update(focus.id, { body: event.target.value === body ? undefined : event.target.value }) : setBody(event.target.value)} />
+          {editing && destinations[focus.id]?.body !== undefined && <button type="button" className="cp-reset" onClick={() => update(focus.id, { body: undefined })}>Use shared text for {networkName(focus.provider)}</button>}
+          <div className="cp-attachments">
+            {media.map((item, index) => <div key={item.id} className="cp-thumb" style={{ background: thumbs[index % 4] }}>
+              {item.mimeType.startsWith('image/') ? <img src={mediaPath(item.id)} alt={item.filename} /> : <span>{item.filename}</span>}
+              {!readonly && <button type="button" disabled={!!activity} aria-label={`Remove ${item.filename}`} onClick={() => setMedia(list => list.filter(entry => entry.id !== item.id))}><X size={12} /></button>}
+            </div>)}
+            {!readonly && media.length < 4 && <label className="cp-thumb add">+ Media
+              <input type="file" className="sr-only" accept="image/png,image/jpeg,image/webp,video/mp4" disabled={!!activity}
+                onChange={event => {
+                  const file = event.target.files?.[0];
+                  event.target.value = '';
+                  if (file) void run('Uploading media…', async () => {
+                    const uploaded = await attach(workspaceId, file);
+                    setMedia(list => [...list, uploaded]);
+                  });
+                }} /></label>}
+          </div>
+          <div className="cp-tools">
+            {rewrite && !readonly && ([['clarity', 'Rewrite with AI'], ['shorter', 'Shorter'], ['hashtags', 'Add hashtags'], ['thread', 'Thread it']] as const).map(([style, label], index) =>
+              <button key={style} type="button" className={index ? 'chip' : 'chip dark'} disabled={!!activity || !text.trim()} onClick={() => void run('Rewriting…', async () => {
+                const result = await request<{ content: string }>(`/api/v1/workspaces/${workspaceId}/rewrite`, { content: text, style });
+                if (editing) update(focus.id, { body: result.content }); else setBody(result.content);
+              })}>{!index && <Sparkles size={13} />}{label}</button>)}
+            <span className="page-spacer" />
+            <span className={limit && length > limit ? 'cp-count over' : 'cp-count'}>{limit ? `${length} / ${limit} · ${networkName(counted!.provider)}` : `${length} characters`}</span>
+          </div>
+        </div>
+        {editing && ((!['linkedin', 'youtube', 'tiktok'].includes(focus.provider) && media.length > 0) || focus.provider === 'youtube' || focus.provider === 'tiktok') && <div className="cp-extra">
+          {!['linkedin', 'youtube', 'tiktok'].includes(focus.provider) && media.length > 0 && <label className="check-field"><input type="checkbox" checked={destinations[focus.id].includeMedia}
+            onChange={event => update(focus.id, { includeMedia: event.target.checked })} /> Include media on {networkName(focus.provider)}</label>}
+          {focus.provider === 'youtube' && <div className="two-col">
+            <label className="fld"><span>Video title</span><input className="input" maxLength={100} value={destinations[focus.id].youtube?.title ?? ''}
+              onChange={event => update(focus.id, { youtube: { ...destinations[focus.id].youtube ?? privateVideo, title: event.target.value } })} /></label>
+            <label className="fld"><span>Visibility</span><select className="input select" value={destinations[focus.id].youtube?.visibility ?? 'private'}
+              onChange={event => update(focus.id, { youtube: { ...destinations[focus.id].youtube ?? privateVideo, visibility: event.target.value as YoutubeOptions['visibility'] } })}>
               <option value="private">Private</option>
-              {account.publicVideo && <><option value="unlisted">Unlisted</option><option value="public">Public</option></>}
+              {focus.publicVideo && <><option value="unlisted">Unlisted</option><option value="public">Public</option></>}
             </select></label>
-            <label className="check-field"><input type="checkbox" checked={destinations[account.id].youtube?.madeForKids ?? false}
-              onChange={event => setDestinations(previous => ({ ...previous, [account.id]: {
-                ...previous[account.id], youtube: { ...previous[account.id].youtube ?? privateVideo, madeForKids: event.target.checked },
-              } }))} /> This video is made for kids</label>
+            <label className="check-field"><input type="checkbox" checked={destinations[focus.id].youtube?.madeForKids ?? false}
+              onChange={event => update(focus.id, { youtube: { ...destinations[focus.id].youtube ?? privateVideo, madeForKids: event.target.checked } })} /> This video is made for kids</label>
           </div>}
-          {account.provider === 'tiktok' && <TiktokFields workspace={workspaceId} account={account.id} label={account.label}
-            video={video} caption={destinations[account.id].body ?? body} onConfirm={options => setDestinations(previous => ({
-              ...previous, [account.id]: { ...previous[account.id], confirmation: options ? {
-                options, caption: previous[account.id].body ?? body, video,
-              } : undefined },
-            }))} />}
-        </details>)}
-        <label className="field">Scheduled time · {workspace?.timezone}
-          <input type="datetime-local" value={localDate} onChange={event => setLocalDate(event.target.value)} /></label>
-      </div>}
-      {error && <p className="error" role="alert">{error}</p>}
-      {activity && <p role="status">{activity}</p>}
+          {focus.provider === 'tiktok' && <TiktokFields workspace={workspaceId} account={focus.id} label={focus.label}
+            video={video} caption={destinations[focus.id].body ?? body} onConfirm={options => update(focus.id, { confirmation: options ? {
+              options, caption: destinations[focus.id].body ?? body, video,
+            } : undefined })} />}
+        </div>}
+        {!confirmed && mode === 'same' && <p className="muted small">TikTok needs its posting options. Open <button type="button" className="link-action" onClick={() => {
+          setMode('custom'); setFocusId(active.find(account => account.provider === 'tiktok')?.id ?? '');
+        }}>Customize per network</button> to confirm them.</p>}
+        {!readonly && <div className="cp-row">
+          <div className="cp-field"><span id="cp-when-label">When</span>
+            <span className={localDate ? 'cp-input cp-when' : 'cp-input cp-when empty'}>
+              <button type="button" className="cp-when-btn" disabled={!!activity} aria-labelledby="cp-when-label cp-when-value"
+                onClick={() => { try { picker.current?.showPicker(); } catch { picker.current?.focus(); } }}>
+                <CalendarDays size={16} /><span id="cp-when-value">{when ? `${when.day} · ${when.time}` : 'Pick a date and time'}</span></button>
+              <input ref={picker} type="datetime-local" className="cp-when-native" tabIndex={-1} aria-hidden="true" value={localDate} onChange={event => setLocalDate(event.target.value)} />
+              {localDate && <button type="button" className="cp-clear" aria-label="Clear date and time" onClick={() => setLocalDate('')}><X size={13} /></button>}</span></div>
+          <label className="cp-field"><span>Campaign</span>
+            <span className="cp-input"><i className="cp-dot" style={{ background: campaigns.find(item => item.id === campaignId)?.color ?? '#cbd5e1' }} />
+              <select value={campaignId ?? ''} disabled={!!activity} onChange={event => setCampaignId(event.target.value || null)}>
+                <option value="">No campaign</option>{campaigns.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select><ChevronDown size={15} /></span></label>
+        </div>}
+        {!readonly && bestSlot && <button type="button" className="cp-best" onClick={() => {
+          const today = new Date();
+          const date = localDate ? localDate.slice(0, 10) : (() => {
+            const shift = (bestSlot.row - (today.getDay() + 6) % 7 + 7) % 7 || 7;
+            const target = new Date(today.getFullYear(), today.getMonth(), today.getDate() + shift);
+            return `${target.getFullYear()}-${pad(target.getMonth() + 1)}-${pad(target.getDate())}`;
+          })();
+          setLocalDate(`${date}T${pad(bestSlot.start)}:00`);
+        }}><Clock3 size={13} />Best time for this audience: {localDate ? '' : `${weekdays[bestSlot.row]} `}{pad(bestSlot.start)}:00–{pad(bestSlot.end % 24)}:00</button>}
+        {error && <p className="error" role="alert">{error}</p>}
+        {activity && activity !== 'Saving draft…' && <p role="status" className="muted small">{activity}</p>}
+      </div>
+      <aside className="cp-right" aria-label="Preview">
+        <div className="cp-preview-head"><span className="cp-label">Preview</span><span className="page-spacer" />
+          {active.map(account => <button type="button" key={account.id} aria-label={`Preview on ${account.label}, ${networkName(account.provider)}`}
+            aria-pressed={focus?.id === account.id} className="cp-pv" onClick={() => setFocusId(account.id)}><NetworkDot provider={account.provider} size={30} /></button>)}</div>
+        <Preview account={focus} workspace={workspace?.name ?? 'Postset'} body={focusBody} media={previewMedia} />
+        <p className="cp-note">Approximate preview. Each network may crop media and truncate long text differently.</p>
+      </aside>
     </div>
-    <aside className="composer-preview" aria-label="Preview">
-      <div className="preview-heading"><h3>Preview</h3>
-        <div className="preview-select">{active.map(account => <button type="button" aria-label={`Preview for ${account.label}`}
-          aria-pressed={preview?.id === account.id} className="destination-option" key={account.id} onClick={() => setPreviewId(account.id)}><Network provider={account.provider} /></button>)}</div></div>
-      <article><header><span className="avatar">{workspace?.name.slice(0, 1).toUpperCase() ?? 'P'}</span><strong>{preview?.label ?? workspace?.name ?? 'Postset'}</strong></header>
-        <p>{previewBody || 'Your draft will appear here.'}</p>
-        {showMedia && !!media.length && <div className="preview-media">{media.map(item => item.mimeType.startsWith('image/')
-          ? <img src={mediaPath(item.id)} alt={item.filename} key={item.id} />
-          : <a href={mediaPath(item.id)} key={item.id}>{item.filename}</a>)}</div>}
-      </article>
-    </aside>
-    {!readonly && <footer><button className={active.length ? 'secondary' : 'primary'} disabled={!!activity}>Save draft</button>
-      {!!active.length && <><button type="button" className="secondary" disabled={!!activity || !confirmed} onClick={() => publish('now')}>
-        {review ? 'Request review' : 'Post now'}</button>
-        <button type="button" className="primary schedule-button" disabled={!!activity || !localDate || !confirmed} onClick={() => publish('scheduled')}>
-          {review ? 'Request scheduled review' : 'Schedule'}</button></>}
+    {!readonly && <footer className="cp-foot">
+      {persisted && (confirmDiscard
+        ? <span className="cp-confirm">Discard this draft? <button type="button" className="btn btn-danger" disabled={!!activity} onClick={() => void run('Discarding…', async () => {
+          await request(`/api/v1/drafts/${persisted.id}/delete`, {});
+          onSave();
+        })}>Discard</button><button type="button" className="btn" onClick={() => setConfirmDiscard(false)}>Keep</button></span>
+        : <button type="button" className="cp-discard" onClick={() => setConfirmDiscard(true)}><Trash2 size={15} />Discard</button>)}
+      <span className="page-spacer" />
+      <span className="cp-summary">{active.length ? `${active.length} ${active.length === 1 ? 'network' : 'networks'}` : 'No networks selected'}
+        {when ? ` · ${when.day} · ${when.time} ${when.abbreviation}` : ''}</span>
+      {!active.length && <button type="submit" className="btn tall" disabled={!!activity}>Save draft</button>}
+      <button type="button" className="btn tall" disabled={!!activity || !active.length || !confirmed} onClick={() => publish('now')}>{review ? 'Request review' : 'Post now'}</button>
+      <button type="button" className="btn btn-accent tall" disabled={!!activity || !active.length || !localDate || !confirmed} onClick={() => publish('scheduled')}>
+        {review ? 'Request scheduled review' : 'Schedule'}</button>
     </footer>}
   </form>;
 }

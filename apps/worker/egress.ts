@@ -15,6 +15,9 @@ const smtp = loadSmtp(process.env);
 const mail = z.discriminatedUnion('template', [
   z.object({ id: z.uuid(), recipient: z.email(), template: z.literal('otp'), value: z.string().regex(/^\d{6}$/) }),
   z.object({ id: z.uuid(), recipient: z.email(), template: z.literal('reset'), value: z.url({ protocol: /^https$/ }).max(4000) }),
+  z.object({ id: z.uuid(), recipient: z.email(), template: z.literal('invite'), value: z.string().max(4000) }),
+  z.object({ id: z.uuid(), recipient: z.email(), template: z.literal('weekly'), value: z.string().max(11000) }),
+  z.object({ id: z.uuid(), recipient: z.email(), template: z.literal('notice'), value: z.string().max(4000) }),
 ]);
 
 const input = z.discriminatedUnion('action', [
@@ -62,15 +65,25 @@ relay.post('/mail/verify', async context => {
   try { await verifySmtp(smtp); return context.json({ status: 'verified' }); }
   catch { return context.json({ error: 'smtp_unavailable' }, 503); }
 });
+// Links in relayed mail must point at this deployment, so a compromised Worker can't send phishing links from the operator's domain.
+function trustedLinks(template: string, value: string) {
+  const local = (url: unknown) => typeof url === 'string' && URL.canParse(url) && new URL(url).origin === process.env.APP_URL;
+  if (template === 'reset') return local(value);
+  if (template !== 'invite' && template !== 'weekly' && template !== 'notice') return true;
+  try {
+    const data = JSON.parse(value);
+    return template === 'invite' ? local(data.url) : local(data.url) && local(data.preferences);
+  } catch { return false; }
+}
 relay.post('/mail', async context => {
   if (!smtp) return context.json({ error: 'smtp_unavailable' }, 503);
-  const raw = await boundedBody(context.req.raw, 12000);
+  const raw = await boundedBody(context.req.raw, 16000);
   if (!raw) return context.json({ error: 'request_too_large' }, 413);
   let input: unknown;
   try { input = JSON.parse(new TextDecoder().decode(raw)); }
   catch { return context.json({ error: 'invalid' }, 400); }
   const message = mail.safeParse(input);
-  if (!message.success || (message.data.template === 'reset' && new URL(message.data.value).origin !== process.env.APP_URL)) {
+  if (!message.success || !trustedLinks(message.data.template, message.data.value)) {
     return context.json({ error: 'invalid' }, 400);
   }
   try { await smtpMail(smtp)(message.data); return context.body(null, 204); }

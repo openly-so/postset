@@ -1,3 +1,5 @@
+import { collectMetrics } from '../../packages/publishing/metrics.ts';
+import { deliverNotificationEmails, deliverPush, pruneNotifications, queueWeeklySummaries } from '../../packages/application/notifications.ts';
 import { loadConfig } from '../../packages/config/index.ts';
 import { accrueMonthlyCredits, entitlement } from '../../packages/billing/service.ts';
 import { purgeTrash } from '../../packages/application/workspace-lifecycle.ts';
@@ -114,9 +116,14 @@ export default {
         if (!await deliverReply(connection.db, { adapters, config, vault, mode: config.mode })) break;
       }
       await expireBusinessReviews(connection.db);
+      await collectMetrics(connection.db, { adapters, config, vault });
       if (env.REALTIME) await fanoutRealtime(connection.db, env.REALTIME);
       if (config.storage) await purgeTrash(connection.db, s3Storage(config.storage));
       const mail = env.WEBHOOK_EGRESS && env.POSTSET_MAIL_VIA_RELAY === 'true' ? boundMail(env.WEBHOOK_EGRESS, env.POSTSET_EGRESS_SECRET) : undefined;
+      await deliverPush(connection.db, config.push, config.appUrl);
+      await deliverNotificationEmails(connection.db, vault, config.appUrl, !!config.smtp || !!mail);
+      await queueWeeklySummaries(connection.db, vault, config.appUrl, !!config.smtp || !!mail);
+      if (new Date().getUTCMinutes() === 0) await pruneNotifications(connection.db);
       for (let count = 0; count < 20; count++) {
         if (!await deliverEmail(connection.db, config.smtp, vault, mail)) break;
       }

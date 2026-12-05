@@ -176,6 +176,6 @@ export function accessManager(db: Database, human: Human, readDocument?: ClientD
     },
     revoke: (id: string) => revokeCredential(db, human, id),
     requestConsent: (input: z.infer<typeof authorizationQuery>, resource: string) => authorizationConsent(db, human, input, resource, readDocument),
-    decide: (nonce: string, approved: boolean) => oauthAuthorize(db, human, nonce, approved),
+    decide: (nonce: string, approved: boolean, registration?: Parameters<typeof oauthAuthorize>[4]) => oauthAuthorize(db, human, nonce, approved, registration),
   };
 }

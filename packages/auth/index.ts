@@ -1,9 +1,12 @@
 import { betterAuth } from 'better-auth';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
-import { emailOTP } from 'better-auth/plugins';
+import { createAuthMiddleware } from 'better-auth/api';
+import { emailOTP, twoFactor } from 'better-auth/plugins';
+import { eq } from 'drizzle-orm';
+import { passkey } from '@better-auth/passkey';
 import type { Config } from '../config/index.ts';
 import type { Database } from '../database/index.ts';
-import { authAccounts, authRateLimits, emailDeliveries, sessions, users, verifications } from '../database/schema.ts';
+import { authAccounts, authRateLimits, emailDeliveries, passkeys, sessions, twoFactors, users, verifications } from '../database/schema.ts';
 import type { Vault } from './secrets.ts';
 
 export function makeAuth(db: Database, config: Config, vault: Vault) {
@@ -21,7 +24,7 @@ export function makeAuth(db: Database, config: Config, vault: Vault) {
     trustedOrigins: [config.appUrl],
     database: drizzleAdapter(db, {
       provider: 'pg', transaction: true,
-      schema: { user: users, session: sessions, account: authAccounts, verification: verifications, rateLimit: authRateLimits },
+      schema: { user: users, session: sessions, account: authAccounts, verification: verifications, rateLimit: authRateLimits, passkey: passkeys, twoFactor: twoFactors },
     }),
     emailAndPassword: {
       enabled: true,
@@ -35,20 +38,51 @@ export function makeAuth(db: Database, config: Config, vault: Vault) {
         : undefined,
     },
     emailVerification: { autoSignInAfterVerification: false },
+    socialProviders: config.googleLogin ? {
+      google: { clientId: config.googleLogin.clientId, clientSecret: config.googleLogin.clientSecret, prompt: 'select_account' },
+    } : undefined,
+    account: { accountLinking: { enabled: true, trustedProviders: ['google'] } },
     rateLimit: { enabled: true, storage: 'database', window: 60, max: 30 },
+    session: { additionalFields: { location: { type: 'string', required: false, input: false } } },
+    databaseHooks: {
+      session: {
+        create: {
+          // Workers sit behind Cloudflare, whose visitor location headers can't be forged by the client.
+          // Self-hosted deployments get no location rather than a header anyone could set.
+          async before(session, context) {
+            if (config.runtime !== 'worker') return;
+            const headers = context?.request?.headers ?? context?.headers;
+            const city = headers?.get('cf-ipcity'), country = headers?.get('cf-ipcountry');
+            const location = [city, country && country !== 'XX' && country !== 'T1' ? country : null].filter(Boolean).join(', ').slice(0, 120);
+            return { data: { ...session, location: location || null } };
+          },
+        },
+      },
+    },
+    hooks: {
+      after: createAuthMiddleware(async context => {
+        if (context.path !== '/passkey/verify-authentication' || !context.context.newSession) return;
+        const credential = (context.body as { response?: { id?: unknown } } | undefined)?.response?.id;
+        if (typeof credential === 'string') await db.update(passkeys).set({ lastUsedAt: new Date() }).where(eq(passkeys.credentialID, credential));
+      }),
+    },
     advanced: {
       useSecureCookies: config.appUrl.startsWith('https:'),
       ipAddress: { ipAddressHeaders: [config.runtime === 'worker' ? 'cf-connecting-ip' : 'x-postset-client-ip'] },
     },
-    plugins: config.smtp ? [emailOTP({
-      overrideDefaultEmailVerification: true,
-      disableSignUp: true,
-      storeOTP: 'hashed',
-      expiresIn: 600,
-      allowedAttempts: 5,
-      async sendVerificationOTP({ email, otp, type }) {
-        if (type === 'email-verification') await queueEmail(email, 'otp', otp);
-      },
-    })] : [],
+    plugins: [
+      passkey({ rpName: 'Postset', rpID: new URL(config.appUrl).hostname, origin: config.appUrl }),
+      // Asked after a password sign-in. Passkeys, Google and email codes already prove possession of a device or inbox.
+      twoFactor({ issuer: 'Postset', allowPasswordless: true, backupCodeOptions: { amount: 10 } }),
+      ...(config.smtp ? [emailOTP({
+        overrideDefaultEmailVerification: true,
+        storeOTP: 'hashed',
+        expiresIn: 600,
+        allowedAttempts: 5,
+        async sendVerificationOTP({ email, otp, type }) {
+          if (type === 'email-verification' || type === 'sign-in') await queueEmail(email, 'otp', otp);
+        },
+      })] : []),
+    ],
   });
 }

@@ -3,10 +3,14 @@ import type { OpenAPIHono } from '@hono/zod-openapi';
 import type { Context } from 'hono';
 import { z } from 'zod';
 import { AppError, workspaceAccess, type Human } from '../../packages/application/identity.ts';
+import { agentActivity } from '../../packages/application/activity.ts';
+import { analyticsCsv, workspaceAnalytics, workspacePulse } from '../../packages/application/analytics.ts';
+import { campaignInput, createCampaign, listCampaigns } from '../../packages/application/campaigns.ts';
+import { getPreferences, preferencesInput, savePreferences, updateWorkspaceSettings, workspaceSettingsInput, workspaceSummary } from '../../packages/application/preferences.ts';
 import { decideTransfer, listTransfers, listTrash, requestTransfer, restoreTrash, trashWorkspace } from '../../packages/application/workspace-lifecycle.ts';
 import { id } from '../../packages/contracts/identity.ts';
 import type { Database } from '../../packages/database/index.ts';
-import { accessCredentials, accessWorkspaceGrants, authRateLimits, inboxMessages, inboxThreads, mediaAssets, oauthFamilies,
+import { accessCredentials, accessWorkspaceGrants, authRateLimits, inboxMessages, inboxThreads, mediaAssets, oauthFamilies, organizationMemberships,
   posts, socialAccounts, workspaceMemberships } from '../../packages/database/schema.ts';
 
 const password = z.string().min(1).max(128);
@@ -63,7 +67,7 @@ export function workspaceManagement(app: OpenAPIHono<{ Variables: { human: Human
       db.select({ count: sql<number>`count(*)::int` }).from(mediaAssets).where(and(eq(mediaAssets.workspaceId, space.id), eq(mediaAssets.organizationId, space.organizationId))),
       db.select({ count: sql<number>`count(*)::int` }).from(inboxThreads).where(and(eq(inboxThreads.workspaceId, space.id), eq(inboxThreads.organizationId, space.organizationId))),
       db.select({ count: sql<number>`count(*)::int` }).from(workspaceMemberships).where(and(eq(workspaceMemberships.workspaceId, space.id), eq(workspaceMemberships.organizationId, space.organizationId))),
-      db.select({ count: sql<number>`count(*)::int` }).from(accessWorkspaceGrants)
+      db.select({ count: sql<number>`count(distinct ${accessCredentials.id})::int` }).from(accessWorkspaceGrants)
         .innerJoin(accessCredentials, eq(accessWorkspaceGrants.credentialId, accessCredentials.id)).where(and(
           eq(accessWorkspaceGrants.workspaceId, space.id), eq(accessCredentials.organizationId, space.organizationId),
           isNull(accessCredentials.revokedAt),
@@ -71,7 +75,10 @@ export function workspaceManagement(app: OpenAPIHono<{ Variables: { human: Human
       db.select({ id: socialAccounts.id, label: socialAccounts.label }).from(socialAccounts)
         .where(and(eq(socialAccounts.workspaceId, space.id), eq(socialAccounts.organizationId, space.organizationId))),
     ]);
-    return context.json({ posts: publications.count, files: files.count, conversations: conversations.count, members: members.count, grants: grants.count, accounts });
+    const [admins] = await db.select({ count: sql<number>`count(*)::int` }).from(organizationMemberships)
+      .where(and(eq(organizationMemberships.organizationId, space.organizationId), eq(organizationMemberships.role, 'admin')));
+    return context.json({ posts: publications.count, files: files.count, conversations: conversations.count, members: members.count,
+      people: members.count + (admins?.count ?? 0), grants: grants.count, agents: grants.count, accounts });
   });
   app.get('/api/v1/workspaces/:id/setup-progress', async context => {
     const space = await workspaceAccess(db, context.get('human'), uuid(context), 'manage');
@@ -87,6 +94,32 @@ export function workspaceManagement(app: OpenAPIHono<{ Variables: { human: Human
           isNull(accessCredentials.revokedAt), isNull(oauthFamilies.revokedAt), gt(oauthFamilies.expiresAt, new Date()))).limit(1),
     ]);
     return context.json({ connected: !!accounts.length, teammate: !!teammates.length, agent: !!agents.length });
+  });
+  app.get('/api/v1/workspaces/:id/campaigns', async context => context.json({ campaigns: await listCampaigns(db, context.get('human'), uuid(context)) }));
+  app.post('/api/v1/workspaces/:id/campaigns', async context => context.json({
+    campaign: await createCampaign(db, context.get('human'), uuid(context), await input(context, campaignInput)),
+  }, 201));
+  const span = (context: Context) => { const days = Number(context.req.query('days') ?? 30); return [7, 30, 90].includes(days) ? days : 30; };
+  app.get('/api/v1/workspaces/:id/analytics', async context => {
+    const report: Partial<Awaited<ReturnType<typeof workspaceAnalytics>>> = await workspaceAnalytics(db, context.get('human'), uuid(context), span(context));
+    delete report.allPosts;
+    return context.json(report);
+  });
+  app.get('/api/v1/workspaces/:id/analytics/pulse', async context => context.json(await workspacePulse(db, context.get('human'), uuid(context))));
+  app.get('/api/v1/workspaces/:id/analytics/export', async context => context.body(await analyticsCsv(db, context.get('human'), uuid(context), span(context)), 200, {
+    'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="postset-analytics-${span(context)}d.csv"`,
+  }));
+  app.get('/api/v1/me/preferences', async context => context.json(await getPreferences(db, context.get('human'))));
+  app.post('/api/v1/me/preferences', async context => context.json(await savePreferences(db, context.get('human'), await input(context, preferencesInput))));
+  app.post('/api/v1/workspaces/:id/settings', async context => context.json({
+    workspace: await updateWorkspaceSettings(db, context.get('human'), uuid(context), await input(context, workspaceSettingsInput)),
+  }));
+  app.get('/api/v1/workspaces/:id/summary', async context => context.json(await workspaceSummary(db, context.get('human'), uuid(context))));
+  app.get('/api/v1/workspaces/:id/activity', async context => {
+    const since = new Date(context.req.query('since') ?? '');
+    const floor = Date.now() - 30 * 86_400_000;
+    const from = Number.isNaN(since.getTime()) || since.getTime() < floor ? new Date(Date.now() - 7 * 86_400_000) : since;
+    return context.json({ activity: await agentActivity(db, context.get('human'), uuid(context), from) });
   });
   app.get('/api/v1/workspaces/:id/export', async context => {
     const space = await workspaceAccess(db, context.get('human'), uuid(context), 'manage');

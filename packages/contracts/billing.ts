@@ -9,5 +9,7 @@ export const plans = {
 export const planId = z.enum(['starter', 'pro', 'agency']);
 export const intervalId = z.enum(['month', 'year']);
 export const checkoutInput = z.object({ plan: planId, interval: intervalId });
+export const cancelInput = z.object({ cancel: z.boolean() });
+export const billingEmailInput = z.object({ email: z.email().max(320) });
 export type Plan = z.infer<typeof planId>;
 export type Interval = z.infer<typeof intervalId>;

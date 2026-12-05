@@ -27,7 +27,8 @@ export type Delivery = { request: () => Promise<PublishResult> };
 export type Preparation = Delivery | Exclude<PublishResult, { kind: 'published' | 'outcome_unknown' }>;
 export type Client = { id: string; secret: string; inboxPermissions?: boolean; configurationId?: string; sandbox?: boolean; allowPublicVideo?: boolean;
   tiktok?: { direct: boolean; upload: boolean; audited: boolean } };
-export type InboundMessage = { id: string; thread: string; body: string; author: string; createdAt: Date };
+/** `post` is the external id of the post a comment answers, when the provider reports it. */
+export type InboundMessage = { id: string; thread: string; body: string; author: string; createdAt: Date; post?: string };
 export type InboxAdapter = {
   permits(scopes: string[], client?: Client): boolean;
   validateReply?(body: string): string | null;
