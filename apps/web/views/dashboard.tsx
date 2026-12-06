@@ -12,6 +12,7 @@ import { Logo } from './auth.tsx';
 import { Today, type Go } from './today.tsx';
 import { CalendarPage } from './calendar.tsx';
 import { InboxView } from './inbox.tsx';
+import { InboxLocked } from './inbox-locked.tsx';
 import { WorkspaceSetup } from './workspace-setup.tsx';
 import { InviteDialog } from './members.tsx';
 import { setupKey } from './accounts.tsx';
@@ -63,6 +64,8 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [selected, setSelected] = useState(params.get('workspace') ?? localStorage.getItem('postset.workspace') ?? '');
   const initialSection = settingsSections.flatMap(group => group.items).find(name => sectionKey(name) === params.get('settings'));
+  // Cloud plans without the social inbox get no nav entry, only the upgrade page on direct links; self-hosted always has it.
+  const inbox = !(cloud && identity.plan?.inbox === false);
   const linked = (['today', 'calendar', 'inbox', 'approvals', 'analytics'] as const).find(name => name === params.get('view'));
   const [page, setPage] = useState<Page>(initialSection ? 'settings' : linked ?? 'today');
   const [section, setSection] = useState<Section>(initialSection ?? 'Profile');
@@ -126,7 +129,7 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
   }, [workspaces, revision]);
 
   useEffect(() => {
-    if (!workspace || workspace.role === 'viewer') return;
+    if (!workspace || workspace.role === 'viewer' || !inbox) return;
     let current = true;
     const load = () => request<{ counts: { open: number } }>(`/api/v1/inbox?view=open&workspaceId=${workspace.id}`)
       .then(result => { if (current) setCounts(previous => ({ ...previous, unread: result.counts.open })); })
@@ -134,7 +137,7 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
     void load();
     window.addEventListener(realtimeEvent, load);
     return () => { current = false; window.removeEventListener(realtimeEvent, load); };
-  }, [workspace, revision]);
+  }, [workspace, revision, inbox]);
 
   useEffect(() => {
     const switcher = (event: KeyboardEvent) => {
@@ -168,7 +171,7 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
   const nav = [
     { id: 'today', title: 'Today', icon: Sun },
     { id: 'calendar', title: 'Calendar', icon: CalendarDays },
-    ...(role !== 'viewer' ? [{ id: 'inbox', title: 'Inbox', icon: Inbox, badge: counts.unread }] : []),
+    ...(role !== 'viewer' && inbox ? [{ id: 'inbox', title: 'Inbox', icon: Inbox, badge: counts.unread }] : []),
     ...(role === 'admin' || role === 'supervisor' ? [{ id: 'approvals', title: 'Approvals', icon: CircleCheck, badge: reviewCount }] : []),
     { id: 'analytics', title: 'Analytics', icon: ChartColumn },
     { id: 'settings', title: 'Settings', icon: SlidersVertical },
@@ -217,10 +220,11 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
     <main className={`main main-${page}`}>
       {message && <p className="error page-message" role="alert">{message}</p>}
       {page === 'today' && <Today key={workspace.id} identity={me} workspace={workspace} posts={visiblePosts} drafts={visibleDrafts} hour12={hour12}
-        organizationAdmin={organizationAdmin} go={go} newPost={() => edit()} edit={edit} viewPost={viewPost} invite={openInvite} />}
+        organizationAdmin={organizationAdmin} inbox={inbox} go={go} newPost={() => edit()} edit={edit} viewPost={viewPost} invite={openInvite} />}
       {page === 'calendar' && <CalendarPage key={workspace.id} workspace={workspace} drafts={visibleDrafts} posts={visiblePosts} edit={edit}
         viewPost={viewPost} sunday={sunday} hour12={hour12} newPost={() => edit()} />}
-      {page === 'inbox' && <InboxView key={workspace.id} workspace={workspace} identity={me} openPost={id => {
+      {page === 'inbox' && !inbox && <InboxLocked key={workspace.id} workspace={workspace} identity={me} go={go} />}
+      {page === 'inbox' && inbox && <InboxView key={workspace.id} workspace={workspace} identity={me} openPost={id => {
         const post = publications.find(item => item.id === id);
         if (post) { go('calendar'); viewPost(post); }
       }} />}

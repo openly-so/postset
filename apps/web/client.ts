@@ -12,6 +12,7 @@ export type Workspace = {
 export type Identity = {
   user: { id: string; email: string; name: string; emailVerified: boolean; image?: string };
   organization: { organizationId: string; role: 'admin' | 'member'; name: string } | null;
+  plan: { id: 'starter' | 'pro' | 'agency' | null; interval: 'month' | 'year' | null; inbox: boolean } | null;
 };
 
 export class RequestError extends Error {

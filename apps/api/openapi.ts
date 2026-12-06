@@ -52,6 +52,7 @@ export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], opti
   add('get', '/api/v1/me', 'identity', 'Read your current identity and organization', 200, z.object({
     user: z.object({ id: z.string(), name: z.string(), email: z.string().email() }),
     organization: z.object({ organizationId: id, name: z.string(), role: z.enum(['admin', 'member']) }).nullable(),
+    plan: z.object({ id: z.enum(['starter', 'pro', 'agency']).nullable(), interval: z.enum(['month', 'year']).nullable(), inbox: z.boolean() }).nullable(),
   }), undefined, human);
   add('get', '/api/v1/workspaces', 'listWorkspaces', 'List accessible workspaces', 200, z.object({ workspaces: z.array(workspace) }));
   add('get', '/api/v1/workspaces/{id}/accounts', 'listAccounts', 'List accessible social accounts', 200,

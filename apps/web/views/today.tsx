@@ -117,8 +117,8 @@ function Checklist({ heading, subtitle, steps }: { heading: string; subtitle: st
   </Card>;
 }
 
-export function Today({ identity, workspace, posts, drafts, hour12, organizationAdmin, go, newPost, edit, viewPost, invite }: {
-  identity: Identity; workspace: Workspace; posts: Publication[]; drafts: Draft[]; hour12: boolean; organizationAdmin: boolean;
+export function Today({ identity, workspace, posts, drafts, hour12, organizationAdmin, inbox, go, newPost, edit, viewPost, invite }: {
+  identity: Identity; workspace: Workspace; posts: Publication[]; drafts: Draft[]; hour12: boolean; organizationAdmin: boolean; inbox: boolean;
   go: Go; newPost: () => void; edit: (draft: Draft) => void; viewPost: (post: Publication) => void; invite: () => void;
 }) {
   const role = workspace.role;
@@ -132,7 +132,7 @@ export function Today({ identity, workspace, posts, drafts, hour12, organization
 
   useEffect(() => {
     let live = true;
-    if (role !== 'viewer') request<{ threads: Thread[] }>(`/api/v1/inbox?status=open&sort=latest&workspaceId=${workspace.id}`)
+    if (role !== 'viewer' && inbox) request<{ threads: Thread[] }>(`/api/v1/inbox?status=open&sort=latest&workspaceId=${workspace.id}`)
       .then(result => { if (live) setThreads(result.threads); }).catch(() => undefined);
     const key = `postset.lastVisit.${workspace.id}`;
     const since = localStorage.getItem(key) ?? '';
@@ -143,7 +143,7 @@ export function Today({ identity, workspace, posts, drafts, hour12, organization
     }
     const stamp = window.setTimeout(() => localStorage.setItem(key, new Date().toISOString()), 4000);
     return () => { live = false; window.clearTimeout(stamp); };
-  }, [workspace.id, role]);
+  }, [workspace.id, role, inbox]);
 
   const today = dateKey(new Date(), zone);
   const todayPosts = posts.filter(post => dateKey(post.scheduledAt, zone) === today);
@@ -215,16 +215,16 @@ export function Today({ identity, workspace, posts, drafts, hour12, organization
     </PageHeader>
     <div className="page-body">
       {isNew && <Checklist heading={role === 'admin' ? `Set up ${workspace.name}` : `Get started as ${roleLabel}`}
-        subtitle={role === 'admin' ? 'About 5 minutes. You can skip any step.' : 'You can write posts and reply in the inbox.'} steps={steps} />}
+        subtitle={role === 'admin' ? 'About 5 minutes. You can skip any step.' : inbox ? 'You can write posts and reply in the inbox.' : 'You can write and schedule posts.'} steps={steps} />}
 
       {role === 'viewer' && <div className="notice-bar"><Eye size={16} /><span>You have <b>view-only</b> access to {workspace.name}.</span></div>}
 
-      {role === 'admin' && !isNew && <div className="stat-grid">
+      {role === 'admin' && !isNew && <div className={inbox ? 'stat-grid' : 'stat-grid stat-grid-3'}>
         <StatCard icon={<Plug size={17} />} tint="#fdecec" color="#dc2626" value={reconnect.length}
           label={reconnect.length === 1 ? 'Account needs reconnect' : 'Accounts need reconnect'}
           action={reconnect.length === 1 ? `Reconnect ${reconnect[0].label}` : 'Open accounts'} onClick={() => go('settings', 'Accounts')} />
         <StatCard icon={<CircleCheck size={17} />} tint="#fff1ec" color="#ff4d2e" value={reviewable.length} label="Posts waiting approval" action="Review" onClick={() => go('approvals')} />
-        <StatCard icon={<Inbox size={17} />} tint="#eaf1fe" color="#1d4ed8" value={unassigned.length} label="Unassigned conversations" action="Open inbox" onClick={() => go('inbox')} />
+        {inbox && <StatCard icon={<Inbox size={17} />} tint="#eaf1fe" color="#1d4ed8" value={unassigned.length} label="Unassigned conversations" action="Open inbox" onClick={() => go('inbox')} />}
         <StatCard icon={<Send size={17} />} tint="#f1f5f9" color="#0f172a" value={todayPosts.length} label="Posts going out today" action="See calendar" onClick={() => go('calendar')} />
       </div>}
 
@@ -277,15 +277,15 @@ export function Today({ identity, workspace, posts, drafts, hour12, organization
         </Card>
       </div>}
 
-      {role === 'editor' && <div className="grid-2">
-        <Card title="Assigned to you" subtitle={!isNew && mine.length ? plural(mine.length, 'conversation') : undefined}
+      {role === 'editor' && <div className={inbox ? 'grid-2' : undefined}>
+        {inbox && <Card title="Assigned to you" subtitle={!isNew && mine.length ? plural(mine.length, 'conversation') : undefined}
           action={!isNew && mine.length ? <LinkAction onClick={() => go('inbox')}>Inbox</LinkAction> : undefined}>
           {mine.length ? mine.slice(0, 5).map(thread => <button className="list-row" key={thread.id} onClick={() => go('inbox')}>
             <span className="avatar-badge"><Avatar name={thread.author} size={32} /><NetworkDot provider={thread.provider} size={14} ring /></span>
             <span className="review-text"><span className="tr strong">{thread.author}</span><span className="tr muted">{thread.snippet}</span></span>
             <span className="activity-time">{relativeTime(thread.updatedAt)}</span>
           </button>) : <EmptyState icon={<Inbox size={17} />} title="No conversations yet" text="Messages assigned to you from the inbox will show here." />}
-        </Card>
+        </Card>}
         {isNew ? <Card title="Your posts in review"><EmptyState icon={<Send size={17} />} title="No posts in review" text="Posts you submit show here until a Supervisor approves them." /></Card>
           : goingOut(todayPosts.filter(post => post.author.id === me), 'Your posts today')}
       </div>}

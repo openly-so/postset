@@ -55,9 +55,15 @@ function Tile({ icon, title, children }: { icon: ReactNode; title: string; child
 export function BillingView() {
   const [billing, setBilling] = useState<Billing>();
   const [revision, setRevision] = useState(0);
-  const [dialog, setDialog] = useState<Dialog>(null);
+  const [dialog, setDialog] = useState<Dialog>(() => new URLSearchParams(location.search).has('plans') ? 'plans' : null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    if (!params.has('plans')) return;
+    params.delete('plans');
+    history.replaceState(null, '', `${location.pathname}${params.size ? `?${params}` : ''}`);
+  }, []);
   useEffect(() => {
     let current = true;
     const load = () => request<Billing>('/api/v1/billing').then(value => {

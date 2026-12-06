@@ -38,10 +38,11 @@ export async function registerCatalog(tx: DatabaseTransaction, config: StripeCon
 }
 
 export async function entitlement(db: Store, organizationId: string, mode: 'self-hosted' | 'cloud', meteringConfigured = false) {
-  if (mode === 'self-hosted') return { publishing: true, inbox: true, workspaceLimit: null };
+  if (mode === 'self-hosted') return { publishing: true, inbox: true, workspaceLimit: null, plan: null, interval: null };
   const subscription = await currentSubscription(db, organizationId);
   const plan = subscription ? plans[subscription.price.plan] : undefined;
-  return { publishing: !!plan && meteringConfigured, inbox: plan?.inbox ?? false, workspaceLimit: plan ? plan.workspaces : 1 };
+  return { publishing: !!plan && meteringConfigured, inbox: plan?.inbox ?? false, workspaceLimit: plan ? plan.workspaces : 1,
+    plan: subscription?.price.plan ?? null, interval: subscription?.price.interval ?? null };
 }
 
 async function currentSubscription(db: Store, organizationId: string) {

@@ -154,7 +154,9 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
   app.get('/api/v1/me', async context => {
     const human = context.get('human');
     const organization = (await organizationFor(db, human)) ?? null;
-    return context.json({ user: human, organization });
+    const access = organization && await entitlement(db, organization.organizationId, config.mode);
+    const plan = access ? { id: access.plan, interval: access.interval, inbox: access.inbox } : null;
+    return context.json({ user: human, organization, plan });
   });
   app.get('/api/v1/sessions', async context => {
     const human = context.get('human');
