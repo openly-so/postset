@@ -138,7 +138,8 @@ html[data-theme="dark"] .um-ws.active { background: var(--c-warm); }
 .pill-blue { background: #eaf1fe; color: #1d4ed8; }
 .pill-dark { background: #0f172a; color: #fff; }
 .pill-violet { background: #f3e8ff; color: #6d28d9; }
-.net { flex: 0 0 auto; border-radius: 99px; color: #fff; font-weight: 800; display: flex; align-items: center; justify-content: center; line-height: 1; }
+.net { flex: 0 0 auto; border-radius: 99px; color: #fff; font-weight: 800; display: flex; align-items: center; justify-content: center; line-height: 1; overflow: hidden; }
+.net > svg { display: block; flex: none; }
 .net-ring { box-shadow: 0 0 0 2px var(--c-card); }
 .net-stack { display: flex; flex: 0 0 auto; }
 .net-stack .net { box-shadow: 0 0 0 2px var(--c-card); }

@@ -1,3 +1,4 @@
+import { networkBrands } from '../contracts/networks.ts';
 const escape = (value: string) => value.replace(/[&<>"']/g, character => `&#${character.charCodeAt(0)};`);
 const font = `font-family:Manrope,'Segoe UI',Roboto,Helvetica,Arial,sans-serif`;
 
@@ -85,26 +86,29 @@ export type WeeklyMail = {
   agents: { name: string; text: string }[];
   next: { scheduled: number; waiting: number };
 };
-const networkColor: Record<string, string> = { x: '#000000', linkedin: '#0a66c2', instagram: '#c13584', bluesky: '#1185fe', threads: '#111111', facebook: '#1877f2', tiktok: '#111111', youtube: '#ff0000', google_business: '#4285f4', pinterest: '#e60023' };
-const networkMark: Record<string, string> = { x: 'X', linkedin: 'in', instagram: 'IG', bluesky: 'bs', threads: '@', facebook: 'f', tiktok: 'TT', youtube: 'YT', google_business: 'G', pinterest: 'P' };
-const dot = (provider: string, size = 22) => `<span style="display:inline-block;width:${size}px;height:${size}px;line-height:${size}px;border-radius:99px;background:${networkColor[provider] ?? '#0f172a'};color:#fff;font-size:${Math.round(size * 0.42)}px;font-weight:800;text-align:center;vertical-align:middle">${escape(networkMark[provider] ?? '•')}</span>`;
+const networkColor = (provider: string) => networkBrands[provider]?.color ?? '#0f172a';
+// Email clients don't render SVG, so marks are PNGs served by the app (see scripts/brand-pngs.ts).
+const dot = (origin: string, provider: string, size = 22) => networkBrands[provider]
+  ? `<img src="${escape(`${origin}/brands/${provider}.png`)}" width="${size}" height="${size}" alt="${escape(networkBrands[provider].name)}" style="display:inline-block;width:${size}px;height:${size}px;border:0;border-radius:99px;vertical-align:middle">`
+  : `<span style="display:inline-block;width:${size}px;height:${size}px;border-radius:99px;background:#0f172a;vertical-align:middle"></span>`;
 const changeColor = (up: boolean | null) => up === null ? '#64748b' : up ? '#15803d' : '#b91c1c';
 const section = (title: string, body: string, background = '#ffffff') => `<tr><td style="padding:24px 32px;border-top:1px solid #eef2f6;background:${background}">
 <div style="font-size:12px;font-weight:800;letter-spacing:0.1em;color:#64748b;margin-bottom:14px">${title}</div>${body}</td></tr>`;
 
 export function weeklyEmail(recipient: string, week: WeeklyMail) {
+  const origin = new URL(week.url).origin;
   const tiles = week.stats.map(stat => `<td width="50%" style="padding:5px"><div style="background:#f8fafc;border-radius:16px;padding:16px">
 <div style="font-size:12.5px;font-weight:700;color:#475569">${escape(stat.label)}</div>
 <div style="margin-top:6px;font-size:24px;font-weight:800;letter-spacing:-0.02em;color:#0f172a">${escape(stat.value)}</div>
 <div style="margin-top:6px;font-size:12px;font-weight:800;color:${changeColor(stat.up)}">${escape(stat.change ?? 'First week')}</div></div></td>`);
   const grid = `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:-5px">${[0, 2].map(start => `<tr>${tiles.slice(start, start + 2).join('')}</tr>`).join('')}</table>`;
   const top = week.top ? section('TOP POST', `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #e2e8f0;border-radius:16px"><tr>
-<td style="padding:14px"><div style="font-size:12px;color:#64748b">${dot(week.top.provider, 18)}&nbsp; ${escape(week.top.account)} · ${escape(week.top.date)}</div>
+<td style="padding:14px"><div style="font-size:12px;color:#64748b">${dot(origin, week.top.provider, 18)}&nbsp; ${escape(week.top.account)} · ${escape(week.top.date)}</div>
 <div style="margin-top:6px;font-size:15px;font-weight:800;color:#0f172a">${escape(week.top.text)}</div>
 <div style="margin-top:6px;font-size:12.5px;color:#475569">${escape(week.top.detail)}</div></td></tr></table>`) : '';
   const networks = week.networks.length ? section('BY NETWORK · ENGAGEMENTS', `<table role="presentation" width="100%" cellpadding="0" cellspacing="0">${week.networks.map(network => `<tr>
-<td style="padding:6px 0;width:24px">${dot(network.provider)}</td><td style="padding:6px 8px;font-size:13.5px;font-weight:800;color:#0f172a;width:90px">${escape(network.name)}</td>
-<td style="padding:6px 8px"><div style="height:8px;border-radius:99px;background:#f1f5f9"><div style="height:8px;width:${Math.max(2, Math.round(network.share * 100))}%;border-radius:99px;background:${networkColor[network.provider] ?? '#0f172a'}"></div></div></td>
+<td style="padding:6px 0;width:24px">${dot(origin, network.provider)}</td><td style="padding:6px 8px;font-size:13.5px;font-weight:800;color:#0f172a;width:90px">${escape(network.name)}</td>
+<td style="padding:6px 8px"><div style="height:8px;border-radius:99px;background:#f1f5f9"><div style="height:8px;width:${Math.max(2, Math.round(network.share * 100))}%;border-radius:99px;background:${networkColor(network.provider)}"></div></div></td>
 <td align="right" style="padding:6px 8px;font-size:13px;font-weight:800;color:#0f172a;width:56px">${escape(network.value)}</td>
 <td align="right" style="padding:6px 0;font-size:12px;font-weight:800;color:${changeColor(network.up)};width:48px">${escape(network.change ?? '')}</td></tr>`).join('')}</table>`) : '';
   const agents = week.agents.length ? section('YOUR AGENTS THIS WEEK', week.agents.map((agent, index) => `<div style="padding:10px 0;${index ? 'border-top:1px solid #f1f5f9;' : 'border-top:1px solid #f1f5f9;'}font-size:14px;color:#334155">

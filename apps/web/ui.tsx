@@ -1,27 +1,27 @@
 import { ChevronRight } from 'lucide-react';
 import type { CSSProperties, ReactNode } from 'react';
+import { networkBrands } from '../../packages/contracts/networks.ts';
 
-const networks: Record<string, { label: string; color: string; name: string }> = {
-  x: { label: 'X', color: '#000', name: 'X' },
-  linkedin: { label: 'in', color: '#0a66c2', name: 'LinkedIn' },
-  instagram: { label: 'IG', color: '#c13584', name: 'Instagram' },
-  threads: { label: '@', color: '#000', name: 'Threads' },
-  bluesky: { label: 'bs', color: '#0560d4', name: 'Bluesky' },
-  facebook: { label: 'f', color: '#1877f2', name: 'Facebook' },
-  youtube: { label: 'YT', color: '#e00000', name: 'YouTube' },
-  pinterest: { label: 'P', color: '#e60023', name: 'Pinterest' },
-  tiktok: { label: 'TT', color: '#000', name: 'TikTok' },
-  google_business: { label: 'G', color: '#1a73e8', name: 'Google Business' },
-};
-export const networkName = (provider: string) => networks[provider]?.name ?? provider;
-export const networkColor = (provider: string) => networks[provider]?.color ?? '#0f172a';
+export const networkName = (provider: string) => networkBrands[provider]?.name ?? provider;
+export const networkColor = (provider: string) => networkBrands[provider]?.color ?? '#0f172a';
 
-/** The round network mark used across the reference design. */
-export function NetworkDot({ provider, size = 26, ring, style }: { provider: string; size?: number; ring?: boolean; style?: CSSProperties }) {
-  const network = networks[provider] ?? { label: provider.slice(0, 2).toUpperCase(), color: '#0f172a' };
-  return <span aria-hidden="true" className={ring ? 'net net-ring' : 'net'} style={{
-    width: size, height: size, background: network.color, fontSize: size <= 16 ? 6 : size <= 20 ? 7 : 9, ...style,
-  }}>{network.label}</span>;
+/** The network's own logo as an SVG, sized for a round mark of `size` pixels. */
+export function BrandGlyph({ provider, size }: { provider: string; size: number }) {
+  const brand = networkBrands[provider];
+  if (!brand) return null;
+  const fill = brand.mode === 'fill';
+  const width = fill ? size : Math.max(6, Math.round(size * brand.scale));
+  return <svg width={width} height={width} viewBox="0 0 24 24" fill={fill ? brand.color : '#fff'} aria-hidden="true" focusable="false">
+    {provider === 'tiktok' && <><path d={brand.path} fill="#25f4ee" transform="translate(-.9 -.6)" /><path d={brand.path} fill="#fe2c55" transform="translate(.9 .6)" /></>}
+    <path d={brand.path} /></svg>;
+}
+
+/** The network's logo in a round mark. */
+export function NetworkDot({ provider, size = 26, ring, style, className = '' }: { provider: string; size?: number; ring?: boolean; style?: CSSProperties; className?: string }) {
+  const brand = networkBrands[provider];
+  return <span aria-hidden="true" className={`${ring ? 'net net-ring' : 'net'} ${className}`.trim()} style={{
+    width: size, height: size, background: brand?.background ?? '#0f172a', fontSize: size <= 16 ? 6 : size <= 20 ? 7 : 9, ...style,
+  }}>{brand ? <BrandGlyph provider={provider} size={size} /> : provider.slice(0, 2).toUpperCase()}</span>;
 }
 
 export function NetworkStack({ providers, size = 24 }: { providers: string[]; size?: number }) {

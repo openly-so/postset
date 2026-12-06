@@ -1,7 +1,7 @@
 import { CalendarDays, Check, ChevronDown, Clock3, Search } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { request, type Workspace } from '../client.ts';
-import { Avatar, NetworkDot, NetworkStack, Pill, Segmented, WorkspaceMark, networkColor, relativeTime } from '../ui.tsx';
+import { Avatar, NetworkDot, NetworkStack, Pill, Segmented, WorkspaceMark, relativeTime } from '../ui.tsx';
 import { realtimeEvent } from '../realtime.ts';
 import { useAccounts } from './social.tsx';
 import { AccountFilter, RailSlot, useCampaigns } from './calendar.tsx';
@@ -128,7 +128,7 @@ export function ApprovalsPage({ workspace, posts, changed, hour12 }: { workspace
           </article>
           <div className="ap-facts">
             <div className="fact"><span className="fact-label">POSTING TO</span><div className="target-chips">{current.targets.map(target =>
-              <span key={target.id} className="target-chip"><NetworkDot provider={target.provider} size={20} style={{ background: networkColor(target.provider) }} />{target.label}</span>)}</div></div>
+              <span key={target.id} className="target-chip"><NetworkDot provider={target.provider} size={20} />{target.label}</span>)}</div></div>
             <div className="fact"><span className="fact-label">SCHEDULED</span><span className="fact-value"><CalendarDays size={15} />
               {new Intl.DateTimeFormat('en', { weekday: 'short', month: 'short', day: 'numeric', timeZone: zone }).format(new Date(current.scheduledAt))} · {new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hour12, timeZone: zone }).format(new Date(current.scheduledAt))}</span></div>
           </div>

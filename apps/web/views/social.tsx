@@ -1,6 +1,7 @@
 import { Link2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { request, type Workspace } from '../client.ts';
+import { NetworkDot } from '../ui.tsx';
 
 export type SocialAccount = {
   id: string; provider: string; label: string; username?: string; status: string; canPublish: boolean; inboxEnabled: boolean; supportsInbox: boolean; publicVideo?: boolean;
@@ -11,9 +12,8 @@ export type Accounts = {
   canSchedule: boolean;
 };
 
-export function Network({ provider }: { provider: string }) {
-  const initials = { linkedin: 'in', threads: '@', bluesky: 'BS', facebook: 'f', instagram: 'IG', pinterest: 'P', youtube: 'YT', google_business: 'G', tiktok: 'TT' }[provider] ?? 'X';
-  return <span aria-hidden="true" className={`network network-${provider}`}>{initials}</span>;
+export function Network({ provider, size = 34 }: { provider: string; size?: number }) {
+  return <NetworkDot provider={provider} size={size} className="network" />;
 }
 
 export function useAccounts(workspaceId: string | undefined, revision = 0) {
@@ -80,7 +80,7 @@ export function SocialSettings({ workspace, notice }: { workspace: Workspace; no
           onClick={() => provider.id === 'bluesky' ? setConnectBluesky(true) : void act(provider.id, async () => {
             const response = await request<{ url: string }>(`/api/v1/workspaces/${workspace.id}/accounts/connect`, { provider: provider.id });
             location.assign(response.url);
-          })}><Network provider={provider.id} /> Connect {provider.label}</button>)}
+          })}><Network provider={provider.id} size={23} /> Connect {provider.label}</button>)}
       </div> : canEdit && <p>Configure a provider in your Postset deployment to connect an account.</p>}
       {canEdit && connectBluesky && <form className="panel fields" onSubmit={event => {
         event.preventDefault();
