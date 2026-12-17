@@ -11,7 +11,7 @@ import { objectKey } from '../packages/application/media.ts';
 import { decideTransfer, listTrash, purgeTrash, requestTransfer, restoreTrash, trashWorkspace } from '../packages/application/workspace-lifecycle.ts';
 import { createVault, randomToken } from '../packages/auth/secrets.ts';
 import { connect } from '../packages/database/index.ts';
-import { inboxMessages, inboxThreads, mediaAssets, organizations, organizationMemberships, postMedia, sessions,
+import { campaigns, inboxMessages, inboxThreads, mediaAssets, organizations, organizationMemberships, postMedia, posts, savedReplies, sessions,
   socialAccounts, users, workspaceMemberships, workspaces } from '../packages/database/schema.ts';
 import { enableInbox, listInbox, markThreadRead, queueReply, readThread, resolveThread } from '../packages/inbox/service.ts';
 import { deliverReply, syncInbox } from '../packages/inbox/worker.ts';
@@ -119,6 +119,10 @@ test('Inbox deduplicates mentions and replies, realtime checks current scope, an
       filename: 'cover.jpg', mimeType: 'image/jpeg', sha256: '0'.repeat(64), size: 10, status: 'ready', expiresAt: new Date(),
     }).returning();
     const draft = await createDraft(db, owner, { workspaceId: workspace.id, body: 'Keep this draft', mediaIds: [file.id] });
+    const scope = { workspaceId: workspace.id, organizationId: source.id, createdBy: owner.id };
+    const [campaign] = await db.insert(campaigns).values({ ...scope, name: 'Launch', color: '#123456' }).returning();
+    await db.update(posts).set({ campaignId: campaign.id }).where(eq(posts.id, draft.id));
+    const [replyTemplate] = await db.insert(savedReplies).values({ ...scope, title: 'Greeting', body: 'Hello!' }).returning();
     const transfer = await requestTransfer(db, owner, workspace.id, recipient.email);
     await assert.rejects(requestTransfer(db, owner, workspace.id, recipient.email), /already has a pending transfer/);
     await assert.rejects(decideTransfer(db, owner, transfer.id, 'accept', 'self-hosted'), /not found/);
@@ -133,6 +137,9 @@ test('Inbox deduplicates mentions and replies, realtime checks current scope, an
     assert.equal((await listWorkspaces(db, recipient))[0].status, 'archived');
     assert.equal((await db.select().from(socialAccounts))[0].credentials, null);
     assert.equal((await db.select().from(postMedia).where(eq(postMedia.postId, draft.id)))[0].organizationId, destination.id);
+    assert.equal((await db.select().from(campaigns).where(eq(campaigns.id, campaign.id)))[0].organizationId, destination.id);
+    assert.equal((await db.select().from(posts).where(eq(posts.id, draft.id)))[0].campaignId, campaign.id);
+    assert.equal((await db.select().from(savedReplies).where(eq(savedReplies.id, replyTemplate.id)))[0].organizationId, destination.id);
     assert.equal(objectKey((await db.select().from(mediaAssets))[0]), objectKey(file));
     assert.equal((await readThread(db, recipient, thread.id, 'self-hosted')).messages.length, 2);
     await assert.rejects(trashWorkspace(db, recipient, workspace.id, 'wrong'), /exactly/);

@@ -8,8 +8,8 @@ import { objectKey } from './media.ts';
 import { variantObjectKey } from '../media/normalize.ts';
 import { adminFor, AppError, mutableWorkspace, type Human } from './identity.ts';
 
-const { accessWorkspaceGrants, auditLogs, inboxMessages, inboxThreads, invitations, mediaAssets, organizationMemberships,
-  organizations, outboxEvents, posts, postMedia, postTargets, scheduledJobs, socialAccounts, socialOAuthAttempts, users,
+const { accessWorkspaceGrants, auditLogs, campaigns, inboxMessages, inboxThreads, invitations, mediaAssets, organizationMemberships,
+  organizations, outboxEvents, posts, postMedia, postTargets, savedReplies, scheduledJobs, socialAccounts, socialOAuthAttempts, users,
   webhookDeliveries, webhookEndpoints, workspaceDeletions, workspaceMemberships, workspaces, workspaceTransfers } = schema;
 const day = 86400000;
 const retention = 30 * day;
@@ -192,7 +192,12 @@ export async function decideTransfer(db: Database, human: Human, transferId: str
       await tx.execute(sql`set constraints all deferred`);
       const scope = workspace.id;
       const destination = transfer.toOrganizationId;
-      await tx.update(workspaces).set({ organizationId: destination, status: 'archived', archivedAt: now,
+      // These two workspace FKs are immediate. Update the parent and both child tables in one statement.
+      const moveCampaigns = tx.$with('move_campaigns').as(tx.update(campaigns)
+        .set({ organizationId: destination }).where(eq(campaigns.workspaceId, scope)));
+      const moveReplies = tx.$with('move_replies').as(tx.update(savedReplies)
+        .set({ organizationId: destination }).where(eq(savedReplies.workspaceId, scope)));
+      await tx.with(moveCampaigns, moveReplies).update(workspaces).set({ organizationId: destination, status: 'archived', archivedAt: now,
         slug: `workspace-${workspace.id}`, updatedAt: now }).where(eq(workspaces.id, scope));
       await tx.update(mediaAssets).set({ storageOrganizationId: sql`coalesce(${mediaAssets.storageOrganizationId}, ${mediaAssets.organizationId})`,
         organizationId: destination }).where(eq(mediaAssets.workspaceId, scope));
