@@ -14,6 +14,7 @@ import { inboxMessages, inboxSync, inboxThreads, organizationMemberships, organi
 import { storeInbound } from '../packages/inbox/service.ts';
 import { deliverReply, syncInbox } from '../packages/inbox/worker.ts';
 import { blueskyChatScopes } from '../packages/social/bluesky-chat.ts';
+import { blueskyImageScope } from '../packages/social/bluesky-config.ts';
 import { blueskyMetadata, blueskyProvider } from '../packages/social/bluesky.ts';
 import { metaAdapter } from '../packages/social/meta.ts';
 import { xAdapter } from '../packages/social/x.ts';
@@ -240,7 +241,7 @@ test('workspace Inbox catalog delivers private messages and enforces REST and MC
     assert.equal(directPages, previous.direct);
   });
 
-  await t.test('Bluesky OAuth sends Chat scopes to PAR only when enabled', async () => {
+  await t.test('Bluesky OAuth enables image and Chat scopes independently', async () => {
     const { privateKey } = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
     const jwk = { ...await crypto.subtle.exportKey('jwk', privateKey), alg: 'ES256', kid: 'fixture-key' };
     const env = { ...environment, APP_URL: 'https://postset.fixture.invalid', BLUESKY_PRIVATE_JWK: JSON.stringify(jwk) };
@@ -291,6 +292,11 @@ test('workspace Inbox catalog delivers private messages and enforces REST and MC
         }
       }
     }
+    const images = loadConfig({ ...env, BLUESKY_IMAGE_PERMISSIONS: 'true' }, 'node');
+    assert.ok(images.bluesky);
+    assert.ok(blueskyMetadata(images.bluesky).scope?.split(' ').includes(blueskyImageScope));
+    await blueskyProvider(db, vault, images.bluesky, send).begin(actor, workspace.id);
+    assert.deepEqual(requested.pop()?.split(' '), [...publishingScopes, blueskyImageScope]);
   });
 
   await t.test('REST queues once, delivers once, merges a concurrent provider echo and reuses triage', async () => {

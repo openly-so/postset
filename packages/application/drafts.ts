@@ -12,7 +12,7 @@ import type { draftCreate, draftUpdate } from '../contracts/posts.ts';
 import { AppError, listWorkspaces, mutableWorkspace, requireWorkspaceOperation, type Human, type WorkspaceAccess } from './identity.ts';
 import { checkCampaign } from './campaigns.ts';
 
-type Attachment = { id: string; filename: string; mimeType: string };
+type Attachment = { id: string; filename: string; mimeType: string; size: number };
 
 const columns = { id: posts.id, workspaceId: posts.workspaceId, body: posts.body, revision: posts.revision, updatedAt: posts.updatedAt, createdBy: posts.createdBy, campaignId: posts.campaignId, plannedAt: posts.plannedAt };
 
@@ -20,7 +20,7 @@ async function attachments(db: Database | DatabaseTransaction, ids: string[]) {
   const groups = new Map<string, Attachment[]>();
   if (!ids.length) return groups;
   const rows = await db.select({
-    postId: postMedia.postId, id: mediaAssets.id, filename: mediaAssets.filename, mimeType: mediaAssets.mimeType,
+    postId: postMedia.postId, id: mediaAssets.id, filename: mediaAssets.filename, mimeType: mediaAssets.mimeType, size: mediaAssets.size,
   }).from(postMedia).innerJoin(mediaAssets, and(
     eq(postMedia.mediaId, mediaAssets.id), eq(postMedia.workspaceId, mediaAssets.workspaceId),
     eq(postMedia.organizationId, mediaAssets.organizationId),

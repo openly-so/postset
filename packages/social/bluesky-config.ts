@@ -6,10 +6,12 @@ const signingKey = z.object({
   x: coordinate, y: coordinate, d: coordinate,
 });
 
-export function blueskyConfig(raw: unknown, origin: string, messagingPermissions = false) {
+export const blueskyImageScope = 'blob:image/*';
+
+export function blueskyConfig(raw: unknown, origin: string, messagingPermissions = false, imagePermissions = false) {
   if (!raw) return undefined;
   if (!origin.startsWith('https://')) throw new Error('Bluesky OAuth requires an HTTPS APP_URL');
-  try { return { origin, messagingPermissions, privateJwk: signingKey.parse(JSON.parse(String(raw))) }; }
+  try { return { origin, messagingPermissions, imagePermissions, privateJwk: signingKey.parse(JSON.parse(String(raw))) }; }
   catch { throw new Error('Invalid Bluesky OAuth signing key'); }
 }
 

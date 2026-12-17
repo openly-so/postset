@@ -108,8 +108,8 @@ test('workspace approval, OAuth PKCE, durable queue retry, cancellation and unce
     }, service);
     assert.equal(requested.status, 'pending_approval');
     assert.equal((await dispatchPublishing(connection.db, async () => assert.fail('approval needed'))).sent, 0);
-    await assert.rejects(reviewPost(connection.db, editor, editorDraft.id, { decision: 'approve' }), /Permission denied/);
-    await reviewPost(connection.db, owner, editorDraft.id, { decision: 'approve' });
+    await assert.rejects(reviewPost(connection.db, editor, editorDraft.id, { decision: 'approve' }, service), /Permission denied/);
+    await reviewPost(connection.db, owner, editorDraft.id, { decision: 'approve' }, service);
     await cancelScheduledPost(connection.db, owner, editorDraft.id);
     assert.equal((await dispatchPublishing(connection.db, async () => assert.fail('canceled'))).sent, 0);
 

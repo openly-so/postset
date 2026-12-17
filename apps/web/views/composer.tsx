@@ -1,5 +1,6 @@
 import type { z } from 'zod';
 import type { draftCapabilities } from '../../../packages/contracts/capabilities.ts';
+import { attachmentFormatFor, attachmentFormats, attachmentIssue, maximumDraftAttachments } from '../../../packages/contracts/publishing-formats.ts';
 import { CalendarDays, Check, ChevronDown, Clock3, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import { useEffect, useEffectEvent, useRef, useState, type CSSProperties, type FormEvent } from 'react';
 import { request, type Workspace } from '../client.ts';
@@ -14,7 +15,7 @@ type Destination = { body?: string; includeMedia: boolean; youtube?: YoutubeOpti
 
 const privateVideo: YoutubeOptions = { title: '', visibility: 'private', madeForKids: false };
 
-export type Attachment = { id: string; filename: string; mimeType: string };
+export type Attachment = { id: string; filename: string; mimeType: string; size: number };
 export type Review = { decision: 'approve' | 'reject' | 'request_changes'; note: string | null; createdAt: string; reviewer: string };
 export type Draft = { id: string; workspaceId: string; body: string; revision: number; updatedAt: string; media: Attachment[]; createdBy?: string; review?: Review | null; campaignId?: string | null; plannedAt?: string | null; capabilities?: z.infer<typeof draftCapabilities> };
 
@@ -44,7 +45,7 @@ async function attach(workspaceId: string, file: File) {
   const result = await fetch(intent.uploadUrl, { method: 'PUT', body: bytes, headers: { 'Content-Type': file.type } });
   if (!result.ok) throw new Error('Postset could not store this file.');
   await request(`/api/v1/media/${intent.id}/complete`, {});
-  return { id: intent.id, filename: file.name, mimeType: file.type };
+  return { id: intent.id, filename: file.name, mimeType: file.type, size: file.size };
 }
 
 /** The wall-clock value of an instant in a time zone, as a datetime-local string. */
@@ -83,6 +84,7 @@ function Preview({ account, workspace, body, media }: { account?: SocialAccount;
     {!!media.length && <div className={`cp-media n${Math.min(media.length, 4)}`}>{media.slice(0, 4).map((item, index) => item.mimeType.startsWith('image/')
       ? <img key={item.id} src={mediaPath(item.id)} alt={item.filename} />
       : <video key={item.id} src={mediaPath(item.id)} muted style={{ background: thumbs[index % 4] }} />)}</div>}
+    {media.length > 4 && <p className="muted small">{media.length - 4} more attachments</p>}
     <footer aria-hidden="true">{(actions[provider ?? ''] ?? ['Like', 'Comment', 'Share']).map(label => <span key={label}>{label}</span>)}</footer>
   </article>;
 }
@@ -120,8 +122,16 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
   const available = load?.result?.accounts.filter(account => account.canPublish) ?? [];
   const active = available.filter(account => destinations[account.id]);
   const focus = active.find(account => account.id === focusId) ?? active[0];
+  const focusedFormat = focus && attachmentFormatFor(focus.provider);
   const focusBody = (focus ? destinations[focus.id]?.body : undefined) ?? body;
   const previewMedia = !focus || destinations[focus.id].includeMedia ? media : [];
+  const mediaProblems = active.flatMap(account => {
+    if (!destinations[account.id].includeMedia) return [];
+    const format = attachmentFormatFor(account.provider);
+    if (!format || media.length < attachmentFormats[format].minimum) return [];
+    const reason = attachmentIssue(format, media) ?? account.publishingFormats?.[format]?.reason;
+    return reason ? [{ id: account.id, label: account.label, reason }] : [];
+  });
   const createDraft = workspace?.capabilities.createDraft;
   const readonly = !(draft?.capabilities?.edit ?? createDraft)?.allowed;
   const scheduling = draft?.capabilities ?? workspace?.capabilities;
@@ -197,7 +207,7 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
   function submit(event: FormEvent<HTMLFormElement>) { event.preventDefault(); finish(); }
 
   function publish(type: 'now' | 'scheduled') {
-    if (!confirmed || !active.length || (type === 'scheduled' && !localDate)) return;
+    if (!confirmed || !active.length || mediaProblems.length || (type === 'scheduled' && !localDate)) return;
     void run('Submitting post…', async () => {
       const current = await save();
       await request(`/api/v1/publications/${current.id}/schedule`, {
@@ -267,7 +277,7 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
               {item.mimeType.startsWith('image/') ? <img src={mediaPath(item.id)} alt={item.filename} /> : <span>{item.filename}</span>}
               {!readonly && <button type="button" disabled={!!activity} aria-label={`Remove ${item.filename}`} onClick={() => setMedia(list => list.filter(entry => entry.id !== item.id))}><X size={12} /></button>}
             </div>)}
-            {!readonly && media.length < 4 && <label className="cp-thumb add">+ Media
+            {!readonly && media.length < maximumDraftAttachments && <label className="cp-thumb add">+ Media
               <input type="file" className="sr-only" accept="image/png,image/jpeg,image/webp,video/mp4" disabled={!!activity}
                 onChange={event => {
                   const file = event.target.files?.[0];
@@ -291,6 +301,8 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
         {editing && ((!['linkedin', 'youtube', 'tiktok'].includes(focus.provider) && media.length > 0) || focus.provider === 'youtube' || focus.provider === 'tiktok') && <div className="cp-extra">
           {!['linkedin', 'youtube', 'tiktok'].includes(focus.provider) && media.length > 0 && <label className="check-field"><input type="checkbox" checked={destinations[focus.id].includeMedia}
             onChange={event => update(focus.id, { includeMedia: event.target.checked })} /> Include media on {networkName(focus.provider)}</label>}
+          {focusedFormat && focus.publishingFormats?.[focusedFormat]?.allowed && destinations[focus.id].includeMedia &&
+            !mediaProblems.some(problem => problem.id === focus.id) && <small className="muted">{attachmentFormats[focusedFormat].hint}</small>}
           {focus.provider === 'youtube' && <div className="two-col">
             <label className="fld"><span>Video title</span><input className="input" maxLength={100} value={destinations[focus.id].youtube?.title ?? ''}
               onChange={event => update(focus.id, { youtube: { ...destinations[focus.id].youtube ?? privateVideo, title: event.target.value } })} /></label>
@@ -332,6 +344,9 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
           })();
           setLocalDate(`${date}T${pad(bestSlot.start)}:00`);
         }}><Clock3 size={13} />Best time for this audience: {localDate ? '' : `${weekdays[bestSlot.row]} `}{pad(bestSlot.start)}:00–{pad(bestSlot.end % 24)}:00</button>}
+        <div aria-live="polite" style={{ display: 'contents' }}>
+          {mediaProblems.map(problem => <p className="error" key={problem.id}>{problem.label} · {problem.reason}</p>)}
+        </div>
         {error && <p className="error" role="alert">{error}</p>}
         {activity && activity !== 'Saving draft…' && <p role="status" className="muted small">{activity}</p>}
       </div>
@@ -354,8 +369,8 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
       <span className="cp-summary">{active.length ? `${active.length} ${active.length === 1 ? 'network' : 'networks'}` : 'No networks selected'}
         {when ? ` · ${when.day} · ${when.time} ${when.abbreviation}` : ''}</span>
       {!active.length && <button type="submit" className="btn tall" disabled={!!activity}>Save draft</button>}
-      <button type="button" className="btn tall" disabled={!!activity || !canPostNow || !confirmed} onClick={() => publish('now')}>{review ? 'Request review' : 'Post now'}</button>
-      <button type="button" className="btn btn-accent tall" disabled={!!activity || !canSchedule || !localDate || !confirmed} onClick={() => publish('scheduled')}>
+      <button type="button" className="btn tall" disabled={!!activity || !canPostNow || !confirmed || !!mediaProblems.length} onClick={() => publish('now')}>{review ? 'Request review' : 'Post now'}</button>
+      <button type="button" className="btn btn-accent tall" disabled={!!activity || !canSchedule || !localDate || !confirmed || !!mediaProblems.length} onClick={() => publish('scheduled')}>
         {review ? 'Request scheduled review' : 'Schedule'}</button>
     </footer>}
   </form>;

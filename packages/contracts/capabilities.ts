@@ -33,9 +33,15 @@ const providerCapability = z.object({
   required_scopes: z.array(z.string()), reason: z.string().nullable(),
 });
 
+export const publishingFormats = z.object({
+  blueskyImages: capability.optional(),
+  instagramCarousel: capability.optional(),
+});
+
 export const socialCapabilityResponse = z.object({
   provider: z.string(), social_account_id: z.uuid(), checked_at: z.iso.datetime(),
   capabilities: accountCapabilities,
+  publishingFormats,
   providerCapabilities: z.object({
     publish: providerCapability, inbox: providerCapability, readDirectMessages: providerCapability, sendDirectMessages: providerCapability,
   }),

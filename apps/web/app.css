@@ -817,7 +817,7 @@ button:disabled { cursor: not-allowed; }
 .cp-card > p { margin: 0; font-size: 14.5px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; color: #0f172a; }
 .cp-media { display: grid; gap: 4px; border-radius: 12px; overflow: hidden; height: 130px; }
 .cp-media.n2 { grid-template-columns: 1fr 1fr; }
-.cp-media.n3, .cp-media.n4 { grid-template-columns: 1fr 1fr; grid-auto-rows: 1fr; height: 180px; }
+.cp-media.n3, .cp-media.n4 { grid-template-columns: 1fr 1fr; grid-auto-rows: minmax(0, 1fr); height: 180px; }
 .cp-media img, .cp-media video { width: 100%; height: 100%; object-fit: cover; display: block; }
 .cp-card > footer { display: flex; justify-content: space-between; padding-top: 10px; border-top: 1px solid #eef2f6; font-size: 12.5px; font-weight: 700; color: #64748b; }
 .cp-note { margin: 0; font-size: 12px; line-height: 1.5; color: #64748b; }

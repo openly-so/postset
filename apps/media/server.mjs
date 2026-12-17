@@ -7,7 +7,6 @@ import { promisify } from 'node:util';
 
 const execute = promisify(execFile);
 const maxInput = 26214400;
-const maxOutput = 5_000_000;
 const options = { timeout: 18000, maxBuffer: 128000, env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' } };
 let busy = false;
 
@@ -17,7 +16,9 @@ function output(response, status) {
 
 const server = createServer(async (request, response) => {
   if (request.method === 'GET' && request.url === '/health') return output(response, 204);
-  if (request.method !== 'POST' || request.url !== '/jpeg-x-v1') return output(response, 404);
+  const bluesky = request.url === '/jpeg-bluesky-v1';
+  if (request.method !== 'POST' || (!bluesky && request.url !== '/jpeg-x-v1')) return output(response, 404);
+  const maxOutput = bluesky ? 2_000_000 : 5_000_000;
   if (busy) return output(response, 503);
   const size = Number(request.headers['content-length'] || 0);
   if ((size && (!Number.isSafeInteger(size) || size < 1)) || size > maxInput) return output(response, 413);
@@ -48,7 +49,7 @@ const server = createServer(async (request, response) => {
       '-nostdin', ...selection, '-threads', '1', '-i', source, '-filter_threads', '1',
       '-map', '0:v:0', '-map_metadata', '-1', '-an', '-sn', '-dn', '-frames:v', '1',
       '-vf', "scale='min(2048,iw)':'min(2048,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
-      '-q:v', '6', '-threads', '1', '-y', destination,
+      '-q:v', bluesky ? '8' : '6', '-threads', '1', '-y', destination,
     ], options);
     const info = await stat(destination);
     if (!info.size || info.size > maxOutput) return output(response, 422);

@@ -159,7 +159,7 @@ export function publicationRoutes(
     const human = context.get('human');
     const decision = await input(context, approvalInput);
     if (decision.decision === 'approve') requireCapability(await publishing(human));
-    return context.json({ post: await reviewPost(db, human, validId(context.req.param('id')), decision, await restIdempotency(context)) });
+    return context.json({ post: await reviewPost(db, human, validId(context.req.param('id')), decision, services, await restIdempotency(context)) });
   });
   app.post('/api/v1/publications/:id/cancel', async context => {
     return context.json({ post: await cancelScheduledPost(db, context.get('human'), validId(context.req.param('id')), await restIdempotency(context)) });

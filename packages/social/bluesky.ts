@@ -7,12 +7,21 @@ import type { Database } from '../database/index.ts';
 import { auditLogs, blueskyAuthorizations, blueskySessions, socialAccounts } from '../database/schema.ts';
 import { publishEvent } from '../publishing/state.ts';
 import { blueskyChat, blueskyChatScopes } from './bluesky-chat.ts';
-import type { BlueskyConfig } from './bluesky-config.ts';
+import { blueskyImageScope, type BlueskyConfig } from './bluesky-config.ts';
+import { attachmentFormats, attachmentIssue } from '../contracts/publishing-formats.ts';
 import { ProviderError, rejected, type Adapter } from './provider.ts';
 
 const scope = 'repo:app.bsky.feed.post?action=create';
-const publishingScopes = 'atproto ' + scope;
-const oauthScopes = [publishingScopes, ...blueskyChatScopes].join(' ');
+const publishingScopes = ['atproto', scope];
+const uploadedBlob = z.object({ blob: z.object({
+  $type: z.literal('blob'), ref: z.object({ $link: z.string().regex(/^[a-z0-9]{10,120}$/) }),
+  mimeType: z.literal('image/jpeg'), size: z.number().int().positive().max(attachmentFormats.blueskyImages.size),
+}) });
+
+function oauthScopes(config: BlueskyConfig, includeChat: boolean) {
+  return [...publishingScopes, ...(config.imagePermissions ? [blueskyImageScope] : []),
+    ...(includeChat ? blueskyChatScopes : [])].join(' ');
+}
 const callback = '/api/v1/social/callback/bluesky';
 const protectedHosts = new Set(['bsky.social', 'public.api.bsky.app', 'api.bsky.app', 'plc.directory', 'entryway.bsky.social']);
 type WorkspaceScope = { workspaceId: string; organizationId: string; userId?: string };
@@ -34,7 +43,7 @@ export function blueskyMetadata(config: BlueskyConfig): OAuthClientMetadataInput
     client_id: origin + '/.well-known/bluesky-client.json', client_name: 'Postset', client_uri: origin,
     redirect_uris: [`${origin}${callback}`], application_type: 'web', token_endpoint_auth_method: 'private_key_jwt',
     token_endpoint_auth_signing_alg: 'ES256', grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'],
-    dpop_bound_access_tokens: true, jwks_uri: `${origin}/.well-known/bluesky-jwks.json`, scope: oauthScopes,
+    dpop_bound_access_tokens: true, jwks_uri: `${origin}/.well-known/bluesky-jwks.json`, scope: oauthScopes(config, true),
   };
 }
 
@@ -107,7 +116,7 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
     const oauth = await client(crypto.randomUUID(), { workspaceId, organizationId: space.organizationId, userId: human.id });
     try {
       const url = await oauth.authorize(handle || 'https://bsky.social', {
-        scope: config.messagingPermissions ? oauthScopes : publishingScopes, signal: AbortSignal.timeout(15000),
+        scope: oauthScopes(config, config.messagingPermissions), signal: AbortSignal.timeout(15000),
       });
       if (!hostedService(url)) throw new ProviderError(false);
       return url.href;
@@ -177,26 +186,46 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
     async refresh(_, credential) { return { ...credential, expiresAt: Date.now() + 365 * 86400000 }; },
     validate(body, media, granted) {
       if (!granted.includes(scope)) return 'Reconnect Bluesky and grant permission to create posts.';
-      if (!body.trim() || Array.from(new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(body)).length > 300 ||
-        new TextEncoder().encode(body).length > 3000) return 'Bluesky requires a post of up to 300 characters.';
-      if (media.length) return 'This Bluesky connection supports text posts.';
-      return null;
+      if ((!body.trim() && !media.length) || Array.from(new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(body)).length > 300 ||
+        new TextEncoder().encode(body).length > 3000) return 'Bluesky needs an image or text up to 300 characters.';
+      return media.length ? attachmentIssue('blueskyImages', media) : null;
     },
-    async prepare({ externalId, credential, body }) {
+    async prepare({ externalId, credential, body, media }) {
+      if (media.length && !config.imagePermissions) return { kind: 'failed', reason: 'provider_rejected' };
       let session;
       try {
         session = await restore(externalId, credential.accessToken);
         const info = await session.getTokenInfo();
-        if (!info.scope.split(' ').includes(scope)) return { kind: 'failed', reason: 'reauthorization_required' };
+        const scopes = info.scope.split(' ');
+        if (!scopes.includes(scope) || (media.length && !scopes.includes(blueskyImageScope))) {
+          return { kind: 'failed', reason: 'reauthorization_required' };
+        }
       } catch {
         return { kind: 'failed', reason: 'reauthorization_required' };
+      }
+      const images: { alt: string; image: z.infer<typeof uploadedBlob>['blob'] }[] = [];
+      for (const asset of media) {
+        if (asset.mimeType !== 'image/jpeg') return { kind: 'failed', reason: 'media_unavailable' };
+        let bytes: ArrayBuffer;
+        try { bytes = await asset.read(); }
+        catch { return { kind: 'retry', reason: 'media_unavailable' }; }
+        try {
+          const response = await session.fetchHandler('/xrpc/com.atproto.repo.uploadBlob', {
+            method: 'POST', headers: { 'content-type': asset.mimeType }, body: bytes, signal: AbortSignal.timeout(10000),
+          });
+          if (!response.ok) return rejected(response, false);
+          const { blob } = uploadedBlob.parse(await response.json());
+          if (blob.size !== bytes.byteLength) return { kind: 'failed', reason: 'provider_rejected' };
+          images.push({ alt: '', image: blob });
+        } catch { return { kind: 'retry', reason: 'provider_unavailable' }; }
       }
       return { async request() {
         try {
           const response = await session.fetchHandler('/xrpc/com.atproto.repo.createRecord', {
             method: 'POST', headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ repo: session.did, collection: 'app.bsky.feed.post',
-              record: { $type: 'app.bsky.feed.post', text: body, createdAt: new Date().toISOString() } }),
+              record: { $type: 'app.bsky.feed.post', text: body, createdAt: new Date().toISOString(),
+                ...(images.length ? { embed: { $type: 'app.bsky.embed.images', images } } : {}) } }),
           });
           if (!response.ok) return rejected(response, true);
           const { uri } = z.object({ uri: z.string().startsWith(`at://${session.did}/app.bsky.feed.post/`) }).parse(await response.json());

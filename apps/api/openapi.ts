@@ -3,7 +3,7 @@ import { authorizationQuery, tokenInput } from '../../packages/application/oauth
 import { createAccessInput, scopes, type Scope } from '../../packages/contracts/access.ts';
 import { agentAuthorization, agentInput, agentUpdate, apiKeyInput, webhookDeliveryQuery, webhookUpdate } from '../../packages/contracts/admin-catalog.ts';
 import { idempotencyKey } from '../../packages/contracts/idempotency.ts';
-import { accountCapabilities, capability, destinationCapabilities, inboxCapabilities, publicationCapabilities, socialCapabilityResponse, workspaceCapabilities } from '../../packages/contracts/capabilities.ts';
+import { accountCapabilities, capability, destinationCapabilities, inboxCapabilities, publicationCapabilities, publishingFormats, socialCapabilityResponse, workspaceCapabilities } from '../../packages/contracts/capabilities.ts';
 import { draft, draftRead, draftUpdate, workspaceDraftCreate } from '../../packages/contracts/posts.ts';
 import { id } from '../../packages/contracts/identity.ts';
 import { assignConversationInput, conversationMessageInput, conversationPageQuery, conversationTypes, inboxFilters, replyInput,
@@ -28,7 +28,7 @@ const workspace = z.object({ id, organizationId: id, name: z.string(), timezone:
   status: z.enum(['active', 'archived']), role: z.enum(['admin', 'supervisor', 'editor', 'viewer']),
   accountScope: z.array(id).nullable(), requiresApproval: z.boolean(), canSelfApprove: z.boolean(), capabilities: workspaceCapabilities });
 const account = z.object({ id, provider: z.string(), label: z.string(), username: z.string().nullable(),
-  status: z.enum(['connected', 'reauthorization_required', 'disconnected']), canPublish: z.boolean(), capabilities: accountCapabilities });
+  status: z.enum(['connected', 'reauthorization_required', 'disconnected']), canPublish: z.boolean(), capabilities: accountCapabilities, publishingFormats });
 const post = z.object({ id, workspaceId: id, status: z.enum(postStates), body: z.string(), scheduledAt: nullableTime,
   capabilities: publicationCapabilities,
   targets: z.array(z.object({ id, accountId: id, provider: z.string(), body: z.string(), status: z.enum(targetStates),
@@ -138,7 +138,7 @@ export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], opti
   add('get', workspacePosts + '/{postId}', 'getPost', 'Read a post and its available actions', 200,
     z.object({ post: z.union([draftRead.extend({ status: z.literal('draft') }), post]) }), { params: byPost }, scopedSecurity, 'posts:read', ['postset.get_post', 'postset.get_publish_status']);
   add('get', '/api/v1/workspaces/{id}/social-accounts/{accountId}/capabilities', 'getSocialCapabilities',
-    'Read the actions and provider availability for a connection', 200, socialCapabilityResponse, { params: byAccount }, scopedSecurity, 'social_accounts:read', ['postset.get_social_capabilities']);
+    'Read account actions, provider availability and publishing formats with denial reasons', 200, socialCapabilityResponse, { params: byAccount }, scopedSecurity, 'social_accounts:read', ['postset.get_social_capabilities']);
   add('get', '/api/v1/workspaces/{id}/accounts', 'listAccounts', 'List accessible social accounts', 200,
     z.object({ accounts: z.array(account), canSchedule: z.boolean() }), { params: byId });
   add('get', '/api/v1/publications', 'listPublications', 'List visible publications and destination status', 200,

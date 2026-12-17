@@ -9,8 +9,9 @@ import { z } from 'zod';
 import type { approvalInput, publicationPageInput, publishPostInput, reconcileInput, scheduleInput } from '../contracts/publishing.ts';
 import { AppError, listWorkspaces, mutableWorkspace, requireWorkspaceOperation, workspaceAccess, type Human, type WorkspaceAccess } from '../application/identity.ts';
 import { capabilityFor, needsReview, onlyHuman, requireCapability, requireDirectPublication, requireScheduleScope, requireScope } from '../application/access.ts';
-import { accountVisible, canAccessAccount, requirePublishingAccount, type SocialServices } from '../application/social.ts';
+import { accountVisible, canAccessAccount, requirePublishingAccount, requirePublishingFormat, type SocialServices } from '../application/social.ts';
 import type { Capability } from '../contracts/capabilities.ts';
+import { attachmentFormatFor, attachmentFormats, attachmentIssue } from '../contracts/publishing-formats.ts';
 import { publishingAvailability } from '../application/workspace-capabilities.ts';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
 import { accessCredentials, auditLogs, mediaAssets, posts, postApprovals, postMedia, postTargets, publishAttempts, scheduledJobs, socialAccounts, users } from '../database/schema.ts';
@@ -86,6 +87,8 @@ export async function schedulePost(db: Database, human: Human, postId: string, r
       const inputs = request.destinations.map((target): typeof postTargets.$inferInsert => {
         const { account, adapter, client } = requirePublishingAccount(accounts.find(row => row.id === target.accountId), human, services);
         const body = (target.body ?? post.body).trim();
+        const attachments = target.includeMedia ? media : [];
+        requirePublishingFormat(attachmentFormatFor(account.provider), attachments.length, account.scopes, client, services.config, !!services.canNormalize);
         if (target.tiktok && account.provider !== 'tiktok') throw new AppError(400, 'TikTok settings apply only to TikTok.');
         if (target.includeMedia && media.length && adapter.providerDownloads && !services.config.appUrl.startsWith('https://')) {
           throw new AppError(409, 'This destination needs an HTTPS Postset origin to retrieve media.');
@@ -94,7 +97,7 @@ export async function schedulePost(db: Database, human: Human, postId: string, r
         if (target.youtube && target.youtube.visibility !== 'private' && !client.allowPublicVideo) {
           throw new AppError(409, 'This Google project is configured for private video uploads.');
         }
-        const invalid = adapter.validate(body, expectedMedia(account.provider, target.includeMedia ? media : [], !!services.canNormalize),
+        const invalid = adapter.validate(body, expectedMedia(account.provider, attachments, !!services.canNormalize),
           account.scopes, target.youtube, target.tiktok, client);
         if (invalid) throw new AppError(400, invalid, 'invalid_destination');
         return {
@@ -191,7 +194,7 @@ function cancelableDestinations<T extends Destination>(targets: T[], safeJobs: {
 
 const providerManaged = ['provider_processing', 'provider_inbox_delivered'];
 
-export async function reviewPost(db: Database, human: Human, postId: string, input: z.infer<typeof approvalInput>, idempotency?: Idempotency) {
+export async function reviewPost(db: Database, human: Human, postId: string, input: z.infer<typeof approvalInput>, services: SocialServices, idempotency?: Idempotency) {
   onlyHuman(human);
   return db.transaction(async tx => {
     const { post, workspace } = await scheduledPost(tx, human, postId, 'approve');
@@ -201,7 +204,24 @@ export async function reviewPost(db: Database, human: Human, postId: string, inp
       const time = requireAwaitingReview(post);
       const now = new Date();
       const accepted = input.decision === 'approve';
-      if (accepted) requireApprovalTime(post, time, now);
+      if (accepted) {
+        requireApprovalTime(post, time, now);
+        const accountIds = targets.filter(target => target.includeMedia).map(target => target.accountId);
+        if (accountIds.length) {
+          const accounts = await tx.select().from(socialAccounts)
+            .where(and(eq(socialAccounts.workspaceId, workspace.id), inArray(socialAccounts.id, accountIds)));
+          const media = await getPostMedia(tx, post.id);
+          for (const row of accounts) {
+            const format = attachmentFormatFor(row.provider);
+            if (!format || media.length < attachmentFormats[format].minimum) continue;
+            const { account, client } = requirePublishingAccount(row, human, services);
+            requirePublishingFormat(format, media.length, account.scopes, client, services.config, !!services.canNormalize);
+            if (media.some(asset => asset.status !== 'ready')) throw new AppError(409, 'Wait for the attachments to finish uploading.');
+            const reason = attachmentIssue(format, media);
+            if (reason) throw new AppError(400, reason, 'invalid_destination');
+          }
+        }
+      }
       const dueAt = post.immediate ? now : time;
       await tx.insert(postApprovals).values({ postId, reviewerId: human.id, decision: input.decision, note: input.note });
       if (accepted) {
@@ -288,6 +308,7 @@ export async function retryTarget(db: Database, human: Human, postId: string, ta
       const { account, adapter, client } = requirePublishingAccount(connection, human, services);
       const media = target.includeMedia ? await getPostMedia(tx, postId) : [];
       requireRetryConnection(target, account);
+      requirePublishingFormat(attachmentFormatFor(account.provider), media.length, account.scopes, client, services.config, !!services.canNormalize);
       const reason = adapter.validate(target.body, expectedMedia(account.provider, media, !!services.canNormalize), account.scopes,
         target.youtube ?? undefined, target.tiktok ?? undefined, client);
       if (reason) throw new AppError(400, reason);
