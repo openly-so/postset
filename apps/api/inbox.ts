@@ -4,12 +4,13 @@ import type { Context } from 'hono';
 import { z } from 'zod';
 import { AppError, type Human } from '../../packages/application/identity.ts';
 import type { SocialServices } from '../../packages/application/social.ts';
-import { inboxFilters, labelInput, replyInput, savedReplyInput, suggestInput } from '../../packages/contracts/inbox.ts';
+import { assignConversationInput, conversationMessageInput, conversationPageQuery, inboxFilters, resolveConversationInput, labelInput, replyInput, savedReplyInput, suggestInput } from '../../packages/contracts/inbox.ts';
+import { pageQuery } from '../../packages/contracts/publishing.ts';
 import { suggestReply } from '../../packages/ai/index.ts';
 import { reconcileInput } from '../../packages/contracts/publishing.ts';
 import type { Database } from '../../packages/database/index.ts';
 import {
-  assignThread, deleteSavedReply, enableInbox, inboxAssignees, labelThread, listInbox, listSavedReplies, markThreadRead, queueReply, readThread,
+  assignThread, deleteSavedReply, enableInbox, getConversation, inboxAssignees, labelThread, listConversations, listInbox, listMessages, listSavedReplies, markThreadRead, queueReply, readThread,
   reconcileReply, resolveThread, saveReply, threadContext,
 } from '../../packages/inbox/service.ts';
 
@@ -25,15 +26,50 @@ export function inboxRoutes(
   input: <T>(context: Context, schema: z.ZodType<T>) => Promise<T>,
   ai?: Parameters<typeof suggestReply>[0],
 ) {
+  const conversations = '/api/v1/workspaces/:id/conversations';
+  app.get(conversations, async context => {
+    const filters = conversationPageQuery.safeParse(context.req.query());
+    if (!filters.success) throw new AppError(400, 'Invalid conversation filters.');
+    return context.json(await listConversations(db, context.get('human'), id(context.req.param('id')), filters.data, mode, services));
+  });
+  app.get(`${conversations}/:conversationId`, async context => context.json(
+    await getConversation(db, context.get('human'), id(context.req.param('id')), id(context.req.param('conversationId')), mode, services),
+  ));
+  app.get(`${conversations}/:conversationId/messages`, async context => {
+    const page = pageQuery.safeParse(context.req.query());
+    if (!page.success) throw new AppError(400, 'Invalid message pagination.');
+    return context.json(await listMessages(db, context.get('human'), id(context.req.param('id')),
+      id(context.req.param('conversationId')), page.data, mode, services));
+  });
+  app.post(`${conversations}/:conversationId/messages`, async context => {
+    const workspaceId = id(context.req.param('id'));
+    const body = await input(context, conversationMessageInput);
+    return context.json(await queueReply(db, context.get('human'), id(context.req.param('conversationId')),
+      { ...body, requestId: crypto.randomUUID() }, mode, services, await restIdempotency(context, true, workspaceId), { workspaceId }), 202);
+  });
+  app.post(`${conversations}/:conversationId/assign`, async context => {
+    const workspaceId = id(context.req.param('id'));
+    const { userId } = await input(context, assignConversationInput);
+    await assignThread(db, context.get('human'), id(context.req.param('conversationId')), userId, mode,
+      await restIdempotency(context, true, workspaceId), workspaceId);
+    return context.body(null, 204);
+  });
+  app.post(`${conversations}/:conversationId/resolve`, async context => {
+    const workspaceId = id(context.req.param('id'));
+    const { resolved } = await input(context, resolveConversationInput);
+    await resolveThread(db, context.get('human'), id(context.req.param('conversationId')), resolved, mode,
+      await restIdempotency(context, true, workspaceId), workspaceId);
+    return context.body(null, 204);
+  });
   app.get('/api/v1/inbox', async context => {
     const filters = inboxFilters.safeParse(context.req.query());
     if (!filters.success) throw new AppError(400, 'Invalid Inbox filters.');
     return context.json(await listInbox(db, context.get('human'), filters.data, mode));
   });
-  app.get('/api/v1/inbox/:id', async context => context.json({
-    ...await readThread(db, context.get('human'), id(context.req.param('id')), mode, services),
-    canSuggest: mode === 'self-hosted' && !!ai,
-  }));
+  app.get('/api/v1/inbox/:id', async context => {
+    const detail = await readThread(db, context.get('human'), id(context.req.param('id')), mode, services);
+    return context.json({ ...detail, canSuggest: mode === 'self-hosted' && !!ai && detail.conversation.kind !== 'message' });
+  });
   app.post('/api/v1/inbox/:id/label', async context => {
     const { label } = await input(context, labelInput);
     await labelThread(db, context.get('human'), id(context.req.param('id')), label, mode);
@@ -45,6 +81,7 @@ export function inboxRoutes(
     const human = context.get('human');
     const threadId = id(context.req.param('id'));
     const thread = await threadContext(db, human, threadId, mode);
+    if (thread.thread.kind === 'message') throw new AppError(404, 'Reply suggestions are unavailable.');
     let result;
     try {
       result = await suggestReply(ai, { workspace: thread.workspace, provider: thread.provider, post: thread.post, style, text, messages: thread.messages });
@@ -80,12 +117,12 @@ export function inboxRoutes(
     return context.body(null, 204);
   });
   app.post('/api/v1/inbox/:id/resolve', async context => {
-    const { resolved } = await input(context, z.object({ resolved: z.boolean() }));
+    const { resolved } = await input(context, resolveConversationInput);
     await resolveThread(db, context.get('human'), id(context.req.param('id')), resolved, mode, await restIdempotency(context));
     return context.body(null, 204);
   });
   app.post('/api/v1/inbox/:id/assign', async context => {
-    const { userId } = await input(context, z.object({ userId: z.string().max(200).nullable() }));
+    const { userId } = await input(context, assignConversationInput);
     await assignThread(db, context.get('human'), id(context.req.param('id')), userId, mode, await restIdempotency(context));
     return context.body(null, 204);
   });

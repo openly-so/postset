@@ -1,19 +1,21 @@
+import { adminPage, type PageInput } from '../application/admin-pagination.ts';
 import { writeOnce, type Idempotency } from '../application/idempotency.ts';
-import { and, asc, desc, eq, ilike, inArray, isNull, isNotNull, lte, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, isNull, isNotNull, or, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import { capabilityFor, onlyHuman, requireScope } from '../application/access.ts';
 import { AppError, listWorkspaces, mutableWorkspace, requireWorkspaceOperation, workspaceAccess, type Human } from '../application/identity.ts';
-import { canAccessAccount, inboxProvider, requireInboxSync, type SocialServices } from '../application/social.ts';
+import { canAccessAccount, inboxProvider, requireInboxSync, requireInboxProvider, directMessageProvider, type SocialServices } from '../application/social.ts';
 import { requireInboxAccess } from '../application/workspace-capabilities.ts';
 import { entitlement } from '../billing/service.ts';
 import type { CreditPolicy } from '../billing/policy.ts';
 import { reconcileCredits } from '../billing/usage.ts';
-import type { inboxFilters, replyInput } from '../contracts/inbox.ts';
+import type { conversationPageInput, inboxFilters, replyInput } from '../contracts/inbox.ts';
 import type { reconcileInput } from '../contracts/publishing.ts';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
 import { auditLogs, inboxMessages, inboxReadMarks, inboxSync, inboxThreads, mediaAssets, organizationMemberships, postMedia, postTargets, posts, savedReplies, socialAccounts, users, workspaces } from '../database/schema.ts';
 import { publishEvent } from '../publishing/state.ts';
-import type { InboundMessage } from '../social/provider.ts';
+import { dmId } from '../social/direct-messages.ts';
+import type { DirectMessage, InboundMessage } from '../social/provider.ts';
 
 type Mode = 'self-hosted' | 'cloud';
 type Store = Database | DatabaseTransaction;
@@ -81,8 +83,9 @@ export async function markThreadRead(db: Database, human: Human, threadId: strin
   });
 }
 
-async function threadAccess(db: Store, human: Human, threadId: string, mode: Mode, write: boolean) {
-  const [thread] = await db.select().from(inboxThreads).where(eq(inboxThreads.id, threadId));
+async function threadAccess(db: Store, human: Human, threadId: string, mode: Mode, write: boolean, workspaceId?: string) {
+  const [thread] = await db.select().from(inboxThreads).where(and(eq(inboxThreads.id, threadId),
+    workspaceId ? eq(inboxThreads.workspaceId, workspaceId) : undefined));
   if (!thread) throw new AppError(404, 'Conversation not found.');
   const workspace = await access(db, human, thread.workspaceId, mode, write);
   if (workspace.organizationId !== thread.organizationId || !canAccessAccount(workspace, thread.accountId)) {
@@ -93,6 +96,14 @@ async function threadAccess(db: Store, human: Human, threadId: string, mode: Mod
     if (account?.provider === 'google_business') throw new AppError(404, 'Conversation not found.');
   }
   return { thread, workspace };
+}
+
+async function mutableThreadWorkspace(tx: DatabaseTransaction, human: Human, thread: typeof inboxThreads.$inferSelect, operation: 'compose' | 'approve' | 'manage') {
+  const workspace = await mutableWorkspace(tx, human, thread.workspaceId, operation);
+  if (workspace.organizationId !== thread.organizationId || !canAccessAccount(workspace, thread.accountId)) {
+    throw new AppError(404, 'Conversation not found.');
+  }
+  return workspace;
 }
 
 function requireOpenConversation(thread: Pick<typeof inboxThreads.$inferSelect, 'resolvedAt'> | undefined) {
@@ -110,26 +121,103 @@ function requireReplyAccount(account: Account | undefined, mode: Mode, policy?: 
   return account;
 }
 
-export async function readThread(db: Database, human: Human, threadId: string, mode: Mode, services?: SocialServices) {
-  requireScope(human, 'inbox:read');
-  const { thread, workspace } = await threadAccess(db, human, threadId, mode, false);
-  const rows = await db.select({
-    id: inboxMessages.id, direction: inboxMessages.direction, text: inboxMessages.text, author: inboxMessages.author,
-    createdAt: inboxMessages.createdAt, status: inboxMessages.status, failure: inboxMessages.failure,
-  }).from(inboxMessages).where(eq(inboxMessages.threadId, thread.id)).orderBy(desc(inboxMessages.createdAt)).limit(100);
-  const [account] = await db.select().from(socialAccounts).where(eq(socialAccounts.id, thread.accountId));
-  const capabilities = {
+export async function latestIncoming(store: Store, threadId: string) {
+  const [message] = await store.select({ createdAt: inboxMessages.createdAt }).from(inboxMessages).where(and(
+    eq(inboxMessages.threadId, threadId), eq(inboxMessages.direction, 'inbound'),
+  )).orderBy(desc(inboxMessages.createdAt)).limit(1);
+  return message?.createdAt;
+}
+
+function requireMessagingWindow(windowMs: number | undefined, incomingAt: Date | undefined) {
+  if (windowMs && (!incomingAt || Date.now() >= incomingAt.getTime() + windowMs)) {
+    throw new AppError(409, 'Wait for a new incoming message before replying. The provider messaging window is closed.',
+      'messaging_window_closed');
+  }
+}
+
+function threadActions(human: Human, workspace: Awaited<ReturnType<typeof access>>, thread: typeof inboxThreads.$inferSelect,
+  account: Account | undefined, mode: Mode, services?: SocialServices, incomingAt?: Date) {
+  return {
     reply: capabilityFor(() => {
       requireScope(human, 'inbox:reply');
       requireWorkspaceOperation(workspace, 'compose');
       requireOpenConversation(thread);
       requireReplyAccount(account, mode, services?.config.policy);
-      if (services) inboxProvider(account, services);
+      if (services) {
+        if (thread.kind === 'message') requireMessagingWindow(directMessageProvider(account, services, 'send').inbox.windowMs, incomingAt);
+        else inboxProvider(account, services);
+      }
     }),
     resolve: capabilityFor(() => { requireScope(human, 'inbox:resolve'); requireWorkspaceOperation(workspace, 'compose'); }),
     assign: capabilityFor(() => { requireScope(human, 'inbox:assign'); requireWorkspaceOperation(workspace, 'approve'); }),
     reconcile: capabilityFor(() => { onlyHuman(human); requireWorkspaceOperation(workspace, 'manage'); }),
   };
+}
+
+const conversationKinds = {
+  comment_thread: 'comment', direct_message: 'message', review: 'review', reply_thread: 'mention',
+} as const;
+const conversationType = { comment: 'comment_thread', message: 'direct_message', review: 'review', mention: 'reply_thread' } as const;
+
+function conversationView(thread: typeof inboxThreads.$inferSelect, provider: string, account: string) {
+  const { id, workspaceId, accountId, kind, author, snippet, assignedTo, resolvedAt, updatedAt } = thread;
+  return { id, workspaceId, accountId, provider, account, type: conversationType[kind], author, snippet, assignedTo, resolvedAt, updatedAt };
+}
+
+export async function listConversations(db: Database, human: Human, workspaceId: string, filter: z.infer<typeof conversationPageInput>,
+  mode: Mode, services: SocialServices) {
+  requireScope(human, 'inbox:read');
+  const workspace = await access(db, human, workspaceId, mode, false);
+  const page = await adminPage(services.vault, ['inbox-conversations', workspace.id, human.id, human.delegation?.id ?? '',
+    filter.accountId ?? '', filter.type ?? '', filter.status], filter, inboxThreads.updatedAt, inboxThreads.id);
+  const rows = await db.select({ thread: inboxThreads, provider: socialAccounts.provider, account: socialAccounts.label, cursorTime: page.cursorTime })
+    .from(inboxThreads).innerJoin(socialAccounts, eq(inboxThreads.accountId, socialAccounts.id))
+    .where(and(eq(inboxThreads.organizationId, workspace.organizationId), eq(inboxThreads.workspaceId, workspace.id),
+      workspace.accountScope === null ? undefined : inArray(inboxThreads.accountId, workspace.accountScope),
+      human.delegation ? sql`${socialAccounts.provider} <> 'google_business'` : undefined,
+      filter.accountId ? eq(inboxThreads.accountId, filter.accountId) : undefined,
+      filter.type ? eq(inboxThreads.kind, conversationKinds[filter.type]) : undefined,
+      filter.status === 'open' ? isNull(inboxThreads.resolvedAt) : filter.status === 'resolved' ? isNotNull(inboxThreads.resolvedAt) : undefined,
+      page.where)).orderBy(...page.sort).limit(page.fetchLimit);
+  const { items, pagination } = await page.finish(rows.map(({ thread, provider, account, cursorTime }) =>
+    ({ ...conversationView(thread, provider, account), cursorTime })));
+  return { conversations: items, pagination };
+}
+
+export async function getConversation(db: Database, human: Human, workspaceId: string, threadId: string, mode: Mode, services: SocialServices) {
+  requireScope(human, 'inbox:read');
+  const { thread, workspace } = await threadAccess(db, human, threadId, mode, false, workspaceId);
+  const [account] = await db.select().from(socialAccounts).where(eq(socialAccounts.id, thread.accountId));
+  if (!account) throw new AppError(404, 'Conversation not found.');
+  return { conversation: conversationView(thread, account.provider, account.label),
+    capabilities: threadActions(human, workspace, thread, account, mode, services,
+      thread.kind === 'message' ? await latestIncoming(db, thread.id) : undefined) };
+}
+
+const messageView = {
+  id: inboxMessages.id, direction: inboxMessages.direction, text: inboxMessages.text, author: inboxMessages.author,
+  createdAt: inboxMessages.createdAt, status: inboxMessages.status, failure: inboxMessages.failure,
+};
+
+export async function listMessages(db: Database, human: Human, workspaceId: string, threadId: string,
+  input: PageInput, mode: Mode, services: SocialServices) {
+  requireScope(human, 'inbox:read');
+  const { thread } = await threadAccess(db, human, threadId, mode, false, workspaceId);
+  const page = await adminPage(services.vault, ['inbox-messages', thread.workspaceId, thread.id, human.id, human.delegation?.id ?? ''],
+    input, inboxMessages.createdAt, inboxMessages.id);
+  const rows = await db.select({ ...messageView, cursorTime: page.cursorTime }).from(inboxMessages)
+    .where(and(eq(inboxMessages.threadId, thread.id), page.where)).orderBy(...page.sort).limit(page.fetchLimit);
+  const { items, pagination } = await page.finish(rows);
+  return { messages: items, pagination };
+}
+
+export async function readThread(db: Database, human: Human, threadId: string, mode: Mode, services?: SocialServices) {
+  requireScope(human, 'inbox:read');
+  const { thread, workspace } = await threadAccess(db, human, threadId, mode, false);
+  const rows = await db.select(messageView).from(inboxMessages).where(eq(inboxMessages.threadId, thread.id)).orderBy(desc(inboxMessages.createdAt)).limit(100);
+  const [account] = await db.select().from(socialAccounts).where(eq(socialAccounts.id, thread.accountId));
+  const capabilities = threadActions(human, workspace, thread, account, mode, services,
+    thread.kind === 'message' ? await latestIncoming(db, thread.id) : undefined);
   const [[post], [others], [assignee]] = await Promise.all([
     thread.postTargetId ? db.select({
       id: posts.id, body: postTargets.body, externalId: postTargets.externalId, publishedAt: postTargets.publishedAt,
@@ -137,7 +225,8 @@ export async function readThread(db: Database, human: Human, threadId: string, m
     }).from(postTargets).innerJoin(posts, eq(posts.id, postTargets.postId)).innerJoin(socialAccounts, eq(socialAccounts.id, postTargets.accountId))
       .where(and(eq(postTargets.id, thread.postTargetId), eq(postTargets.workspaceId, thread.workspaceId))) : Promise.resolve([]),
     db.select({ total: sql<number>`count(*)::int` }).from(inboxThreads)
-      .where(and(eq(inboxThreads.workspaceId, thread.workspaceId), eq(inboxThreads.author, thread.author))),
+      .where(and(eq(inboxThreads.workspaceId, thread.workspaceId), eq(inboxThreads.author, thread.author),
+        thread.kind === 'message' ? eq(inboxThreads.accountId, thread.accountId) : undefined)),
     thread.assignedTo ? db.select({ name: users.name }).from(users).where(eq(users.id, thread.assignedTo)) : Promise.resolve([]),
   ]);
   const media = post ? await db.select({ id: mediaAssets.id, mimeType: mediaAssets.mimeType }).from(postMedia)
@@ -158,12 +247,13 @@ export async function reconcileReply(db: Database, human: Human, threadId: strin
   onlyHuman(human);
   await db.transaction(async tx => {
     const { thread } = await threadAccess(tx, human, threadId, mode, false);
-    const space = await mutableWorkspace(tx, human, thread.workspaceId, 'manage');
-    if (space.organizationId !== thread.organizationId) throw new AppError(404, 'Conversation not found.');
+    const space = await mutableThreadWorkspace(tx, human, thread, 'manage');
     const sent = result.outcome === 'published';
+    const externalId = sent ? (thread.kind === 'message' ? dmId(result.externalId) : result.externalId) : null;
+    if (externalId && thread.kind === 'message') await removeDirectEcho(tx, thread.id, externalId);
     const [message] = await tx.update(inboxMessages).set({
       status: sent ? 'sent' : 'failed', failure: sent ? null : 'provider_verified_absent', startedSending: false,
-      lease: null, leaseUntil: null, externalId: sent ? result.externalId : null, sentAt: sent ? new Date() : null,
+      lease: null, leaseUntil: null, externalId, sentAt: sent ? new Date() : null,
     }).where(and(eq(inboxMessages.id, messageId), eq(inboxMessages.threadId, thread.id),
       eq(inboxMessages.direction, 'outbound'), eq(inboxMessages.status, 'outcome_unknown'))).returning({ id: inboxMessages.id });
     if (!message) throw new AppError(409, 'This reply does not have an uncertain outcome.');
@@ -183,7 +273,7 @@ export async function enableInbox(db: Database, human: Human, workspaceId: strin
     const [account] = await tx.select().from(socialAccounts).where(and(eq(socialAccounts.id, accountId),
       eq(socialAccounts.workspaceId, workspace.id), eq(socialAccounts.organizationId, workspace.organizationId))).for('update');
     if (!account) throw new AppError(404, 'Social account not found.');
-    if (enabled) inboxProvider(account, services);
+    if (enabled) requireInboxProvider(account, services);
     await tx.update(socialAccounts).set({ inboxEnabled: enabled }).where(eq(socialAccounts.id, account.id));
     if (enabled) await tx.insert(inboxSync).values({ accountId }).onConflictDoUpdate({
       target: inboxSync.accountId, set: { dueAt: new Date(), failure: null },
@@ -192,20 +282,34 @@ export async function enableInbox(db: Database, human: Human, workspaceId: strin
   });
 }
 
-export async function storeInbound(tx: DatabaseTransaction, account: Account, input: InboundMessage) {
-  const root = input.post ?? input.thread;
-  const [target] = account.provider === 'google_business' ? [] : await tx.select({ id: postTargets.id }).from(postTargets)
+/** Replace a synced copy with the queued reply once the provider confirms its message ID. */
+export async function removeDirectEcho(tx: DatabaseTransaction, threadId: string, externalId: string) {
+  await tx.select({ id: inboxThreads.id }).from(inboxThreads).where(eq(inboxThreads.id, threadId)).for('update');
+  await tx.delete(inboxMessages).where(and(eq(inboxMessages.threadId, threadId), eq(inboxMessages.externalId, externalId),
+    eq(inboxMessages.direction, 'outbound'), isNull(inboxMessages.createdBy)));
+}
+
+export async function storeInbound(tx: DatabaseTransaction, account: Account, input: InboundMessage | DirectMessage) {
+  const direct = 'direction' in input;
+  const direction = direct ? input.direction : 'inbound';
+  const threadExternalId = direct ? dmId(input.thread) : input.thread;
+  const root = direct ? input.thread : input.post ?? input.thread;
+  const [target] = direct || account.provider === 'google_business' ? [] : await tx.select({ id: postTargets.id }).from(postTargets)
     .where(and(eq(postTargets.accountId, account.id), eq(postTargets.externalId, root))).limit(1);
   const values = {
-    accountId: account.id, workspaceId: account.workspaceId, organizationId: account.organizationId, externalId: input.thread,
-    author: input.author, snippet: input.body, updatedAt: input.createdAt,
-    kind: account.provider === 'google_business' ? 'review' as const : target ? 'comment' as const : 'mention' as const, postTargetId: target?.id,
+    accountId: account.id, workspaceId: account.workspaceId, organizationId: account.organizationId, externalId: threadExternalId,
+    author: direct ? input.participant || input.author : input.author, snippet: input.body, updatedAt: input.createdAt,
+    kind: direct ? 'message' as const : account.provider === 'google_business' ? 'review' as const : target ? 'comment' as const : 'mention' as const,
+    postTargetId: target?.id,
   };
   const [created] = await tx.insert(inboxThreads).values(values).onConflictDoNothing().returning();
-  const thread = created ?? (await tx.select().from(inboxThreads).where(and(eq(inboxThreads.accountId, account.id), eq(inboxThreads.externalId, input.thread))))[0];
+  const thread = created ?? (await tx.select().from(inboxThreads).where(and(eq(inboxThreads.accountId, account.id),
+    eq(inboxThreads.externalId, threadExternalId))).for('update'))[0];
   const insert = tx.insert(inboxMessages).values({
     threadId: thread.id, accountId: account.id, workspaceId: account.workspaceId, organizationId: account.organizationId,
-    externalId: input.id, direction: 'inbound', text: input.body, author: input.author, status: 'received', createdAt: input.createdAt,
+    externalId: direct ? dmId(input.id) : input.id, direction, text: input.body, author: input.author,
+    status: direction === 'outbound' ? 'sent' : 'received', createdAt: input.createdAt,
+    sentAt: direction === 'outbound' ? input.createdAt : null,
   });
   const [message] = await (account.provider === 'google_business' ? insert.onConflictDoUpdate({
     target: [inboxMessages.accountId, inboxMessages.externalId],
@@ -213,42 +317,60 @@ export async function storeInbound(tx: DatabaseTransaction, account: Account, in
     setWhere: sql`${inboxMessages.direction} = 'inbound' and ${inboxMessages.createdAt} < ${input.createdAt.toISOString()}::timestamptz`,
   }) : insert.onConflictDoNothing()).returning({ id: inboxMessages.id });
   if (!message) return false;
-  if (input.createdAt >= thread.updatedAt) {
-    await tx.update(inboxThreads).set({ author: input.author, snippet: input.body, updatedAt: input.createdAt, resolvedAt: null })
-      .where(and(eq(inboxThreads.id, thread.id), lte(inboxThreads.updatedAt, input.createdAt)));
+  const latest = input.createdAt >= thread.updatedAt;
+  const reopen = direction === 'inbound' && (direct ? thread.resolvedAt && input.createdAt > thread.resolvedAt : latest);
+  if (latest || reopen) {
+    await tx.update(inboxThreads).set({
+      ...(latest ? { author: values.author, snippet: input.body, updatedAt: input.createdAt } : {}),
+      ...(reopen ? { resolvedAt: null } : {}),
+    }).where(eq(inboxThreads.id, thread.id));
   }
   if (created) await publishEvent(tx, thread, 'inbox.conversation.created', { accountId: account.id });
-  await publishEvent(tx, { id: message.id, workspaceId: account.workspaceId, organizationId: account.organizationId },
-    'inbox.message.received', { conversationId: thread.id, accountId: account.id });
+  if (direction === 'inbound') {
+    await publishEvent(tx, { id: message.id, workspaceId: account.workspaceId, organizationId: account.organizationId },
+      'inbox.message.received', { conversationId: thread.id, accountId: account.id });
+  }
   return true;
 }
 
-export async function queueReply(db: Database, human: Human, threadId: string, input: z.infer<typeof replyInput>, mode: Mode, services: SocialServices, idempotency?: Idempotency) {
+export async function queueReply(db: Database, human: Human, threadId: string, input: z.infer<typeof replyInput>, mode: Mode, services: SocialServices, idempotency?: Idempotency, options?: { workspaceId: string; kind?: 'public' | 'direct' }) {
   requireScope(human, 'inbox:reply');
   return db.transaction(async tx => {
-    const { thread, workspace } = await threadAccess(tx, human, threadId, mode, true);
-    await mutableWorkspace(tx, human, workspace.id, 'compose');
-    return writeOnce(tx, human, workspace.organizationId, `POST /api/v1/inbox/${threadId.toLowerCase()}/reply`, idempotency, async () => {
+    const { thread } = await threadAccess(tx, human, threadId, mode, true, options?.workspaceId);
+    const direct = thread.kind === 'message';
+    if ((options?.kind === 'direct' && !direct) || (options?.kind === 'public' && (direct || thread.kind === 'review'))) {
+      throw new AppError(409, 'This action does not support this conversation type.', 'conversation_type_unsupported');
+    }
+    const workspace = await mutableThreadWorkspace(tx, human, thread, 'compose');
+    return writeOnce(tx, human, workspace.organizationId, options ? `POST /api/v1/workspaces/${workspace.id}/conversations/${thread.id}/messages${options.kind ? ':' + options.kind : ''}`
+      : `POST /api/v1/inbox/${thread.id}/reply`, idempotency, async () => {
       const [locked] = await tx.select().from(inboxThreads).where(eq(inboxThreads.id, thread.id)).for('update');
       requireOpenConversation(locked);
-      const [source] = await tx.select().from(inboxMessages).where(and(eq(inboxMessages.id, input.replyTo),
-        eq(inboxMessages.threadId, threadId), eq(inboxMessages.direction, 'inbound')));
-      if (!source?.externalId) throw new AppError(409, 'This account cannot reply to the selected message.');
+      const [source] = input.replyTo ? await tx.select().from(inboxMessages).where(and(eq(inboxMessages.id, input.replyTo),
+        eq(inboxMessages.threadId, thread.id), eq(inboxMessages.direction, 'inbound'))) : [];
+      if ((input.replyTo || !direct) && !source?.externalId) {
+        throw new AppError(409, 'This account cannot reply to the selected message.', 'reply_target_required');
+      }
       const [connection] = await tx.select().from(socialAccounts).where(eq(socialAccounts.id, thread.accountId));
       const account = requireReplyAccount(connection, mode, services.config.policy);
-      const { adapter, inbox } = inboxProvider(account, services);
-      const issue = inbox.validateReply ? inbox.validateReply(input.text) : adapter.validate(input.text, [], account.scopes);
+      const directAdapter = direct ? directMessageProvider(account, services, 'send').inbox : undefined;
+      const publicAdapter = direct ? undefined : inboxProvider(account, services);
+      if (directAdapter?.windowMs) requireMessagingWindow(directAdapter.windowMs, await latestIncoming(tx, thread.id));
+      const replyTo = direct ? thread.externalId : source!.externalId!;
+      const issue = directAdapter ? directAdapter.validateReply(input.text)
+        : publicAdapter?.inbox.validateReply ? publicAdapter.inbox.validateReply(input.text)
+          : publicAdapter?.adapter.validate(input.text, [], account.scopes);
       if (issue) throw new AppError(400, issue);
       const [prior] = await tx.select().from(inboxMessages).where(and(eq(inboxMessages.threadId, thread.id), eq(inboxMessages.requestId, input.requestId)));
       if (prior) {
-        if (prior.createdBy !== human.id || prior.credentialId !== (human.delegation?.id ?? null) || prior.text !== input.text || prior.replyExternalId !== source.externalId) {
+        if (prior.createdBy !== human.id || prior.credentialId !== (human.delegation?.id ?? null) || prior.text !== input.text || prior.replyExternalId !== replyTo) {
           throw new AppError(409, 'This request identifier was used for another reply.');
         }
         return { id: prior.id, status: prior.status };
       }
       const [reply] = await tx.insert(inboxMessages).values({
         threadId, accountId: account.id, workspaceId: workspace.id, organizationId: workspace.organizationId,
-        replyExternalId: source.externalId, direction: 'outbound', text: input.text, author: human.name, createdBy: human.id,
+        replyExternalId: replyTo, direction: 'outbound', text: input.text, author: human.name, createdBy: human.id,
         generation: account.generation, requestId: input.requestId, status: 'pending',
         credentialId: human.delegation?.id, familyId: human.delegation?.familyId,
       }).returning();
@@ -257,12 +379,13 @@ export async function queueReply(db: Database, human: Human, threadId: string, i
   });
 }
 
-export async function resolveThread(db: Database, human: Human, threadId: string, resolved: boolean, mode: Mode, idempotency?: Idempotency) {
+export async function resolveThread(db: Database, human: Human, threadId: string, resolved: boolean, mode: Mode, idempotency?: Idempotency, workspaceId?: string) {
   requireScope(human, 'inbox:resolve');
   return db.transaction(async tx => {
-    const { thread, workspace } = await threadAccess(tx, human, threadId, mode, false);
-    await mutableWorkspace(tx, human, thread.workspaceId, 'compose');
-    return writeOnce(tx, human, workspace.organizationId, `POST /api/v1/inbox/${threadId.toLowerCase()}/resolve`, idempotency, async () => {
+    const { thread } = await threadAccess(tx, human, threadId, mode, false, workspaceId);
+    const workspace = await mutableThreadWorkspace(tx, human, thread, 'compose');
+    return writeOnce(tx, human, workspace.organizationId, workspaceId ? `POST /api/v1/workspaces/${thread.workspaceId}/conversations/${thread.id}/resolve`
+      : `POST /api/v1/inbox/${thread.id}/resolve`, idempotency, async () => {
       await tx.update(inboxThreads).set({ resolvedAt: resolved ? new Date() : null }).where(eq(inboxThreads.id, thread.id));
       await publishEvent(tx, thread, resolved ? 'inbox.conversation.resolved' : 'inbox.conversation.reopened', { accountId: thread.accountId });
     });
@@ -287,12 +410,13 @@ export async function inboxAssignees(db: Store, human: Human, threadId: string, 
   return result;
 }
 
-export async function assignThread(db: Database, human: Human, threadId: string, userId: string | null, mode: Mode, idempotency?: Idempotency) {
+export async function assignThread(db: Database, human: Human, threadId: string, userId: string | null, mode: Mode, idempotency?: Idempotency, workspaceId?: string) {
   requireScope(human, 'inbox:assign');
   await db.transaction(async tx => {
-    const { thread } = await threadAccess(tx, human, threadId, mode, false);
-    const workspace = await mutableWorkspace(tx, human, thread.workspaceId, 'approve');
-    return writeOnce(tx, human, workspace.organizationId, `POST /api/v1/inbox/${threadId.toLowerCase()}/assign`, idempotency, async () => {
+    const { thread } = await threadAccess(tx, human, threadId, mode, false, workspaceId);
+    const workspace = await mutableThreadWorkspace(tx, human, thread, 'approve');
+    return writeOnce(tx, human, workspace.organizationId, workspaceId ? `POST /api/v1/workspaces/${thread.workspaceId}/conversations/${thread.id}/assign`
+      : `POST /api/v1/inbox/${thread.id}/assign`, idempotency, async () => {
       if (userId) {
         const eligible = await inboxAssignees(tx, human, threadId, mode);
         if (!eligible.some(user => user.id === userId)) throw new AppError(409, 'That member cannot access this conversation.');

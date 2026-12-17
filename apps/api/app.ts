@@ -170,7 +170,10 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
       const catalogRead = /^(?:\/api\/v1\/social-providers|\/api\/v1\/workspaces\/[0-9a-f-]+\/(?:posts|social-accounts(?:\/[0-9a-f-]+)?|media\/[0-9a-f-]+))$/i.test(path);
       const catalogWrite = /^\/api\/v1\/workspaces\/[0-9a-f-]+\/(?:posts(?:\/[0-9a-f-]+\/(?:schedule|publish|cancel))?|media\/uploads(?:\/[0-9a-f-]+\/complete)?)$/i.test(path);
       const catalogUpdate = /^\/api\/v1\/workspaces\/[0-9a-f-]+\/posts\/[0-9a-f-]+$/i.test(path);
-      const catalog = (method === 'GET' && catalogRead) || (method === 'POST' && catalogWrite) || (method === 'PATCH' && catalogUpdate);
+      const inboxRead = /^\/api\/v1\/workspaces\/[0-9a-f-]+\/conversations(?:\/[0-9a-f-]+(?:\/messages)?)?$/i.test(path);
+      const inboxWrite = /^\/api\/v1\/workspaces\/[0-9a-f-]+\/conversations\/[0-9a-f-]+\/(?:messages|assign|resolve)$/i.test(path);
+      const catalog = (method === 'GET' && (catalogRead || inboxRead)) || (method === 'POST' && (catalogWrite || inboxWrite)) ||
+        (method === 'PATCH' && catalogUpdate);
       if (!(allowed || catalog || (method === 'GET' && resourceRead)) || (method !== 'GET' && /\/(?:workspaces|accounts)$/.test(path))) {
         throw new AppError(403, 'This endpoint requires a human session.');
       }

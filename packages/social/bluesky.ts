@@ -6,10 +6,13 @@ import { tokenHash, type Vault } from '../auth/secrets.ts';
 import type { Database } from '../database/index.ts';
 import { auditLogs, blueskyAuthorizations, blueskySessions, socialAccounts } from '../database/schema.ts';
 import { publishEvent } from '../publishing/state.ts';
+import { blueskyChat, blueskyChatScopes } from './bluesky-chat.ts';
 import type { BlueskyConfig } from './bluesky-config.ts';
 import { ProviderError, rejected, type Adapter } from './provider.ts';
 
 const scope = 'repo:app.bsky.feed.post?action=create';
+const publishingScopes = 'atproto ' + scope;
+const oauthScopes = [publishingScopes, ...blueskyChatScopes].join(' ');
 const callback = '/api/v1/social/callback/bluesky';
 const protectedHosts = new Set(['bsky.social', 'public.api.bsky.app', 'api.bsky.app', 'plc.directory', 'entryway.bsky.social']);
 type WorkspaceScope = { workspaceId: string; organizationId: string; userId?: string };
@@ -31,7 +34,7 @@ export function blueskyMetadata(config: BlueskyConfig): OAuthClientMetadataInput
     client_id: origin + '/.well-known/bluesky-client.json', client_name: 'Postset', client_uri: origin,
     redirect_uris: [`${origin}${callback}`], application_type: 'web', token_endpoint_auth_method: 'private_key_jwt',
     token_endpoint_auth_signing_alg: 'ES256', grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'],
-    dpop_bound_access_tokens: true, jwks_uri: `${origin}/.well-known/bluesky-jwks.json`, scope: 'atproto ' + scope,
+    dpop_bound_access_tokens: true, jwks_uri: `${origin}/.well-known/bluesky-jwks.json`, scope: oauthScopes,
   };
 }
 
@@ -103,7 +106,9 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
       lt(blueskySessions.createdAt, new Date(now.getTime() - 30 * 60000))));
     const oauth = await client(crypto.randomUUID(), { workspaceId, organizationId: space.organizationId, userId: human.id });
     try {
-      const url = await oauth.authorize(handle || 'https://bsky.social', { scope: 'atproto ' + scope, signal: AbortSignal.timeout(15000) });
+      const url = await oauth.authorize(handle || 'https://bsky.social', {
+        scope: config.messagingPermissions ? oauthScopes : publishingScopes, signal: AbortSignal.timeout(15000),
+      });
       if (!hostedService(url)) throw new ProviderError(false);
       return url.href;
     } catch { throw new AppError(409, 'Bluesky could not authorize this managed account. Check the handle and try again.'); }
@@ -152,8 +157,20 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
     });
   }
 
+  async function restore(externalId: string, flowId: string) {
+    const [stored] = await db.select().from(blueskySessions).where(and(eq(blueskySessions.id, flowId),
+      eq(blueskySessions.did, externalId), isNotNull(blueskySessions.attachedAt)));
+    if (!stored) throw new ProviderError(false);
+    return (await client(stored.id, stored)).restore(stored.did);
+  }
+
   const adapter: Adapter = {
     id: 'bluesky', label: 'Bluesky', publishScope: scope,
+    directMessages: blueskyChat(async (externalId, flowId) => {
+      const session = await restore(externalId, flowId);
+      const info = await session.getTokenInfo();
+      return { did: session.did, scopes: info.scope.split(' '), fetch: (path, init) => session.fetchHandler(path, init) };
+    }),
     authorize() { throw new AppError(400, 'Enter a Bluesky account handle first.'); },
     async exchange() { throw new ProviderError(false); },
     async identity() { throw new ProviderError(false); },
@@ -166,12 +183,9 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
       return null;
     },
     async prepare({ externalId, credential, body }) {
-      const [stored] = await db.select().from(blueskySessions).where(and(eq(blueskySessions.id, credential.accessToken),
-        eq(blueskySessions.did, externalId), isNotNull(blueskySessions.attachedAt)));
-      if (!stored) return { kind: 'failed', reason: 'reauthorization_required' };
       let session;
       try {
-        session = await (await client(stored.id, stored)).restore(stored.did);
+        session = await restore(externalId, credential.accessToken);
         const info = await session.getTokenInfo();
         if (!info.scope.split(' ').includes(scope)) return { kind: 'failed', reason: 'reauthorization_required' };
       } catch {

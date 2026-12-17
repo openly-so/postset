@@ -18,7 +18,9 @@ function isRead(method: string) {
 function endpointClass(context: Context) {
   const path = context.req.path;
   if (path === '/mcp') return 'mcp';
-  if (/^\/api\/v1\/inbox(?:\/|$)/.test(path) || /\/(?:inbox|saved-replies)(?:\/|$)/.test(path)) return 'inbox';
+  if (/\/(?:inbox|saved-replies)(?:\/|$)/.test(path) || /^\/api\/v1\/workspaces\/[^/]+\/conversations(?:\/|$)/i.test(path)) {
+    return isRead(context.req.method) ? 'read' : 'inbox';
+  }
   if (/^\/api\/v1\/(?:webhooks|webhook-endpoints|webhook-deliveries)(?:\/|$)/.test(path)) return 'webhook';
   if (/^\/api\/v1\/(?:publications\/|workspaces\/[^/]+\/posts\/[^/]+\/(?:schedule|publish|cancel|targets\/))/.test(path)) return 'publish';
   return isRead(context.req.method) ? 'read' : 'write';
@@ -63,8 +65,8 @@ export function requestLimiter(db: Database, config: Config) {
     await next();
   };
 
-  async function principal(context: Context, subject: Human) {
-    const category = endpointClass(context);
+  async function principal(context: Context, subject: Human, inboxWorkspace?: string) {
+    const category = inboxWorkspace === undefined ? endpointClass(context) : 'inbox';
     const limit = limits[category];
     const actor = subject.delegation ? subject.delegation.kind + ':' + subject.delegation.id : 'user:' + subject.id;
     let retry = await consume(category + ':' + actor, limit);
@@ -74,7 +76,7 @@ export function requestLimiter(db: Database, config: Config) {
       .from(organizationMemberships).where(eq(organizationMemberships.userId, subject.id)))[0]?.id;
     if (!organization) return;
 
-    const workspace = id.safeParse(/^\/api\/v1\/workspaces\/([^/]+)/.exec(context.req.path)?.[1]);
+    const workspace = id.safeParse(inboxWorkspace || /^\/api\/v1\/workspaces\/([^/]+)/.exec(context.req.path)?.[1]);
     if (workspace.success) {
       // Only charge a workspace bucket when the principal can access it.
       const access = await workspaceAccess(db, subject, workspace.data).catch(error => {
