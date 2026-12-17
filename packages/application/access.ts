@@ -129,11 +129,12 @@ export async function revokeCredential(db: Database, human: Human, id: string) {
 async function principal(db: Store, credential: Credential, family?: Family): Promise<Human | null> {
   if (credential.revokedAt || (credential.kind === 'agent' && !family) || (credential.kind === 'api_key' && family)) return null;
   if (family && (family.revokedAt || family.expiresAt <= new Date() || family.credentialId !== credential.id)) return null;
-  const [owner] = await db.select({ user: users, role: organizationMemberships.role })
+  const [owner] = await db.select({ id: users.id, email: users.email, name: users.name, emailVerified: users.emailVerified })
     .from(users).innerJoin(organizationMemberships, eq(users.id, organizationMemberships.userId))
     .where(and(eq(users.id, credential.ownerId), eq(organizationMemberships.organizationId, credential.organizationId)));
-  if (!owner || owner.role !== 'admin') return null;
-  if (family) {
+  if (!owner) return null;
+  // Workspace access is capped by the owner's live membership. A separate authorizer must still be an admin.
+  if (family && family.authorizerId !== owner.id) {
     const [authorizer] = await db.select().from(organizationMemberships).where(and(
       eq(organizationMemberships.userId, family.authorizerId), eq(organizationMemberships.organizationId, credential.organizationId)));
     if (authorizer?.role !== 'admin') return null;
@@ -142,7 +143,7 @@ async function principal(db: Store, credential: Credential, family?: Family): Pr
   const allowed = scopes.filter(scope => credential.scopes.includes(scope) && (!family || family.scopes.includes(scope)));
   if (!allowed.length || !grants.length) return null;
   return {
-    ...owner.user, delegation: {
+    ...owner, delegation: {
       id: credential.id, kind: credential.kind, organizationId: credential.organizationId,
       familyId: family?.id, scopes: allowed, grants,
     },

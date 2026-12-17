@@ -147,12 +147,16 @@ export async function reviewPost(db: Database, human: Human, postId: string, inp
   });
 }
 
+function submittedBy(post: Post, human: Human) {
+  return post.submittedBy === human.id && post.submittedCredentialId === (human.delegation?.id ?? null);
+}
+
 export async function cancelScheduledPost(db: Database, human: Human, postId: string) {
   requireScope(human, 'posts:schedule');
   return db.transaction(async tx => {
     const { post, workspace } = await scheduledPost(tx, human, postId, 'compose');
     const targets = await tx.select().from(postTargets).where(eq(postTargets.postId, postId));
-    if (targets.some(target => !canAccessAccount(workspace, target.accountId)) || (workspace.role === 'editor' && post.submittedBy !== human.id)) {
+    if (targets.some(target => !canAccessAccount(workspace, target.accountId)) || (workspace.role === 'editor' && !submittedBy(post, human))) {
       throw new AppError(403, 'You do not have permission to cancel this post.');
     }
     const preparing = targets.filter(target => target.status === 'publishing');
@@ -181,7 +185,7 @@ export async function reschedulePost(db: Database, human: Human, postId: string,
   return db.transaction(async tx => {
     const { post, workspace } = await scheduledPost(tx, human, postId, 'compose');
     if (post.status !== 'scheduled' && post.status !== 'pending_approval') throw new AppError(409, 'This publication can no longer be rescheduled.');
-    if (workspace.role === 'editor' && (post.submittedBy !== human.id || (post.status === 'scheduled' && needsReview(workspace)))) {
+    if (workspace.role === 'editor' && (!submittedBy(post, human) || (post.status === 'scheduled' && needsReview(workspace)))) {
       throw new AppError(403, 'Ask a reviewer to reschedule this publication.');
     }
     const targets = await tx.select({ accountId: postTargets.accountId, id: postTargets.id }).from(postTargets).where(eq(postTargets.postId, post.id));
@@ -207,7 +211,7 @@ export async function retryTarget(db: Database, human: Human, postId: string, ta
     const [target] = await tx.select().from(postTargets).where(and(eq(postTargets.id, targetId), eq(postTargets.postId, postId)));
     if (!target || !canAccessAccount(workspace, target.accountId)) throw new AppError(404, 'Destination not found');
     if (target.status !== 'failed') throw new AppError(409, 'Only a confirmed failure can be retried.', 'retry_unavailable');
-    if (needsReview(workspace) || (workspace.role === 'editor' && human.id !== post.submittedBy)) {
+    if (needsReview(workspace) || (workspace.role === 'editor' && !submittedBy(post, human))) {
       throw new AppError(403, 'Ask a reviewer to retry this destination.');
     }
     const [account] = await tx.select().from(socialAccounts).where(eq(socialAccounts.id, target.accountId));
@@ -274,9 +278,13 @@ export async function publicationList(db: Database, human: Human, workspaceId?: 
     .orderBy(asc(postMedia.position));
   return visiblePosts.flatMap(post => {
     const access = workspaces.find(workspace => workspace.id === post.workspaceId)!;
-    const scoped = targets.filter(target => target.postId === post.id && canAccessAccount(access, target.accountId) &&
+    const destinations = targets.filter(target => target.postId === post.id);
+    const scoped = destinations.filter(target => canAccessAccount(access, target.accountId) &&
       (!human.delegation || target.provider !== 'google_business'));
     if (!scoped.length) return [];
+    const allVisible = scoped.length === destinations.length;
+    const canManage = access.status === 'active' && (!human.delegation || (allVisible && human.delegation.scopes.includes('posts:schedule'))) &&
+      (access.role === 'admin' || access.role === 'supervisor' || (access.role === 'editor' && submittedBy(post, human)));
     return [{
       id: post.id, workspaceId: post.workspaceId, workspaceName: access.name, timezone: access.timezone,
       body: scoped.every(target => target.body === post.body.trim()) ? post.body : scoped[0].body,
@@ -286,13 +294,9 @@ export async function publicationList(db: Database, human: Human, workspaceId?: 
       submittedAt: post.updatedAt, review: reviews.find(review => review.postId === post.id) ?? null,
       media: media.filter(item => item.postId === post.id).map(({ id, mimeType }) => ({ id, mimeType })),
       targets: scoped, canReconcile: !human.delegation && access.role === 'admin',
-      canReschedule: access.status === 'active' && ['scheduled', 'pending_approval'].includes(post.status) &&
-        (['admin', 'supervisor'].includes(access.role) || (access.role === 'editor' && post.submittedBy === human.id &&
-          (post.status === 'pending_approval' || !needsReview(access)))) &&
-        scoped.length === targets.filter(target => target.postId === post.id).length,
-      canReview: post.status === 'pending_approval' && ['admin', 'supervisor'].includes(access.role) &&
-        scoped.length === targets.filter(target => target.postId === post.id).length,
-      canManage: access.status === 'active' && (['admin', 'supervisor'].includes(access.role) || (access.role === 'editor' && post.submittedBy === human.id)),
+      canManage,
+      canReschedule: canManage && allVisible && (post.status === 'pending_approval' || (post.status === 'scheduled' && !needsReview(access))),
+      canReview: !human.delegation && allVisible && post.status === 'pending_approval' && ['admin', 'supervisor'].includes(access.role),
     }];
   });
 }

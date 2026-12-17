@@ -10,7 +10,7 @@ import { issueMaintenanceToken } from '../packages/application/identity.ts';
 import { createVault, randomToken, tokenHash } from '../packages/auth/secrets.ts';
 import { loadConfig } from '../packages/config/index.ts';
 import { connect } from '../packages/database/index.ts';
-import { posts, postTargets, socialAccounts, workspaces } from '../packages/database/schema.ts';
+import { organizationMemberships, posts, postTargets, socialAccounts, workspaceMemberships, workspaces } from '../packages/database/schema.ts';
 import type { Storage } from '../packages/storage/index.ts';
 
 const fixtureUrl = process.env.POSTSET_TEST_DATABASE_URL;
@@ -57,14 +57,14 @@ test('external MCP client uses scoped OAuth with PKCE and immediate revocation',
     const hiddenResponse = await call('/api/v1/workspaces', { name: 'Restricted studio', timezone: 'UTC' }, cookie);
     assert.equal(hiddenResponse.status, 201);
     const hidden = (await hiddenResponse.json()).workspace;
-    const requestedScopes = ['workspaces:read', 'posts:read', 'posts:write', 'media:read', 'media:write'];
+    const requestedScopes = ['workspaces:read', 'posts:read', 'posts:write', 'posts:schedule', 'media:read', 'media:write'];
     const grant = { name: 'Automation', scopes: requestedScopes, workspaces: [{
       workspaceId: workspace.id, role: 'editor', accountScope: null, canSelfApprove: false,
     }] };
 
     const keyResponse = await call('/api/v1/access', { ...grant, kind: 'api_key' }, cookie);
     assert.equal(keyResponse.status, 201);
-    const apiKey = (await keyResponse.json()).key;
+    const { key: apiKey, id: keyId } = await keyResponse.json();
     assert.ok(apiKey.startsWith('psk_'));
     const externalWorkspaces = await call('/api/v1/workspaces', undefined, undefined, apiKey);
     assert.equal(externalWorkspaces.status, 200);
@@ -170,6 +170,63 @@ test('external MCP client uses scoped OAuth with PKCE and immediate revocation',
       const listed = await external.callTool({ name: 'postset.list_posts', arguments: { workspaceId: workspace.id, ...range } });
       assert.deepEqual(bodies(JSON.parse((listed.content as { text: string }[])[0].text)), ['2', '1']);
       assert.equal((await call(path + '&from=invalid', undefined, undefined, apiKey)).status, 400);
+    });
+
+    await t.test('Editor credentials only manage their own submissions, even with the same Admin creator', async () => {
+      const { db } = connection;
+      const [space] = await db.select().from(workspaces).where(eq(workspaces.id, workspace.id));
+      const scope = { workspaceId: space.id, organizationId: space.organizationId };
+      const [account] = await db.insert(socialAccounts).values({
+        ...scope, provider: 'x', label: 'Editor', externalId: '2', scopes: [], status: 'disconnected',
+      }).returning();
+      const submissions = await db.insert(posts).values([null, keyId, agent.id].map(submittedCredentialId => ({
+        ...scope, createdBy: space.createdBy, submittedBy: space.createdBy, submittedCredentialId,
+        status: 'pending_approval' as const, scheduledAt: new Date('2098-01-01T00:00:00Z'),
+      }))).returning();
+      await db.insert(postTargets).values(submissions.map(post => ({
+        ...scope, postId: post.id, accountId: account.id, accountGeneration: account.generation, body: 'Review', status: 'pending_approval' as const,
+      })));
+      const [humanPost, keyPost, agentPost] = submissions;
+      const local = '2099-01-01T10:00';
+      const reschedule = (postId: string) => external.callTool({ name: 'postset.reschedule_post', arguments: { postId, local } });
+      const cancel = (postId: string) => call('/api/v1/publications/' + postId + '/cancel', {}, undefined, apiKey);
+      assert.equal((await reschedule(humanPost.id)).isError, true);
+      assert.equal((await reschedule(keyPost.id)).isError, true);
+      assert.equal((await cancel(humanPost.id)).status, 403);
+      assert.equal((await cancel(agentPost.id)).status, 403);
+      const page = await (await call('/api/v1/publications?from=2098-01-01T00:00:00Z', undefined, undefined, apiKey)).json();
+      for (const post of page.posts) {
+        assert.equal(post.canManage, post.id === keyPost.id);
+        assert.equal(post.canReschedule, post.id === keyPost.id);
+      }
+      assert.equal((await reschedule(agentPost.id)).isError, undefined);
+      assert.equal((await cancel(keyPost.id)).status, 200);
+    });
+
+    await t.test('credentials follow the current workspace and account limits of a demoted creator', async () => {
+      const { db } = connection;
+      const [space] = await db.select().from(workspaces).where(eq(workspaces.id, workspace.id));
+      const userId = space.createdBy;
+      await db.insert(workspaceMemberships).values({
+        workspaceId: space.id, organizationId: space.organizationId, userId, role: 'viewer', accountScope: [],
+      });
+      await db.update(organizationMemberships).set({ role: 'member' }).where(eq(organizationMemberships.userId, userId));
+      try {
+        const response = await call('/api/v1/workspaces', undefined, undefined, apiKey);
+        assert.equal(response.status, 200);
+        const [visible] = (await response.json()).workspaces;
+        assert.equal(visible.role, 'viewer');
+        assert.deepEqual(visible.accountScope, []);
+        assert.equal((await call('/api/v1/drafts', { workspaceId: space.id, body: 'Forbidden' }, undefined, apiKey)).status, 403);
+        const list = await external.callTool({ name: 'postset.list_workspaces', arguments: {} });
+        const [delegated] = JSON.parse((list.content as { text: string }[])[0].text).workspaces;
+        assert.equal(delegated.role, 'viewer');
+        assert.deepEqual(delegated.accountScope, []);
+        await db.delete(workspaceMemberships).where(eq(workspaceMemberships.userId, userId));
+        assert.deepEqual((await (await call('/api/v1/workspaces', undefined, undefined, apiKey)).json()).workspaces, []);
+      } finally {
+        await db.update(organizationMemberships).set({ role: 'admin' }).where(eq(organizationMemberships.userId, userId));
+      }
     });
 
     const refresh = { client_id: agent.clientId, resource, grant_type: 'refresh_token', refresh_token: pair.refresh_token };

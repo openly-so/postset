@@ -65,23 +65,15 @@ export async function adminFor(db: Database | DatabaseTransaction, human: Human)
   return member;
 }
 
-export async function listWorkspaces(db: Database | DatabaseTransaction, human: Human) {
+async function memberWorkspaces(db: Database | DatabaseTransaction, human: Human) {
   const organization = await organizationFor(db, human);
   if (!organization) return [];
   const { organizationId, role } = organization;
   const filter = and(eq(workspaces.organizationId, organizationId), ne(workspaces.status, 'trashed'));
   if (role === 'admin') {
     const rows = await db.select().from(workspaces).where(filter).orderBy(workspaces.name);
-    if (!human.delegation) return rows.map(workspace => ({ ...workspace, role, accountScope: null, canSelfApprove: false }));
-    const delegation = human.delegation;
-    if (delegation.organizationId !== organizationId) return [];
-    return rows.flatMap(workspace => {
-      const grant = delegation.grants.find(item => item.workspaceId === workspace.id);
-      if (!grant) return [];
-      return [{ ...workspace, role: grant.role, accountScope: grant.accountScope, canSelfApprove: grant.canSelfApprove }];
-    });
+    return rows.map(workspace => ({ ...workspace, role, accountScope: null, canSelfApprove: false }));
   }
-  if (human.delegation) return [];
 
   const rows = await db.select({ workspace: workspaces, member: workspaceMembers })
     .from(workspaces).innerJoin(workspaceMembers, and(
@@ -92,6 +84,23 @@ export async function listWorkspaces(db: Database | DatabaseTransaction, human: 
   return rows.map(({ workspace, member }) => ({
     ...workspace, role: member.role, accountScope: member.accountScope, canSelfApprove: member.canSelfApprove,
   }));
+}
+
+export async function listWorkspaces(db: Database | DatabaseTransaction, human: Human) {
+  const rows = await memberWorkspaces(db, human);
+  const delegation = human.delegation;
+  if (!delegation) return rows;
+  return rows.flatMap(workspace => {
+    const grant = delegation.grants.find(item => item.workspaceId === workspace.id);
+    if (!grant || delegation.organizationId !== workspace.organizationId) return [];
+    const role: WorkspaceRole = workspace.role === 'viewer' || grant.role === 'viewer' ? 'viewer'
+      : workspace.role === 'editor' || grant.role === 'editor' ? 'editor' : 'supervisor';
+    const accountScope = workspace.accountScope === null ? grant.accountScope
+      : workspace.accountScope.filter(id => grant.accountScope === null || grant.accountScope.includes(id));
+    const canSelfApprove = role === 'editor' && (workspace.role !== 'editor' || workspace.canSelfApprove) &&
+      (grant.role !== 'editor' || grant.canSelfApprove);
+    return [{ ...workspace, role, accountScope, canSelfApprove }];
+  });
 }
 
 export async function workspaceAccess(db: Database | DatabaseTransaction, human: Human, workspaceId: string, operation: Operation = 'read') {
