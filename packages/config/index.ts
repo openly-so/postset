@@ -118,10 +118,27 @@ export function loadConfig(raw: Record<string, unknown>, runtime: Runtime) {
     ? { terms: parse(url, env.POSTSET_TERMS_URL, 'POSTSET_TERMS_URL'), privacy: parse(url, env.POSTSET_PRIVACY_URL, 'POSTSET_PRIVACY_URL') } : undefined;
   const bluesky = blueskyConfig(env.BLUESKY_PRIVATE_JWK, new URL(appUrl).origin);
   if (bluesky) social.bluesky = { id: bluesky.origin + '/.well-known/bluesky-client.json', secret: String(env.BLUESKY_PRIVATE_JWK) };
+  const rateSetting = (name: string, fallback: number, max = 1_000_000) =>
+    parse(z.coerce.number().int().min(1).max(max), env['POSTSET_RATE_LIMIT_' + name] ?? fallback, 'POSTSET_RATE_LIMIT_' + name);
+  const rateLimit = {
+    window: rateSetting('WINDOW_SECONDS', 60, 3600),
+    ip: rateSetting('IP', 1200),
+    auth: rateSetting('AUTH', 30),
+    authRead: rateSetting('AUTH_READ', 120),
+    read: rateSetting('READ', 300),
+    write: rateSetting('WRITE', 120),
+    publish: rateSetting('PUBLISH', 60),
+    inbox: rateSetting('INBOX', 180),
+    webhook: rateSetting('WEBHOOK', 60),
+    mcp: rateSetting('MCP', 180),
+    organizationMultiplier: rateSetting('ORG_MULTIPLIER', 5, 100),
+    workspaceMultiplier: rateSetting('WORKSPACE_MULTIPLIER', 2, 100),
+  };
   return {
     runtime, mode, billing: loadStripeConfig(env, mode), policy: loadCreditPolicy(env.POSTSET_CREDIT_POLICY, mode),
     appUrl: new URL(appUrl).origin, authSecret, databaseUrl, storage, smtp, push, ai, social, bluesky, googleLogin, legal,
     tregToken: mode === 'self-hosted' ? env.TREG_TOKEN as string | undefined : undefined,
+    rateLimit,
     encryptionKey: env.POSTSET_ENCRYPTION_KEY as string | undefined,
   };
 }

@@ -42,7 +42,7 @@ export function makeAuth(db: Database, config: Config, vault: Vault) {
       google: { clientId: config.googleLogin.clientId, clientSecret: config.googleLogin.clientSecret, prompt: 'select_account' },
     } : undefined,
     account: { accountLinking: { enabled: true, trustedProviders: ['google'] } },
-    rateLimit: { enabled: true, storage: 'database', window: 60, max: 30 },
+    rateLimit: { enabled: true, storage: 'database', window: config.rateLimit.window, max: config.rateLimit.authRead },
     session: { additionalFields: { location: { type: 'string', required: false, input: false } } },
     databaseHooks: {
       session: {

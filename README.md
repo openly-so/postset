@@ -105,3 +105,26 @@ npm run build:worker
 Set `POSTSET_TEST_DATABASE_URL` to a disposable PostgreSQL instance for the integration test. The test role needs permission to create a temporary database. The test removes only the database it creates.
 
 Postset is licensed under the [GNU Affero General Public License](LICENSE). Manrope is distributed under the [SIL Open Font License](apps/web/public/licenses/manrope-OFL.txt).
+
+## Request limits
+
+Postset uses shared PostgreSQL counters for technical request limits. The same settings apply to all callers regardless of billing plan. An exhausted bucket returns HTTP 429 with `Retry-After` in whole seconds. A window starts with its first request, and blocked requests leave its expiry intact. Health checks at `/api/v1/health` are exempt. The rate limit applies before idempotency, including to replays. After a 429, wait for `Retry-After` and retry with the same idempotency key and payload.
+
+| Environment variable | Default | Scope |
+| --- | ---: | --- |
+| `POSTSET_RATE_LIMIT_WINDOW_SECONDS` | 60 | Length of each window, up to 3,600 seconds |
+| `POSTSET_RATE_LIMIT_IP` | 1200 | REST and MCP ingress per client network, including unauthenticated traffic |
+| `POSTSET_RATE_LIMIT_AUTH` | 30 | Authentication actions and OAuth token exchange per client network |
+| `POSTSET_RATE_LIMIT_AUTH_READ` | 120 | Authentication reads per client network |
+| `POSTSET_RATE_LIMIT_READ` | 300 | REST reads per user or API key |
+| `POSTSET_RATE_LIMIT_WRITE` | 120 | REST writes per user or API key |
+| `POSTSET_RATE_LIMIT_PUBLISH` | 60 | Publication actions per user or API key |
+| `POSTSET_RATE_LIMIT_INBOX` | 180 | Inbox requests per user or API key |
+| `POSTSET_RATE_LIMIT_WEBHOOK` | 60 | Webhook management requests per user or API key |
+| `POSTSET_RATE_LIMIT_MCP` | 180 | MCP HTTP requests per agent grant, including requests using refreshed tokens |
+| `POSTSET_RATE_LIMIT_ORG_MULTIPLIER` | 5 | Organization allowance as a multiple of the corresponding principal limit |
+| `POSTSET_RATE_LIMIT_WORKSPACE_MULTIPLIER` | 2 | Shared allowance for an accessible workspace targeted in the REST path |
+
+Use the same positive integer settings across replicas. Authentication also applies endpoint-specific protections for operations such as sign-in and sending recovery email. Docker's bundled proxy sets the client address. In a separate Node deployment, enable `POSTSET_TRUST_PROXY=true` only when the trusted proxy replaces `X-Postset-Client-IP` on every request and the application cannot be reached directly. Workers use Cloudflare's visitor address. IPv6 requests are grouped by /64. Requests without a trusted address share a fallback bucket.
+
+Apply `npm run db:migrate` before starting this version. Docker Compose applies migrations through its `migrate` service. To roll back the request counter migration, stop processes running this version and apply [its rollback SQL](packages/database/migrations/rollback/0032_request_rate_limits.sql) while it is the latest applied migration. The counters are disposable, and the forward migration can be applied again.

@@ -5,6 +5,7 @@ import { AppError, type Human } from '../../packages/application/identity.ts';
 import { getMedia, uploadMedia } from '../../packages/application/media.ts';
 import type { Vault } from '../../packages/auth/secrets.ts';
 import type { Database } from '../../packages/database/index.ts';
+import type { requestLimiter } from './rate-limit.ts';
 import type { Storage, StoredObject } from '../../packages/storage/index.ts';
 
 const payload = z.object({ credentialId: z.uuid(), familyId: z.uuid(), expires: z.number().int() });
@@ -33,7 +34,7 @@ export async function mediaTransfer(vault: Vault, subject: Human, origin: string
   };
 }
 
-export function mediaTransferRoutes(db: Database, vault: Vault, storage: Storage) {
+export function mediaTransferRoutes(db: Database, vault: Vault, storage: Storage, limiter: ReturnType<typeof requestLimiter>) {
   const app = new OpenAPIHono();
   async function principal(assetId: string, mode: Mode, authorization?: string) {
     const value = /^Bearer pmt_([A-Za-z0-9_-]{1,2048})$/.exec(authorization ?? '')?.[1];
@@ -49,12 +50,16 @@ export function mediaTransferRoutes(db: Database, vault: Vault, storage: Storage
   app.put('/api/v1/media/:id/agent-write', async context => {
     const id = context.req.param('id');
     const actor = await principal(id, 'write', context.req.header('authorization'));
+    const limited = await limiter.principal(context, actor);
+    if (limited) return limited;
     await uploadMedia(db, storage, actor, id, context.req.raw);
     return context.body(null, 204, { 'Cache-Control': 'no-store' });
   });
   app.get('/api/v1/media/:id/agent-read', async context => {
     const id = context.req.param('id');
     const actor = await principal(id, 'read', context.req.header('authorization'));
+    const limited = await limiter.principal(context, actor);
+    if (limited) return limited;
     return mediaResponse(await getMedia(db, storage, actor, id));
   });
   return app;

@@ -9,6 +9,7 @@ import { createAccessInput, scopes } from '../../packages/contracts/access.ts';
 import { draftCreate, draftUpdate } from '../../packages/contracts/posts.ts';
 import { mediaIntent } from '../../packages/contracts/media.ts';
 import { beginUpload, completeMedia, getMedia } from '../../packages/application/media.ts';
+import type { requestLimiter } from './rate-limit.ts';
 import { mediaTransfer } from './media-transfer.ts';
 import { inboxFilters, replyInput } from '../../packages/contracts/inbox.ts';
 import { assignThread, listInbox, readThread, queueReply, resolveThread } from '../../packages/inbox/service.ts';
@@ -30,7 +31,7 @@ export function bearer(value?: string) {
 
 export function publicAccessRoutes(
   appUrl: string, db: Database, services: SocialServices, canPublish: (human: Human) => Promise<boolean>, mode: 'self-hosted' | 'cloud',
-  clientMetadata: boolean, storage?: Storage,
+  clientMetadata: boolean, limiter: ReturnType<typeof requestLimiter>, storage?: Storage,
 ) {
   const app = new OpenAPIHono();
   const resource = appUrl + '/mcp';
@@ -75,6 +76,8 @@ export function publicAccessRoutes(
       context.header('WWW-Authenticate', `Bearer resource_metadata="${metadata}"${token ? ', error="invalid_token"' : ''}`);
       return context.json({ error: 'unauthorized' }, 401);
     }
+    const limited = await limiter.principal(context, agent);
+    if (limited) return limited;
     // Session-free Streamable HTTP keeps each request independent and grants are resolved before tool dispatch.
     const mcp = new McpServer({ name: 'postset', version: '0.1.0' });
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });

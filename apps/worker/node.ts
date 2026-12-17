@@ -1,5 +1,6 @@
 import { pruneIdempotencyRequests } from '../../packages/application/idempotency.ts';
 import { setTimeout } from 'node:timers/promises';
+import { pruneRateLimits } from '../../packages/database/rate-limits.ts';
 import { loadConfig } from '../../packages/config/index.ts';
 import { purgeTrash } from '../../packages/application/workspace-lifecycle.ts';
 import { connect } from '../../packages/database/index.ts';
@@ -30,9 +31,14 @@ const queue = config.mode === 'self-hosted'
   : undefined;
 const controller = new AbortController();
 for (const signal of ['SIGTERM', 'SIGINT'] as const) process.once(signal, () => controller.abort());
+let nextRateLimitCleanup = 0;
 try {
   while (!controller.signal.aborted) {
     try {
+      if (Date.now() >= nextRateLimitCleanup) {
+        await pruneRateLimits(db);
+        nextRateLimitCleanup = Date.now() + 60_000;
+      }
       if (queue) await queue.dispatch();
       await checkProviderPublications(db, { adapters: social, config, vault });
       await deliverEmail(db, config.smtp, vault);
