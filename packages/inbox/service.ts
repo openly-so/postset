@@ -1,9 +1,10 @@
 import { writeOnce, type Idempotency } from '../application/idempotency.ts';
 import { and, asc, desc, eq, ilike, inArray, isNull, isNotNull, lte, or, sql } from 'drizzle-orm';
 import type { z } from 'zod';
-import { onlyHuman, requireScope } from '../application/access.ts';
-import { AppError, listWorkspaces, mutableWorkspace, workspaceAccess, type Human } from '../application/identity.ts';
-import { canAccessAccount, type SocialServices } from '../application/social.ts';
+import { capabilityFor, onlyHuman, requireScope } from '../application/access.ts';
+import { AppError, listWorkspaces, mutableWorkspace, requireWorkspaceOperation, workspaceAccess, type Human } from '../application/identity.ts';
+import { canAccessAccount, inboxProvider, requireInboxSync, type SocialServices } from '../application/social.ts';
+import { requireInboxAccess } from '../application/workspace-capabilities.ts';
 import { entitlement } from '../billing/service.ts';
 import type { CreditPolicy } from '../billing/policy.ts';
 import { reconcileCredits } from '../billing/usage.ts';
@@ -21,7 +22,7 @@ type Account = typeof socialAccounts.$inferSelect;
 async function access(db: Store, human: Human, workspaceId: string, mode: Mode, write: boolean) {
   const role = await workspaceAccess(db, human, workspaceId, write ? 'compose' : 'read');
   const capabilities = await entitlement(db, role.organizationId, mode);
-  if (role.role === 'viewer' || !capabilities.inbox) throw new AppError(403, 'Social Inbox is unavailable for this workspace.', 'inbox_unavailable');
+  requireInboxAccess(role, capabilities.inbox);
   return role;
 }
 
@@ -94,17 +95,41 @@ async function threadAccess(db: Store, human: Human, threadId: string, mode: Mod
   return { thread, workspace };
 }
 
-export async function readThread(db: Database, human: Human, threadId: string, mode: Mode, policy?: CreditPolicy) {
+function requireOpenConversation(thread: Pick<typeof inboxThreads.$inferSelect, 'resolvedAt'> | undefined) {
+  if (!thread || thread.resolvedAt) throw new AppError(409, 'Reopen this conversation before replying.', 'conversation_closed');
+}
+
+function requireReplyAccount(account: Account | undefined, mode: Mode, policy?: CreditPolicy) {
+  if (!account || account.status !== 'connected') {
+    throw new AppError(409, 'Reconnect this account before replying.', 'account_unavailable');
+  }
+  if (!account.inboxEnabled) throw new AppError(409, 'Enable Inbox for this account before replying.', 'inbox_disabled');
+  if (mode === 'cloud' && policy?.costs[account.provider]?.reply === undefined) {
+    throw new AppError(409, 'Cloud reply execution is unavailable for this account.', 'reply_unavailable');
+  }
+  return account;
+}
+
+export async function readThread(db: Database, human: Human, threadId: string, mode: Mode, services?: SocialServices) {
   requireScope(human, 'inbox:read');
   const { thread, workspace } = await threadAccess(db, human, threadId, mode, false);
   const rows = await db.select({
     id: inboxMessages.id, direction: inboxMessages.direction, text: inboxMessages.text, author: inboxMessages.author,
     createdAt: inboxMessages.createdAt, status: inboxMessages.status, failure: inboxMessages.failure,
   }).from(inboxMessages).where(eq(inboxMessages.threadId, thread.id)).orderBy(desc(inboxMessages.createdAt)).limit(100);
-  const [account] = await db.select({ provider: socialAccounts.provider, inbox: socialAccounts.inboxEnabled, status: socialAccounts.status })
-    .from(socialAccounts).where(eq(socialAccounts.id, thread.accountId));
-  const canSend = account?.inbox && account.status === 'connected' &&
-    (mode === 'self-hosted' || policy?.costs[account.provider]?.reply !== undefined);
+  const [account] = await db.select().from(socialAccounts).where(eq(socialAccounts.id, thread.accountId));
+  const capabilities = {
+    reply: capabilityFor(() => {
+      requireScope(human, 'inbox:reply');
+      requireWorkspaceOperation(workspace, 'compose');
+      requireOpenConversation(thread);
+      requireReplyAccount(account, mode, services?.config.policy);
+      if (services) inboxProvider(account, services);
+    }),
+    resolve: capabilityFor(() => { requireScope(human, 'inbox:resolve'); requireWorkspaceOperation(workspace, 'compose'); }),
+    assign: capabilityFor(() => { requireScope(human, 'inbox:assign'); requireWorkspaceOperation(workspace, 'approve'); }),
+    reconcile: capabilityFor(() => { onlyHuman(human); requireWorkspaceOperation(workspace, 'manage'); }),
+  };
   const [[post], [others], [assignee]] = await Promise.all([
     thread.postTargetId ? db.select({
       id: posts.id, body: postTargets.body, externalId: postTargets.externalId, publishedAt: postTargets.publishedAt,
@@ -121,12 +146,11 @@ export async function readThread(db: Database, human: Human, threadId: string, m
     conversation: { ...thread, provider: account?.provider ?? null, assignee: assignee?.name ?? null, authorThreads: others?.total ?? 1 },
     post: post ? { ...post, publishedAt: post.publishedAt?.toISOString() ?? null, media } : null,
     messages: rows.reverse(),
-    canReconcile: !human.delegation && workspace.role === 'admin',
-    canReply: !!canSend && workspace.status === 'active' && !thread.resolvedAt &&
-      (!human.delegation || human.delegation.scopes.includes('inbox:reply')),
-    canResolve: workspace.status === 'active' && (!human.delegation || human.delegation.scopes.includes('inbox:resolve')),
-    canAssign: ['admin', 'supervisor'].includes(workspace.role) && workspace.status === 'active' &&
-      (!human.delegation || human.delegation.scopes.includes('inbox:assign')),
+    capabilities,
+    canReconcile: capabilities.reconcile.allowed,
+    canReply: capabilities.reply.allowed,
+    canResolve: capabilities.resolve.allowed,
+    canAssign: capabilities.assign.allowed,
   };
 }
 
@@ -155,17 +179,11 @@ export async function enableInbox(db: Database, human: Human, workspaceId: strin
   onlyHuman(human);
   return db.transaction(async tx => {
     const workspace = await mutableWorkspace(tx, human, workspaceId, 'manage');
-    if (enabled && (workspace.status !== 'active' || !(await entitlement(tx, workspace.organizationId, mode)).inbox)) {
-      throw new AppError(409, 'Inbox synchronization is unavailable for this workspace.');
-    }
+    if (enabled) requireInboxSync(workspace, (await entitlement(tx, workspace.organizationId, mode)).inbox);
     const [account] = await tx.select().from(socialAccounts).where(and(eq(socialAccounts.id, accountId),
       eq(socialAccounts.workspaceId, workspace.id), eq(socialAccounts.organizationId, workspace.organizationId))).for('update');
     if (!account) throw new AppError(404, 'Social account not found.');
-    const adapter = services.adapters[account.provider];
-    const client = services.config.social[account.provider];
-    if (enabled && (account.status !== 'connected' || !client || !adapter?.inbox?.permits(account.scopes, client))) {
-      throw new AppError(409, 'This connection cannot synchronize Inbox.');
-    }
+    if (enabled) inboxProvider(account, services);
     await tx.update(socialAccounts).set({ inboxEnabled: enabled }).where(eq(socialAccounts.id, account.id));
     if (enabled) await tx.insert(inboxSync).values({ accountId }).onConflictDoUpdate({
       target: inboxSync.accountId, set: { dueAt: new Date(), failure: null },
@@ -212,19 +230,14 @@ export async function queueReply(db: Database, human: Human, threadId: string, i
     await mutableWorkspace(tx, human, workspace.id, 'compose');
     return writeOnce(tx, human, workspace.organizationId, `POST /api/v1/inbox/${threadId.toLowerCase()}/reply`, idempotency, async () => {
       const [locked] = await tx.select().from(inboxThreads).where(eq(inboxThreads.id, thread.id)).for('update');
-      if (!locked || locked.resolvedAt) throw new AppError(409, 'Reopen this conversation before replying.');
+      requireOpenConversation(locked);
       const [source] = await tx.select().from(inboxMessages).where(and(eq(inboxMessages.id, input.replyTo),
         eq(inboxMessages.threadId, threadId), eq(inboxMessages.direction, 'inbound')));
-      const [account] = await tx.select().from(socialAccounts).where(eq(socialAccounts.id, thread.accountId));
-      const adapter = account && services.adapters[account.provider];
-      const client = account && services.config.social[account.provider];
-      if (!source?.externalId || !account?.inboxEnabled || account.status !== 'connected' || !client || !adapter?.inbox?.permits(account.scopes, client)) {
-        throw new AppError(409, 'This account cannot reply to the selected message.');
-      }
-      if (mode === 'cloud' && services.config.policy?.costs[account.provider]?.reply === undefined) {
-        throw new AppError(409, 'Cloud reply execution is unavailable for this account.', 'reply_unavailable');
-      }
-      const issue = adapter.inbox.validateReply ? adapter.inbox.validateReply(input.text) : adapter.validate(input.text, [], account.scopes);
+      if (!source?.externalId) throw new AppError(409, 'This account cannot reply to the selected message.');
+      const [connection] = await tx.select().from(socialAccounts).where(eq(socialAccounts.id, thread.accountId));
+      const account = requireReplyAccount(connection, mode, services.config.policy);
+      const { adapter, inbox } = inboxProvider(account, services);
+      const issue = inbox.validateReply ? inbox.validateReply(input.text) : adapter.validate(input.text, [], account.scopes);
       if (issue) throw new AppError(400, issue);
       const [prior] = await tx.select().from(inboxMessages).where(and(eq(inboxMessages.threadId, thread.id), eq(inboxMessages.requestId, input.requestId)));
       if (prior) {
@@ -259,7 +272,7 @@ export async function resolveThread(db: Database, human: Human, threadId: string
 export async function inboxAssignees(db: Store, human: Human, threadId: string, mode: Mode) {
   requireScope(human, 'inbox:assign');
   const { thread, workspace } = await threadAccess(db, human, threadId, mode, false);
-  if (workspace.role === 'editor') throw new AppError(403, 'Only reviewers can assign conversations.');
+  requireWorkspaceOperation(workspace, 'approve');
   const people = await db.select({ user: users }).from(users).innerJoin(organizationMemberships, eq(users.id, organizationMemberships.userId))
     .where(eq(organizationMemberships.organizationId, thread.organizationId));
   const result = [];
@@ -275,10 +288,10 @@ export async function inboxAssignees(db: Store, human: Human, threadId: string, 
 }
 
 export async function assignThread(db: Database, human: Human, threadId: string, userId: string | null, mode: Mode, idempotency?: Idempotency) {
+  requireScope(human, 'inbox:assign');
   await db.transaction(async tx => {
-    const { thread, workspace } = await threadAccess(tx, human, threadId, mode, false);
-    if (workspace.role === 'editor') throw new AppError(403, 'Only reviewers can assign conversations.');
-    await mutableWorkspace(tx, human, thread.workspaceId, 'compose');
+    const { thread } = await threadAccess(tx, human, threadId, mode, false);
+    const workspace = await mutableWorkspace(tx, human, thread.workspaceId, 'approve');
     return writeOnce(tx, human, workspace.organizationId, `POST /api/v1/inbox/${threadId.toLowerCase()}/assign`, idempotency, async () => {
       if (userId) {
         const eligible = await inboxAssignees(tx, human, threadId, mode);

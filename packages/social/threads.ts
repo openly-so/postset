@@ -6,6 +6,7 @@ const version = origin + '/v1.0';
 const publishScope = 'threads_content_publish';
 const mentionScope = 'threads_manage_mentions';
 const basicScope = 'threads_basic';
+const inboxScopes = [basicScope, publishScope, mentionScope, 'threads_manage_replies'];
 const identifier = z.string().regex(/^[0-9]{1,25}$/);
 const token = z.object({ access_token: z.string().min(1) });
 const result = z.object({ id: identifier });
@@ -114,7 +115,8 @@ export function threadsAdapter(send: typeof fetch = (input, init) => fetch(input
     },
     prepare({ body, externalId, credential }) { return preparation(externalId, credential, body); },
     inbox: {
-      permits(scopes) { return [basicScope, publishScope, mentionScope, 'threads_manage_replies'].every(scope => scopes.includes(scope)); },
+      requiredScopes: inboxScopes,
+      permits(scopes) { return inboxScopes.every(scope => scopes.includes(scope)); },
       async sync({ externalId, credential, newest, page }) {
         const since = Number(newest);
         const data = await json(pagination, query(version + '/' + identifier.parse(externalId) + '/mentions', {

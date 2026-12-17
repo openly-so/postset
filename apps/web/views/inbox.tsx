@@ -1,3 +1,5 @@
+import type { z } from 'zod';
+import type { inboxCapabilities } from '../../../packages/contracts/capabilities.ts';
 import { ArrowDownWideNarrow, ArrowUpNarrowWide, Bookmark, Inbox as InboxIcon, Link2, Search, Sparkles, Trash2, X } from 'lucide-react';
 import { useEffect, useEffectEvent, useRef, useState, type FormEvent } from 'react';
 import { request, type Identity, type Workspace } from '../client.ts';
@@ -19,7 +21,7 @@ type Message = { id: string; author: string; text: string; direction: 'inbound' 
 type Detail = {
   conversation: Thread & { assignee: string | null; authorThreads: number };
   post: { id: string; body: string; externalId: string | null; publishedAt: string | null; account: string; username: string | null; provider: string; media: { id: string; mimeType: string }[] } | null;
-  messages: Message[]; canReply: boolean; canAssign: boolean; canResolve: boolean; canReconcile: boolean; canSuggest: boolean;
+  messages: Message[]; capabilities: z.infer<typeof inboxCapabilities>; canSuggest: boolean;
 };
 type Saved = { id: string; title: string; body: string };
 
@@ -121,7 +123,7 @@ export function InboxView({ workspace, identity, openPost }: { workspace: Worksp
     let current = true;
     const load = () => request<Detail>(`/api/v1/inbox/${id}`).then(result => {
       if (current) setDetail(result);
-      if (result.canAssign && current) {
+      if (result.capabilities.assign.allowed && current) {
         return request<{ members: typeof people }>(`/api/v1/inbox/${id}/assignees`).then(({ members }) => { if (current) setPeople(members); });
       }
     }).catch(reason => { if (current) setError(reason.message); });
@@ -132,7 +134,7 @@ export function InboxView({ workspace, identity, openPost }: { workspace: Worksp
 
   // Draft a suggestion once for each new incoming message, when the deployment has an assistant.
   const autoSuggest = useEffectEvent(() => {
-    if (!shown?.canSuggest || !shown.canReply || !last || last.direction !== 'inbound' || reply || asked.current.has(last.id)) return;
+    if (!shown?.canSuggest || !shown.capabilities.reply.allowed || !last || last.direction !== 'inbound' || reply || asked.current.has(last.id)) return;
     asked.current.add(last.id);
     void suggest('draft');
   });
@@ -227,17 +229,17 @@ export function InboxView({ workspace, identity, openPost }: { workspace: Worksp
           <Person name={shown.conversation.author} provider={provider} />
           <div className="ib-who"><span><b>{shown.conversation.author}</b>
             <label className={`ib-label-select ${shown.conversation.label ?? 'none'}`}><span className="sr-only">Label</span>
-              <select value={shown.conversation.label ?? ''} disabled={busy || !shown.canResolve} onChange={event => void act('label', { label: event.target.value || null })}>
+              <select value={shown.conversation.label ?? ''} disabled={busy || !shown.capabilities.resolve.allowed} onChange={event => void act('label', { label: event.target.value || null })}>
                 <option value="">Add label</option>{labels.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label></span>
             <small>{kinds[shown.conversation.kind]} on {networkName(provider)} · {active.account} · {shown.conversation.authorThreads} {shown.conversation.authorThreads === 1 ? 'conversation' : 'conversations'}</small></div>
           <span className="page-spacer" />
-          {shown.canAssign ? <label className="ib-assign">{shown.conversation.assignee && <Avatar name={shown.conversation.assignee} size={20} plain />}
+          {shown.capabilities.assign.allowed ? <label className="ib-assign">{shown.conversation.assignee && <Avatar name={shown.conversation.assignee} size={20} plain />}
             <span className="sr-only">Assignee</span>
             <select value={shown.conversation.assignedTo ?? ''} disabled={busy} onChange={event => void act('assign', { userId: event.target.value || null })}>
               <option value="">Unassigned</option>{people.map(member => <option key={member.id} value={member.id}>{member.id === identity.user.id ? 'Assigned to me' : member.name}</option>)}</select></label>
             : shown.conversation.assignee && <span className="ib-assign static"><Avatar name={shown.conversation.assignee} size={20} plain />
               {shown.conversation.assignedTo === identity.user.id ? 'Assigned to me' : shown.conversation.assignee}</span>}
-          {shown.canResolve && <button type="button" className="btn btn-dark tall" disabled={busy} onClick={() => void act('resolve', { resolved: !shown.conversation.resolvedAt })}>
+          {shown.capabilities.resolve.allowed && <button type="button" className="btn btn-dark tall" disabled={busy} onClick={() => void act('resolve', { resolved: !shown.conversation.resolvedAt })}>
             {shown.conversation.resolvedAt ? 'Reopen' : 'Mark done'}</button>}
         </header>
         <div className="ib-scroll">
@@ -256,10 +258,10 @@ export function InboxView({ workspace, identity, openPost }: { workspace: Worksp
           <div className="ib-thread">{shown.messages.map(message => <div key={message.id} className={`ib-msg ${message.direction}`}>
             <p>{message.text}</p>
             <small>{message.author} · {message.direction === 'inbound' ? ago(message.createdAt) : sentLabel(message, provider)}</small>
-            {shown.canReconcile && message.status === 'outcome_unknown' && <ReconcileForm busy={busy} save={value => void act(`replies/${message.id}/reconcile`, value)} />}
+            {shown.capabilities.reconcile.allowed && message.status === 'outcome_unknown' && <ReconcileForm busy={busy} save={value => void act(`replies/${message.id}/reconcile`, value)} />}
           </div>)}</div>
         </div>
-        {shown.canReply && inbound ? <form className="ib-reply" onSubmit={send}>
+        {shown.capabilities.reply.allowed && inbound ? <form className="ib-reply" onSubmit={send}>
           {(suggested || thinking) && <span className="ib-suggested"><Sparkles size={13} />{thinking ? 'Drafting a reply…' : <><b>Suggested reply</b> in your brand voice</>}</span>}
           <div className="ib-box">
             <textarea ref={box} maxLength={2000} rows={3} value={reply} disabled={thinking} aria-label={`Reply to ${inbound.author}`} placeholder={`Reply to ${inbound.author}…`}
@@ -297,7 +299,7 @@ export function InboxView({ workspace, identity, openPost }: { workspace: Worksp
             </div>
           </div>
         </form> : shown.conversation.resolvedAt ? <p className="ib-closed">Marked done. Reopen it to reply.</p>
-          : !shown.canReply && <p className="ib-closed">Replies aren’t available for this account. An Admin can turn on Inbox replies in Accounts.</p>}
+          : !shown.capabilities.reply.allowed && <p className="ib-closed">{shown.capabilities.reply.reason}</p>}
       </> : <div className="ib-blank"><InboxIcon size={28} /><p>{active ? 'Loading conversation…' : threads ? 'Select a conversation to view it.' : 'Loading…'}</p></div>}
     </div>
   </section>;

@@ -5,6 +5,9 @@ import { OpenAPIHono } from '@hono/zod-openapi';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { z } from 'zod';
+import type { Capability } from '../../packages/contracts/capabilities.ts';
+import { workspacesWithCapabilities } from '../../packages/application/workspace-capabilities.ts';
+import { getPost } from '../../packages/application/posts.ts';
 import { createAccessInput, scopes } from '../../packages/contracts/access.ts';
 import { draftCreate, draftUpdate } from '../../packages/contracts/posts.ts';
 import { mediaIntent } from '../../packages/contracts/media.ts';
@@ -15,11 +18,11 @@ import { inboxFilters, replyInput } from '../../packages/contracts/inbox.ts';
 import { assignThread, listInbox, readThread, queueReply, resolveThread } from '../../packages/inbox/service.ts';
 import { publicationPageInput, rescheduleInput, scheduleInput } from '../../packages/contracts/publishing.ts';
 import { AppError, listWorkspaces, type Human } from '../../packages/application/identity.ts';
-import { listCredentials, makeCredential, principalForAgentToken, requireScope, revokeCredential } from '../../packages/application/access.ts';
+import { listCredentials, makeCredential, principalForAgentToken, recordCredentialUse, requireCapability, requireScope, revokeCredential } from '../../packages/application/access.ts';
 import { authorizationConsent, authorizationQuery, getOAuthTokens, oauthAuthorize, tokenInput,
   verifyClientDocument, type ClientDocumentReader } from '../../packages/application/oauth.ts';
 import { createDraft, listDrafts, updateDraft } from '../../packages/application/drafts.ts';
-import { listAccounts, type SocialServices } from '../../packages/application/social.ts';
+import { listAccounts, socialCapabilities, type SocialServices } from '../../packages/application/social.ts';
 import { cancelScheduledPost, publicationList, reschedulePost, schedulePost } from '../../packages/publishing/schedule.ts';
 import type { Database } from '../../packages/database/index.ts';
 import type { Storage } from '../../packages/storage/index.ts';
@@ -30,7 +33,7 @@ export function bearer(value?: string) {
 }
 
 export function publicAccessRoutes(
-  appUrl: string, db: Database, services: SocialServices, canPublish: (human: Human) => Promise<boolean>, mode: 'self-hosted' | 'cloud',
+  appUrl: string, db: Database, services: SocialServices, publishing: (human: Human) => Promise<Capability>, mode: 'self-hosted' | 'cloud',
   clientMetadata: boolean, limiter: ReturnType<typeof requestLimiter>, storage?: Storage,
 ) {
   const app = new OpenAPIHono();
@@ -78,17 +81,19 @@ export function publicAccessRoutes(
     }
     const limited = await limiter.principal(context, agent);
     if (limited) return limited;
+    await recordCredentialUse(db, agent.delegation.id);
     // Session-free Streamable HTTP keeps each request independent and grants are resolved before tool dispatch.
     const mcp = new McpServer({ name: 'postset', version: '0.1.0' });
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     const output = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }] });
     function tool<Input extends Record<string, z.ZodType>>(name: string, description: string, input: Input,
-      handle: (args: { [K in keyof Input]: z.infer<Input[K]> }) => Promise<unknown>) {
+      handle: (args: { [K in keyof Input]: z.infer<Input[K]> }, agent: Human) => Promise<unknown>) {
       mcp.registerTool(name, { description, inputSchema: z.object(input) }, async (args: unknown) => {
         try {
           // Revalidate after decoding the MCP message, so a revocation between requests is immediate.
-          if (!token || !await principalForAgentToken(db, token, resource)) throw new AppError(403, 'The agent grant was revoked.');
-          return output(await handle(args as { [K in keyof Input]: z.infer<Input[K]> }));
+          const current = token ? await principalForAgentToken(db, token, resource) : null;
+          if (!current) throw new AppError(403, 'The agent grant was revoked.');
+          return output(await handle(args as { [K in keyof Input]: z.infer<Input[K]> }, current));
         } catch (error) {
           return {
             isError: true, ...output({
@@ -99,62 +104,67 @@ export function publicAccessRoutes(
         }
       });
     }
-    tool('postset.list_workspaces', 'List the workspaces granted to this agent', {}, async () => {
+    tool('postset.list_workspaces', 'List the workspaces granted to this agent', {}, async (_args, agent) => {
       requireScope(agent, 'workspaces:read');
-      return { workspaces: await listWorkspaces(db, agent) };
+      return { workspaces: await workspacesWithCapabilities(db, agent, await listWorkspaces(db, agent), mode, await publishing(agent)) };
     });
     tool('postset.list_social_accounts', 'List connected accounts and publishing permissions', {
       workspaceId: z.uuid(),
-    }, args => listAccounts(db, agent, args.workspaceId, services));
+    }, async (args, agent) => listAccounts(db, agent, args.workspaceId, services, await publishing(agent)));
     tool('postset.get_social_capabilities', 'Inspect a social account available to this agent', {
       workspaceId: z.uuid(), accountId: z.uuid(),
-    }, async args => {
-      const result = await listAccounts(db, agent, args.workspaceId, services);
-      const account = result.accounts.find(candidate => candidate.id === args.accountId);
-      if (!account) throw new AppError(404, 'Social account not found.', 'not_found');
-      return { account };
+    }, async (args, agent) => {
+      const availability = await publishing(agent);
+      const { account, snapshot } = await socialCapabilities(db, agent, args.workspaceId, args.accountId, services, availability);
+      return { ...snapshot, account };
     });
+    tool('postset.get_post', 'Read an accessible post and its available actions', {
+      workspaceId: z.uuid(), postId: z.uuid(),
+    }, async (args, agent) => getPost(db, agent, args.workspaceId, args.postId, await publishing(agent), services));
     tool('postset.list_posts', 'Read visible drafts and publications. Filter scheduled times with inclusive from and exclusive to.', {
       workspaceId: z.uuid().optional(), ...publicationPageInput.shape,
-    }, async args => {
-      const [drafts, page] = await Promise.all([listDrafts(db, agent), publicationList(db, agent, services.vault, args.workspaceId, args)]);
+    }, async (args, agent) => {
+      const availability = await publishing(agent);
+      const [drafts, page] = await Promise.all([
+        listDrafts(db, agent, { availability }), publicationList(db, agent, services.vault, args.workspaceId, args, { availability, services }),
+      ]);
       return { drafts: args.workspaceId ? drafts.filter(draft => draft.workspaceId === args.workspaceId) : drafts, ...page };
     });
     const optionalKey = idempotencyKey.optional();
     const mutation = (key: string | undefined, args: unknown) => key ? fingerprintRequest(key, args) : undefined;
     tool('postset.create_draft', 'Save a draft in a granted workspace', {
       ...draftCreate.shape, idempotencyKey,
-    }, async ({ idempotencyKey: key, ...args }) => createDraft(db, agent, args, await fingerprintRequest(key, args)));
+    }, async ({ idempotencyKey: key, ...args }, agent) => createDraft(db, agent, args, await fingerprintRequest(key, args)));
     tool('postset.update_draft', 'Update an existing draft using its current revision', {
       postId: z.uuid(), ...draftUpdate.shape, idempotencyKey: optionalKey,
-    }, async ({ postId, idempotencyKey: key, ...args }) => updateDraft(db, agent, postId, args, await mutation(key, args)));
+    }, async ({ postId, idempotencyKey: key, ...args }, agent) => updateDraft(db, agent, postId, args, await mutation(key, args)));
     tool('postset.schedule_post', 'Schedule a draft or send it for the required approval', {
       postId: z.uuid(), ...scheduleInput.shape, idempotencyKey,
-    }, async ({ postId, idempotencyKey: key, ...args }) => {
-      if (!await canPublish(agent)) throw new AppError(409, 'Publishing is unavailable for this organization.');
+    }, async ({ postId, idempotencyKey: key, ...args }, agent) => {
+      requireCapability(await publishing(agent));
       return schedulePost(db, agent, postId, args, services, await fingerprintRequest(key, args));
     });
     tool('postset.cancel_post', 'Cancel the remaining scheduled destinations of an accessible post', {
       postId: z.uuid(), idempotencyKey: optionalKey,
-    }, async ({ postId, idempotencyKey: key }) => cancelScheduledPost(db, agent, postId, await mutation(key, {})));
+    }, async ({ postId, idempotencyKey: key }, agent) => cancelScheduledPost(db, agent, postId, await mutation(key, {})));
     tool('postset.reschedule_post', 'Change the scheduled time of an accessible post', {
       postId: z.uuid(), ...rescheduleInput.shape, idempotencyKey: optionalKey,
-    }, async ({ postId, idempotencyKey: key, ...args }) => reschedulePost(db, agent, postId, args.local, await mutation(key, args)));
+    }, async ({ postId, idempotencyKey: key, ...args }, agent) => reschedulePost(db, agent, postId, args.local, await mutation(key, args)));
     if (storage) {
       tool('postset.create_media_upload', 'Create an intent and temporary authorization for a media upload', {
         ...mediaIntent.shape, idempotencyKey,
-      }, async ({ idempotencyKey: key, ...args }) => {
+      }, async ({ idempotencyKey: key, ...args }, agent) => {
         requireScope(agent, 'media:write');
         return beginUpload(db, agent, args, await fingerprintRequest(key, args),
           id => mediaTransfer(services.vault, agent, appUrl, id, 'write'), services.vault);
       });
       tool('postset.complete_media_upload', 'Confirm that uploaded media is ready for use in a draft', {
         mediaId: z.uuid(), idempotencyKey: optionalKey,
-      }, async ({ mediaId, idempotencyKey: key }) => {
+      }, async ({ mediaId, idempotencyKey: key }, agent) => {
         requireScope(agent, 'media:write');
         return completeMedia(db, agent, mediaId, await mutation(key, {}));
       });
-      tool('postset.get_media_link', 'Get a short-lived URL and authorization for an accessible media asset', { mediaId: z.uuid() }, async args => {
+      tool('postset.get_media_link', 'Get a short-lived URL and authorization for an accessible media asset', { mediaId: z.uuid() }, async (args, agent) => {
         requireScope(agent, 'media:read');
         const existing = await getMedia(db, storage, agent, args.mediaId);
         await existing.stream.cancel();
@@ -162,21 +172,21 @@ export function publicAccessRoutes(
       });
     }
     tool('postset.list_inbox_threads', 'List Inbox conversations available to this agent', inboxFilters.shape,
-      args => listInbox(db, agent, args, mode));
+      (args, agent) => listInbox(db, agent, args, mode));
     tool('postset.read_inbox_thread', 'Read visible messages in one Inbox conversation',
-      { threadId: z.uuid() }, args => readThread(db, agent, args.threadId, mode, services.config.policy));
+      { threadId: z.uuid() }, (args, agent) => readThread(db, agent, args.threadId, mode, services));
     tool('postset.reply_to_inbox_thread', 'Queue a reply to an incoming Inbox message', {
       threadId: z.uuid(), ...replyInput.shape, idempotencyKey,
-    }, async ({ threadId, idempotencyKey: key, ...args }) => queueReply(db, agent, threadId, args, mode, services, await fingerprintRequest(key, args)));
+    }, async ({ threadId, idempotencyKey: key, ...args }, agent) => queueReply(db, agent, threadId, args, mode, services, await fingerprintRequest(key, args)));
     tool('postset.assign_inbox_thread', 'Assign a conversation to a workspace member', {
       threadId: z.uuid(), userId: z.string().max(200).nullable(), idempotencyKey: optionalKey,
-    }, async ({ threadId, userId, idempotencyKey: key }) => {
+    }, async ({ threadId, userId, idempotencyKey: key }, agent) => {
       await assignThread(db, agent, threadId, userId, mode, await mutation(key, { userId }));
       return { assigned: true };
     });
     tool('postset.resolve_inbox_thread', 'Mark a conversation done or reopen it', {
       threadId: z.uuid(), resolved: z.boolean(), idempotencyKey: optionalKey,
-    }, async ({ threadId, resolved, idempotencyKey: key }) => {
+    }, async ({ threadId, resolved, idempotencyKey: key }, agent) => {
       await resolveThread(db, agent, threadId, resolved, mode, await mutation(key, { resolved }));
       return { resolved };
     });

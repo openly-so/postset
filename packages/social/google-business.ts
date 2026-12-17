@@ -84,6 +84,7 @@ export function googleBusinessAdapter(send: typeof fetch = (input, init) => fetc
       } };
     },
     inbox: {
+      requiredScopes: [scope],
       permits(scopes) { return scopes.includes(scope); },
       async sync({ externalId, credential, newest, page }) {
         const place = fullLocation.parse(externalId);

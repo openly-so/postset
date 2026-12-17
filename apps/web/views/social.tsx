@@ -1,3 +1,5 @@
+import type { z } from 'zod';
+import type { accountCapabilities } from '../../../packages/contracts/capabilities.ts';
 import { Link2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { request, type Workspace } from '../client.ts';
@@ -5,6 +7,7 @@ import { NetworkDot } from '../ui.tsx';
 
 export type SocialAccount = {
   id: string; provider: string; label: string; username?: string; status: string; canPublish: boolean; inboxEnabled: boolean; supportsInbox: boolean; publicVideo?: boolean;
+  capabilities: z.infer<typeof accountCapabilities>;
 };
 export type Accounts = {
   accounts: SocialAccount[];
@@ -38,7 +41,7 @@ export function SocialSettings({ workspace, notice }: { workspace: Workspace; no
   const [disconnect, setDisconnect] = useState<SocialAccount>();
   const [connectBluesky, setConnectBluesky] = useState(false);
   const load = useAccounts(workspace.id, revision);
-  const canEdit = workspace.role === 'admin' && workspace.status === 'active';
+  const canEdit = workspace.capabilities.connectAccount.allowed;
 
   async function act(key: string, operation: () => Promise<void>) {
     setBusy(key);
@@ -59,12 +62,12 @@ export function SocialSettings({ workspace, notice }: { workspace: Workspace; no
         <Network provider={account.provider} />
         <div><strong>{account.label}</strong><p>{account.username ? `@${account.username}` : account.provider}</p></div>
         <span className="pill">{account.canPublish ? 'Connected' : account.status === 'disconnected' ? 'Disconnected' : 'Reconnect to publish'}</span>
-        {canEdit && account.status === 'connected' && account.supportsInbox && <button className="secondary" disabled={!!busy}
+        {(account.inboxEnabled ? account.capabilities.disableInbox.allowed : account.capabilities.enableInbox.allowed) && <button className="secondary" disabled={!!busy}
           onClick={() => void act(account.id, async () => {
             await request(`/api/v1/workspaces/${workspace.id}/accounts/${account.id}/inbox`, { enabled: !account.inboxEnabled });
             update(value => value + 1);
           })}>{account.inboxEnabled ? 'Pause Inbox' : 'Enable Inbox'}</button>}
-        {canEdit && account.status !== 'disconnected' && <button className="secondary" disabled={!!busy} onClick={() => setDisconnect(account)}>Disconnect</button>}
+        {account.capabilities.disconnect.allowed && account.status !== 'disconnected' && <button className="secondary" disabled={!!busy} onClick={() => setDisconnect(account)}>Disconnect</button>}
       </div>)}
       {disconnect && <section className="panel fields" aria-label="Confirm disconnect">
         <p>Disconnect {disconnect.label}? Pending posts to this account will require a new connection.</p>

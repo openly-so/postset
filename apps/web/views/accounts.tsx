@@ -30,17 +30,18 @@ function AccountMenu({ account, workspace, changed, fail }: { account: Account; 
     setOpen(false);
     try { await action(); changed(); } catch (reason) { fail(reason instanceof Error ? reason.message : 'Could not change the account.'); }
   };
+  const inbox = account.inboxEnabled ? account.capabilities.disableInbox : account.capabilities.enableInbox;
   return <span className="sec-menu-wrap"><button type="button" className="sec-more" aria-label={`Options for ${account.label}`} aria-expanded={open} onClick={() => setOpen(!open)}>
     <MoreHorizontal size={16} /></button>
     {open && <span className="sec-menu" role="menu">
-      {account.status === 'connected' && account.supportsInbox && <button type="button" role="menuitem" onClick={() => void run(() =>
+      {inbox.allowed && <button type="button" role="menuitem" onClick={() => void run(() =>
         request(`/api/v1/workspaces/${workspace.id}/accounts/${account.id}/inbox`, { enabled: !account.inboxEnabled }))}>
         {account.inboxEnabled ? 'Pause inbox' : 'Turn on inbox'}</button>}
-      <button type="button" role="menuitem" className="danger" onClick={() => {
+      {account.capabilities.disconnect.allowed && <button type="button" role="menuitem" className="danger" onClick={() => {
         if (window.confirm(`Disconnect ${account.label}? Scheduled posts to this account will wait until you connect it again.`)) {
           void run(() => request(`/api/v1/workspaces/${workspace.id}/accounts/${account.id}/disconnect`, {}));
         }
-      }}>Disconnect</button></span>}</span>;
+      }}>Disconnect</button>}</span>}</span>;
 }
 
 /** Connected accounts grouped by network, with buttons to add more. Used in Settings and in workspace setup. */
@@ -52,7 +53,7 @@ export function AccountGroups({ workspace, setup = false, onCount, chooser = fal
   const [busy, setBusy] = useState('');
   const [bluesky, setBluesky] = useState(false);
   const load = useAccounts(workspace.id, revision);
-  const canEdit = workspace.role === 'admin' && workspace.status === 'active';
+  const canEdit = workspace.capabilities.connectAccount.allowed;
   const accounts = ((load?.result?.accounts ?? []) as Account[]).filter(account => account.status !== 'disconnected');
   const providers = [...(load?.result?.providers ?? [])].sort((a, b) => rank(a.id) - rank(b.id));
   const groups = [...new Set(accounts.map(account => account.provider))].sort((a, b) => rank(a) - rank(b));
@@ -105,8 +106,8 @@ export function AccountGroups({ workspace, setup = false, onCount, chooser = fal
                 account.followers != null ? `${compact(account.followers)} followers` : ''].filter(Boolean).join(' · ')}</small></span>
             <span className="acc-usage">{usage(account)}</span>
             {reconnect ? <span className="pill pill-red">Reconnect needed</span> : <span className="pill pill-green"><Check size={12} strokeWidth={3} />Connected</span>}
-            {reconnect && canEdit && available && <button type="button" className="btn btn-dark btn-sm" disabled={!!busy} onClick={() => void connect(provider)}>Reconnect</button>}
-            {canEdit && <AccountMenu account={account} workspace={workspace} changed={changed} fail={setError} />}
+            {reconnect && account.capabilities.reconnect.allowed && <button type="button" className="btn btn-dark btn-sm" disabled={!!busy} onClick={() => void connect(provider)}>Reconnect</button>}
+            {account.capabilities.disconnect.allowed && <AccountMenu account={account} workspace={workspace} changed={changed} fail={setError} />}
           </div>;
         })}
       </section>;
@@ -145,7 +146,7 @@ export function AccountsSettings({ workspace, params, finishDiscovery }: { works
   const available = new Set((load?.result?.providers ?? []).map(provider => provider.id));
   const attention = list.filter(account => account.status === 'reauthorization_required' || (account.status === 'connected' && !account.canPublish && available.has(account.provider))).length;
   const notice = params.get('connection');
-  const canEdit = workspace.role === 'admin' && workspace.status === 'active';
+  const canEdit = workspace.capabilities.connectAccount.allowed;
   return <>
     <PageHeader title="Accounts">
       {load?.result && <span className="acc-summary">{plural(list.length, 'account')}{attention ? ` · ${attention} needs attention` : ''}</span>}

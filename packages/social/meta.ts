@@ -107,6 +107,7 @@ export function metaAdapter(id: 'facebook' | 'instagram', send: typeof fetch = (
     async refresh() { throw new ProviderError(false); },
     async identity() { throw new ProviderError(false); },
     inbox: {
+      requiredScopes: inboxScopes,
       permits(scopes, client) { return !!client?.inboxPermissions && inboxScopes.every(scope => scopes.includes(scope)); },
       validateReply(body) { return Array.from(body).length > (instagram ? 2200 : 8000) ? 'Shorten this reply for the selected account.' : null; },
       async sync({ externalId, credential }) {

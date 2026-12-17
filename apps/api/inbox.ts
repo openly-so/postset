@@ -31,7 +31,7 @@ export function inboxRoutes(
     return context.json(await listInbox(db, context.get('human'), filters.data, mode));
   });
   app.get('/api/v1/inbox/:id', async context => context.json({
-    ...await readThread(db, context.get('human'), id(context.req.param('id')), mode, services.config.policy),
+    ...await readThread(db, context.get('human'), id(context.req.param('id')), mode, services),
     canSuggest: mode === 'self-hosted' && !!ai,
   }));
   app.post('/api/v1/inbox/:id/label', async context => {

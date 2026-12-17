@@ -1,3 +1,5 @@
+import type { z } from 'zod';
+import type { draftCapabilities } from '../../../packages/contracts/capabilities.ts';
 import { CalendarDays, Check, ChevronDown, Clock3, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import { useEffect, useEffectEvent, useRef, useState, type CSSProperties, type FormEvent } from 'react';
 import { request, type Workspace } from '../client.ts';
@@ -14,7 +16,7 @@ const privateVideo: YoutubeOptions = { title: '', visibility: 'private', madeFor
 
 export type Attachment = { id: string; filename: string; mimeType: string };
 export type Review = { decision: 'approve' | 'reject' | 'request_changes'; note: string | null; createdAt: string; reviewer: string };
-export type Draft = { id: string; workspaceId: string; body: string; revision: number; updatedAt: string; media: Attachment[]; createdBy?: string; review?: Review | null; campaignId?: string | null; plannedAt?: string | null };
+export type Draft = { id: string; workspaceId: string; body: string; revision: number; updatedAt: string; media: Attachment[]; createdBy?: string; review?: Review | null; campaignId?: string | null; plannedAt?: string | null; capabilities?: z.infer<typeof draftCapabilities> };
 
 const allowedTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'video/mp4']);
 const mediaPath = (id: string) => `/api/v1/media/${id}/content`;
@@ -120,8 +122,13 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
   const focus = active.find(account => account.id === focusId) ?? active[0];
   const focusBody = (focus ? destinations[focus.id]?.body : undefined) ?? body;
   const previewMedia = !focus || destinations[focus.id].includeMedia ? media : [];
-  const readonly = !workspace || workspace.role === 'viewer' || workspace.status !== 'active';
-  const review = workspace?.role === 'editor' && workspace.requiresApproval && !workspace.canSelfApprove;
+  const createDraft = workspace?.capabilities.createDraft;
+  const readonly = !(draft?.capabilities?.edit ?? createDraft)?.allowed;
+  const scheduling = draft?.capabilities ?? workspace?.capabilities;
+  const review = scheduling?.requestApproval.allowed;
+  const canPostNow = active.length > 0 && active.every(account => account.capabilities.publish.allowed || account.capabilities.requestApproval.allowed);
+  const canSchedule = active.length > 0 && active.every(account => account.capabilities.schedule.allowed);
+  const scheduleReason = scheduling?.schedule.reason ?? active.find(account => !account.capabilities.schedule.allowed)?.capabilities.schedule.reason;
   const video = media.length === 1 && media[0].mimeType === 'video/mp4' ? mediaPath(media[0].id) : undefined;
   const confirmed = active.filter(account => account.provider === 'tiktok').every(account => {
     const destination = destinations[account.id];
@@ -233,14 +240,14 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
           <div className="cp-accounts">
             {available.map(account => {
               const on = !!destinations[account.id];
-              return <button key={account.id} type="button" className={on ? 'cp-acct on' : 'cp-acct'} aria-pressed={on} disabled={!load?.result?.canSchedule}
+              return <button key={account.id} type="button" className={on ? 'cp-acct on' : 'cp-acct'} aria-pressed={on} disabled={!account.capabilities.schedule.allowed && !account.capabilities.publish.allowed && !account.capabilities.requestApproval.allowed}
                 title={`${account.label} · ${networkName(account.provider)}`} aria-label={`Post to ${account.label} on ${networkName(account.provider)}`} style={{ '--net-ring': networkColor(account.provider) } as CSSProperties} onClick={() => toggle(account)}>
                 <NetworkDot provider={account.provider} size={42} />{on && <i><Check size={9} strokeWidth={3.5} /></i>}</button>;
             })}
-            {connect && workspace?.role !== 'editor' && <button type="button" className="cp-acct add" aria-label="Connect another account" title="Connect another account" onClick={connect}><Plus size={16} /></button>}
+            {connect && workspace?.capabilities.connectAccount.allowed && <button type="button" className="cp-acct add" aria-label="Connect another account" title="Connect another account" onClick={connect}><Plus size={16} /></button>}
           </div>
-          {load?.result && !available.length && <p className="muted small">No connected accounts can publish yet. {connect && workspace?.role !== 'editor' ? 'Connect one to schedule this post.' : 'Ask an Admin to connect one.'}</p>}
-          {load?.result && available.length > 0 && !load.result.canSchedule && <p className="muted small">Publishing isn’t available on this workspace yet. You can still write and save drafts.</p>}
+          {load?.result && !available.length && <p className="muted small">No connected accounts can publish yet. {connect && workspace?.capabilities.connectAccount.allowed ? 'Connect one to schedule this post.' : 'Ask an Admin to connect one.'}</p>}
+          {available.length > 0 && scheduleReason && <p className="muted small">{scheduleReason}</p>}
         </div>}
         <div className="cp-box">
           <div className="cp-tabs" role="tablist">
@@ -337,7 +344,7 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
       </aside>
     </div>
     {!readonly && <footer className="cp-foot">
-      {persisted && (confirmDiscard
+      {persisted && (persisted.capabilities?.delete.allowed ?? true) && (confirmDiscard
         ? <span className="cp-confirm">Discard this draft? <button type="button" className="btn btn-danger" disabled={!!activity} onClick={() => void run('Discarding…', async () => {
           await request(`/api/v1/drafts/${persisted.id}/delete`, {});
           onSave();
@@ -347,8 +354,8 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
       <span className="cp-summary">{active.length ? `${active.length} ${active.length === 1 ? 'network' : 'networks'}` : 'No networks selected'}
         {when ? ` · ${when.day} · ${when.time} ${when.abbreviation}` : ''}</span>
       {!active.length && <button type="submit" className="btn tall" disabled={!!activity}>Save draft</button>}
-      <button type="button" className="btn tall" disabled={!!activity || !active.length || !confirmed} onClick={() => publish('now')}>{review ? 'Request review' : 'Post now'}</button>
-      <button type="button" className="btn btn-accent tall" disabled={!!activity || !active.length || !localDate || !confirmed} onClick={() => publish('scheduled')}>
+      <button type="button" className="btn tall" disabled={!!activity || !canPostNow || !confirmed} onClick={() => publish('now')}>{review ? 'Request review' : 'Post now'}</button>
+      <button type="button" className="btn btn-accent tall" disabled={!!activity || !canSchedule || !localDate || !confirmed} onClick={() => publish('scheduled')}>
         {review ? 'Request scheduled review' : 'Schedule'}</button>
     </footer>}
   </form>;

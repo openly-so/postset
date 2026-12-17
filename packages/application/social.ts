@@ -11,8 +11,11 @@ import {
 } from '../social/provider.ts';
 import { publishEvent } from '../publishing/state.ts';
 import { tiktokCreator } from '../social/tiktok.ts';
-import { requireScope } from './access.ts';
-import { AppError, mutableWorkspace, workspaceAccess, type Access, type Human } from './identity.ts';
+import type { Capability } from '../contracts/capabilities.ts';
+import { entitlement } from '../billing/service.ts';
+import { capabilityFor, onlyHuman, requireScope } from './access.ts';
+import { publishingAvailability, requireConnectionManagement, schedulingCapabilities } from './workspace-capabilities.ts';
+import { AppError, mutableWorkspace, requireWorkspaceOperation, workspaceAccess, type Access, type Human, type WorkspaceAccess } from './identity.ts';
 
 export const canAccessAccount = (access: Access, accountId: string) => access.accountScope === null || access.accountScope.includes(accountId);
 export const supportsPublishing = (adapter: Adapter, client: Client, scopes: string[]) =>
@@ -20,34 +23,150 @@ export const supportsPublishing = (adapter: Adapter, client: Client, scopes: str
 export type SocialAccount = typeof socialAccounts.$inferSelect;
 export type SocialServices = { adapters: SocialAdapters; config: EnabledSocial; vault: Vault; canNormalize?: boolean };
 
+const followers = sql<number | null>`(select ${accountMetrics.followers} from ${accountMetrics} where ${accountMetrics.accountId} = ${socialAccounts.id} order by ${accountMetrics.day} desc limit 1)`;
 const publicAccount = {
+  followers, createdAt: socialAccounts.createdAt,
   id: socialAccounts.id, provider: socialAccounts.provider, label: socialAccounts.label, username: socialAccounts.username,
   status: socialAccounts.status, scopes: socialAccounts.scopes, inboxEnabled: socialAccounts.inboxEnabled,
 };
 const accountContext = (workspaceId: string, provider: string, externalId: string) => `social:${workspaceId}:${provider}:${externalId}`;
 
-export async function listAccounts(db: Database, human: Human, workspaceId: string, services: SocialServices) {
+type AccountState = Pick<SocialAccount, 'id' | 'provider' | 'scopes' | 'status'>;
+
+export function accountVisible(workspace: Access, human: Human, accountId: string, provider: string) {
+  return canAccessAccount(workspace, accountId) && (!human.delegation || provider !== 'google_business');
+}
+
+function requireConnected<Account extends AccountState>(account: Account | undefined) {
+  if (!account || account.status !== 'connected') {
+    throw new AppError(409, 'Reconnect this social account before using it.', 'account_unavailable');
+  }
+  return account;
+}
+
+function publishingProvider<Account extends AccountState>(account: Account | undefined, services: SocialServices) {
+  const connected = requireConnected(account);
+  const adapter = services.adapters[connected.provider];
+  const client = services.config.social[connected.provider];
+  if (!adapter || !client) throw new AppError(409, 'This provider is unavailable on this installation.', 'provider_unavailable');
+  if (!supportsPublishing(adapter, client, connected.scopes)) {
+    throw new AppError(409, 'This connection does not have the provider access needed to publish.',
+      adapter.permitsPublish ? 'provider_access_unavailable' : 'provider_permission_required');
+  }
+  return { account: connected, adapter, client };
+}
+
+export function requirePublishingAccount<Account extends AccountState>(account: Account | undefined, human: Human, services: SocialServices) {
+  const { account: connected, adapter, client } = publishingProvider(account, services);
+  if (human.delegation && connected.provider === 'google_business') {
+    throw new AppError(403, 'A signed-in human must submit Google Business Profile updates.', 'human_session_required');
+  }
+  if (human.delegation && connected.provider === 'tiktok') {
+    throw new AppError(403, 'A signed-in creator must confirm TikTok sharing.', 'human_session_required');
+  }
+  if (services.config.mode === 'cloud' && services.config.policy?.costs[connected.provider]?.publish === undefined) {
+    throw new AppError(409, 'Publishing is unavailable for this destination in Cloud.', 'publishing_disabled');
+  }
+  return { account: connected, adapter, client };
+}
+
+export function inboxProvider(account: AccountState | undefined, services: SocialServices) {
+  const connected = requireConnected(account);
+  const adapter = services.adapters[connected.provider];
+  const client = services.config.social[connected.provider];
+  if (!adapter?.inbox) throw new AppError(409, 'This provider does not support Inbox synchronization.', 'provider_unsupported');
+  if (!client) throw new AppError(409, 'This provider is unavailable on this installation.', 'provider_unavailable');
+  if (!adapter.inbox.permits(connected.scopes, client)) {
+    const missingScope = adapter.inbox.requiredScopes?.some(scope => !connected.scopes.includes(scope));
+    throw new AppError(409, 'This connection does not have the provider access needed for Inbox.',
+      missingScope ? 'provider_permission_required' : 'provider_access_unavailable');
+  }
+  return { adapter, inbox: adapter.inbox };
+}
+
+export function requireInboxSync(workspace: WorkspaceAccess, entitled: boolean) {
+  requireConnectionManagement(workspace);
+  if (!entitled) throw new AppError(409, 'Your Cloud plan does not include Inbox synchronization.', 'inbox_unavailable');
+}
+
+function accountActions(account: AccountState, human: Human, workspace: WorkspaceAccess,
+  services: SocialServices, availability: Capability, inboxEntitled: boolean) {
+  const scheduling = schedulingCapabilities(human, workspace, availability);
+  function forAccount(action: Capability) {
+    if (!action.allowed) return action;
+    return capabilityFor(() => { requirePublishingAccount(account, human, services); });
+  }
+  return {
+    schedule: forAccount(scheduling.schedule),
+    publish: forAccount(scheduling.publish),
+    requestApproval: forAccount(scheduling.requestApproval),
+    reconnect: capabilityFor(() => { requireConnectionManagement(workspace); getAdapter(services, account.provider); }),
+    disconnect: capabilityFor(() => requireWorkspaceOperation(workspace, 'manage')),
+    enableInbox: capabilityFor(() => { onlyHuman(human); requireInboxSync(workspace, inboxEntitled); inboxProvider(account, services); }),
+    disableInbox: capabilityFor(() => { onlyHuman(human); requireWorkspaceOperation(workspace, 'manage'); }),
+  };
+}
+
+function providerState(decision: Capability, required_scopes: string[]) {
+  if (decision.allowed) return { state: 'available', reason: null, required_scopes } as const;
+  const state = decision.code === 'provider_unsupported' ? 'unsupported'
+    : decision.code === 'provider_permission_required' ? 'requires_scope' : 'temporarily_unavailable';
+  return { state, reason: decision.reason, required_scopes };
+}
+
+function accountView<Row extends AccountState>(row: Row, human: Human, workspace: WorkspaceAccess,
+  services: SocialServices, availability: Capability, inboxEntitled: boolean, usedBy: { members: number; agents: number } | null) {
+  const { scopes, ...account } = row;
+  const adapter = services.adapters[row.provider];
+  const client = services.config.social[row.provider];
+  const providerPublish = capabilityFor(() => { publishingProvider(row, services); });
+  return { ...account, canPublish: providerPublish.allowed && (!human.delegation || row.provider !== 'tiktok'),
+    supportsInbox: !!client && !!adapter?.inbox?.permits(scopes, client),
+    capabilities: accountActions(row, human, workspace, services, availability, inboxEntitled), usedBy,
+    publicVideo: row.provider === 'youtube' && !!client?.allowPublicVideo };
+}
+
+export async function listAccounts(db: Database, human: Human, workspaceId: string, services: SocialServices,
+  availability = publishingAvailability(true, true)) {
   requireScope(human, 'social_accounts:read');
   const workspace = await workspaceAccess(db, human, workspaceId);
-  const followers = sql<number | null>`(select ${accountMetrics.followers} from ${accountMetrics} where ${accountMetrics.accountId} = ${socialAccounts.id} order by ${accountMetrics.day} desc limit 1)`;
-  const rows = await db.select({ ...publicAccount, followers, createdAt: socialAccounts.createdAt }).from(socialAccounts)
+  const rows = await db.select(publicAccount).from(socialAccounts)
     .where(and(eq(socialAccounts.workspaceId, workspaceId), eq(socialAccounts.organizationId, workspace.organizationId)))
     .orderBy(socialAccounts.createdAt);
   const usage = human.delegation ? null : await accountUsage(db, workspace.organizationId, workspaceId);
+  const inbox = (await entitlement(db, workspace.organizationId, services.config.mode ?? 'self-hosted')).inbox;
   return {
-    accounts: rows.filter(account => canAccessAccount(workspace, account.id) && (!human.delegation || account.provider !== 'google_business'))
-      .map(({ scopes, ...account }) => {
-      const adapter = services.adapters[account.provider];
-        const client = services.config.social[account.provider];
-        const available = !!adapter && !!client && account.status === 'connected' && supportsPublishing(adapter, client, scopes)
-          && (!human.delegation || account.provider !== 'tiktok');
-      return { ...account, canPublish: available, supportsInbox: !!client && !!adapter?.inbox?.permits(scopes, client),
-        usedBy: usage ? usage(account.id) : null,
-        publicVideo: account.provider === 'youtube' && !!services.config.social.youtube?.allowPublicVideo };
-    }),
+    accounts: rows.filter(account => accountVisible(workspace, human, account.id, account.provider))
+      .map(row => accountView(row, human, workspace, services, availability, inbox, usage?.(row.id) ?? null)),
     providers: Object.values(services.adapters).flatMap(adapter => adapter && services.config.social[adapter.id] &&
       (!human.delegation || adapter.id !== 'google_business')
       ? [{ id: adapter.id, label: adapter.label }] : []),
+  };
+}
+
+export async function socialCapabilities(db: Database, human: Human, workspaceId: string, accountId: string,
+  services: SocialServices, availability: Capability) {
+  requireScope(human, 'social_accounts:read');
+  const workspace = await workspaceAccess(db, human, workspaceId);
+  const [account] = await db.select(publicAccount).from(socialAccounts).where(and(eq(socialAccounts.id, accountId),
+    eq(socialAccounts.workspaceId, workspace.id), eq(socialAccounts.organizationId, workspace.organizationId)));
+  if (!account || !accountVisible(workspace, human, account.id, account.provider)) {
+    throw new AppError(404, 'Social account not found.', 'not_found');
+  }
+  const inbox = (await entitlement(db, workspace.organizationId, services.config.mode ?? 'self-hosted')).inbox;
+  const adapter = services.adapters[account.provider];
+  const view = accountView(account, human, workspace, services, availability, inbox, null);
+  return {
+    account: view,
+    snapshot: {
+      provider: account.provider, social_account_id: account.id, checked_at: new Date().toISOString(),
+      capabilities: view.capabilities,
+      providerCapabilities: {
+        publish: providerState(capabilityFor(() => { publishingProvider(account, services); }),
+          adapter && !adapter.permitsPublish ? [adapter.publishScope] : []),
+        inbox: providerState(capabilityFor(() => { inboxProvider(account, services); }), adapter?.inbox?.requiredScopes ?? []),
+      },
+    },
   };
 }
 
@@ -90,7 +209,7 @@ function getAdapter(services: SocialServices, provider: string) {
 
 export async function beginConnection(db: Database, human: Human, workspaceId: string, provider: string, services: SocialServices) {
   const workspace = await workspaceAccess(db, human, workspaceId, 'manage');
-  if (workspace.status !== 'active') throw new AppError(409, 'This workspace is archived');
+  requireConnectionManagement(workspace);
   const { adapter, client, redirect } = getAdapter(services, provider);
   const state = randomToken();
   const verifier = randomToken(48);

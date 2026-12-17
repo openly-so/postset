@@ -1,6 +1,8 @@
 import { type OpenAPIHono, z } from '@hono/zod-openapi';
 import { createAccessInput } from '../../packages/contracts/access.ts';
 import { idempotencyKey } from '../../packages/contracts/idempotency.ts';
+import { accountCapabilities, destinationCapabilities, inboxCapabilities, publicationCapabilities, socialCapabilityResponse, workspaceCapabilities } from '../../packages/contracts/capabilities.ts';
+import { draftRead } from '../../packages/contracts/posts.ts';
 import { id } from '../../packages/contracts/identity.ts';
 import { inboxFilters, replyInput } from '../../packages/contracts/inbox.ts';
 import { mediaIntent } from '../../packages/contracts/media.ts';
@@ -21,12 +23,13 @@ const byId = z.object({ id });
 const nullableTime = z.iso.datetime({ offset: true }).nullable();
 const workspace = z.object({ id, organizationId: id, name: z.string(), timezone: z.string(),
   status: z.enum(['active', 'archived']), role: z.enum(['admin', 'supervisor', 'editor', 'viewer']),
-  accountScope: z.array(id).nullable(), requiresApproval: z.boolean(), canSelfApprove: z.boolean() });
+  accountScope: z.array(id).nullable(), requiresApproval: z.boolean(), canSelfApprove: z.boolean(), capabilities: workspaceCapabilities });
 const account = z.object({ id, provider: z.string(), label: z.string(), username: z.string().nullable(),
-  status: z.enum(['connected', 'reauthorization_required', 'disconnected']), canPublish: z.boolean() });
+  status: z.enum(['connected', 'reauthorization_required', 'disconnected']), canPublish: z.boolean(), capabilities: accountCapabilities });
 const post = z.object({ id, workspaceId: id, status: z.enum(postStates), body: z.string(), scheduledAt: nullableTime,
+  capabilities: publicationCapabilities,
   targets: z.array(z.object({ id, accountId: id, provider: z.string(), body: z.string(), status: z.enum(targetStates),
-    failure: z.string().nullable(), externalId: z.string().nullable() })) });
+    failure: z.string().nullable(), externalId: z.string().nullable(), capabilities: destinationCapabilities })) });
 const mutation = z.object({ post: z.object({ id, status: z.enum(postStates) }) });
 const thread = z.object({ id, accountId: id, workspaceId: id, author: z.string(), snippet: z.string(),
   updatedAt: z.iso.datetime({ offset: true }), resolvedAt: nullableTime, assignedTo: z.string().nullable() });
@@ -69,6 +72,12 @@ export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], opti
     plan: z.object({ id: z.enum(['starter', 'pro', 'agency']).nullable(), interval: z.enum(['month', 'year']).nullable(), inbox: z.boolean() }).nullable(),
   }), undefined, human);
   add('get', '/api/v1/workspaces', 'listWorkspaces', 'List accessible workspaces', 200, z.object({ workspaces: z.array(workspace) }));
+  add('get', '/api/v1/workspaces/{id}', 'getWorkspace', 'Read a workspace and its available actions', 200,
+    z.object({ workspace }), { params: byId });
+  add('get', '/api/v1/workspaces/{id}/posts/{postId}', 'getPost', 'Read a post and its available actions', 200,
+    z.object({ post: z.union([draftRead.extend({ status: z.literal('draft') }), post]) }), { params: byId.extend({ postId: id }) });
+  add('get', '/api/v1/workspaces/{id}/social-accounts/{accountId}/capabilities', 'getSocialCapabilities',
+    'Read the actions and provider availability for a connection', 200, socialCapabilityResponse, { params: byId.extend({ accountId: id }) });
   add('get', '/api/v1/workspaces/{id}/accounts', 'listAccounts', 'List accessible social accounts', 200,
     z.object({ accounts: z.array(account), canSchedule: z.boolean() }), { params: byId });
   add('get', '/api/v1/publications', 'listPublications', 'List visible publications and destination status', 200,
@@ -88,7 +97,7 @@ export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], opti
   add('get', '/api/v1/inbox', 'listInbox', 'List accessible Inbox conversations', 200,
     z.object({ threads: z.array(thread) }), { query: inboxFilters });
   add('get', '/api/v1/inbox/{id}', 'readInbox', 'Read an Inbox conversation', 200,
-    z.object({ conversation: thread, messages: z.array(z.object({ id, text: z.string(), status: z.string(),
+    z.object({ conversation: thread, capabilities: inboxCapabilities, messages: z.array(z.object({ id, text: z.string(), status: z.string(),
       author: z.string(), direction: z.enum(['inbound', 'outbound']), createdAt: z.iso.datetime({ offset: true }) })) }), { params: byId });
   add('post', '/api/v1/inbox/{id}/reply', 'queueReply', 'Queue a reply to an incoming message', 202,
     z.object({ id, status: z.string() }), { params: byId, body: replyInput, idempotency: 'required' });

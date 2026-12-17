@@ -30,6 +30,7 @@ export type Client = { id: string; secret: string; inboxPermissions?: boolean; c
 /** `post` is the external id of the post a comment answers, when the provider reports it. */
 export type InboundMessage = { id: string; thread: string; body: string; author: string; createdAt: Date; post?: string };
 export type InboxAdapter = {
+  requiredScopes?: string[];
   permits(scopes: string[], client?: Client): boolean;
   validateReply?(body: string): string | null;
   sync(input: { externalId: string; credential: Credential; newest?: string; page?: string }): Promise<{

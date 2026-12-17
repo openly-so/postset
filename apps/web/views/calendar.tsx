@@ -79,7 +79,7 @@ export function CalendarPage({ workspace, drafts, posts, edit, viewPost, sunday,
   const [problem, setProblem] = useState('');
   const accounts = useAccounts(workspace.id)?.result?.accounts ?? [];
   const [campaigns] = useCampaigns(workspace.id);
-  const canPlan = workspace.role !== 'viewer' && workspace.status === 'active';
+  const canPlan = workspace.capabilities.createDraft.allowed;
 
   useEffect(() => { localStorage.setItem('postset.calendar.view', view); }, [view]);
   useEffect(() => { localStorage.setItem(`postset.hidden.${workspace.id}`, JSON.stringify([...hidden])); }, [hidden, workspace.id]);
@@ -332,7 +332,7 @@ function TimeGrid({ days, items, zone, todayKey, hour12, now, campaigns, wide, c
               const lane = lanes.get(item)!;
               return <EventCard key={itemKey(item)} item={item} zone={zone} hour12={hour12} now={now} wide={wide}
                 top={((h - start) * 60 + min) / 60 * HOUR + 1} height={HOUR - (wide ? 8 : 9)} left={`calc(${(lane.index / lane.count) * 100}% + 5px)`}
-                width={`calc(${100 / lane.count}% - 10px)`} draggable={canPlan && (item.kind === 'draft' || item.post.canReschedule)} open={() => open(item)} />;
+                width={`calc(${100 / lane.count}% - 10px)`} draggable={canPlan && (item.kind === 'draft' || item.post.capabilities.reschedule.allowed)} open={() => open(item)} />;
             })}
             {key === todayKey && nowTop >= 0 && nowTop <= hours.length * HOUR && <div className="now-rule" style={{ top: nowTop }}>
               <i />{wide && <span>{clock(new Date(now), zone, hour12)}</span>}</div>}
