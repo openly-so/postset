@@ -2,11 +2,12 @@ import { type OpenAPIHono, z } from '@hono/zod-openapi';
 import { createAccessInput } from '../../packages/contracts/access.ts';
 import { idempotencyKey } from '../../packages/contracts/idempotency.ts';
 import { accountCapabilities, destinationCapabilities, inboxCapabilities, publicationCapabilities, socialCapabilityResponse, workspaceCapabilities } from '../../packages/contracts/capabilities.ts';
-import { draftRead } from '../../packages/contracts/posts.ts';
+import type { Scope } from '../../packages/contracts/access.ts';
+import { draft, draftRead, draftUpdate, workspaceDraftCreate } from '../../packages/contracts/posts.ts';
 import { id } from '../../packages/contracts/identity.ts';
 import { inboxFilters, replyInput } from '../../packages/contracts/inbox.ts';
-import { mediaIntent } from '../../packages/contracts/media.ts';
-import { approvalInput, pagination, postStates, publicationQuery, rescheduleInput, scheduleInput, targetStates } from '../../packages/contracts/publishing.ts';
+import { mediaIntent, workspaceMediaIntent } from '../../packages/contracts/media.ts';
+import { approvalInput, pageQuery, pagination, postStates, publicationQuery, publishPostInput, rescheduleInput, scheduleInput, schedulePostInput, targetStates, workspacePostQuery } from '../../packages/contracts/publishing.ts';
 import { webhookInput } from '../../packages/contracts/webhooks.ts';
 
 export const scopedSecurity: Record<string, string[]>[] = [{ apiKey: [] }, { session: [] }];
@@ -31,6 +32,7 @@ const post = z.object({ id, workspaceId: id, status: z.enum(postStates), body: z
   targets: z.array(z.object({ id, accountId: id, provider: z.string(), body: z.string(), status: z.enum(targetStates),
     failure: z.string().nullable(), externalId: z.string().nullable(), capabilities: destinationCapabilities })) });
 const mutation = z.object({ post: z.object({ id, status: z.enum(postStates) }) });
+const queuedPost = z.object({ post: mutation.shape.post.extend({ scheduledAt: z.iso.datetime({ offset: true }) }) });
 const thread = z.object({ id, accountId: id, workspaceId: id, author: z.string(), snippet: z.string(),
   updatedAt: z.iso.datetime({ offset: true }), resolvedAt: nullableTime, assignedTo: z.string().nullable() });
 const endpoint = z.object({ id, url: z.string().url(), workspaceId: id.nullable(), events: z.array(z.string()),
@@ -44,10 +46,13 @@ export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], opti
   registry.registerComponent('securitySchemes', 'apiKey', { type: 'http', scheme: 'bearer', bearerFormat: 'Postset API key' });
   registry.registerComponent('securitySchemes', 'session', { type: 'apiKey', in: 'cookie', name: 'better-auth.session_token',
     description: 'Postset browser session. HTTPS deployments use a secure cookie.' });
-  function add(method: 'get' | 'post' | 'put', path: string, operationId: string, summary: string, status: number, response?: z.ZodType,
-    request?: { params?: z.ZodObject; query?: z.ZodObject; body?: z.ZodType; binary?: boolean; idempotency?: 'required' | 'optional' }, security = scopedSecurity) {
+  function add(method: 'get' | 'post' | 'put' | 'patch' | 'delete', path: string, operationId: string, summary: string, status: number, response?: z.ZodType,
+    request?: { params?: z.ZodObject; query?: z.ZodObject; body?: z.ZodType; binary?: boolean; idempotency?: 'required' | 'optional' },
+    security = scopedSecurity, scope?: Scope, mcpTools?: string[]) {
     registry.registerPath({
       method, path, operationId, summary, security,
+      ...(scope ? { 'x-required-scope': scope } : {}),
+      ...(mcpTools ? { 'x-mcp-tools': mcpTools } : {}),
       ...(request ? { request: {
         params: request.params, query: request.query,
         ...(request.idempotency ? { headers: z.object({
@@ -74,10 +79,43 @@ export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], opti
   add('get', '/api/v1/workspaces', 'listWorkspaces', 'List accessible workspaces', 200, z.object({ workspaces: z.array(workspace) }));
   add('get', '/api/v1/workspaces/{id}', 'getWorkspace', 'Read a workspace and its available actions', 200,
     z.object({ workspace }), { params: byId });
-  add('get', '/api/v1/workspaces/{id}/posts/{postId}', 'getPost', 'Read a post and its available actions', 200,
-    z.object({ post: z.union([draftRead.extend({ status: z.literal('draft') }), post]) }), { params: byId.extend({ postId: id }) });
+  const byPost = byId.extend({ postId: id });
+  const byAccount = byId.extend({ accountId: id });
+  const byMedia = byId.extend({ mediaId: id });
+  const workspacePosts = '/api/v1/workspaces/{id}/posts';
+  const workspaceAccounts = '/api/v1/workspaces/{id}/social-accounts';
+  const workspaceMedia = '/api/v1/workspaces/{id}/media';
+  const draftMutation = z.object({ draft });
+  add('get', '/api/v1/social-providers', 'listSocialProviders', 'List supported providers and configuration status', 200,
+    z.object({ providers: z.array(z.object({ id: z.string(), label: z.string(), configured: z.boolean() })), pagination }), { query: pageQuery });
+  add('get', workspaceAccounts, 'listSocialAccounts', 'Page through accessible social accounts', 200,
+    z.object({ accounts: z.array(account), pagination }), { params: byId, query: pageQuery }, scopedSecurity, 'social_accounts:read',
+    ['postset.list_social_accounts']);
+  add('get', workspaceAccounts + '/{accountId}', 'getSocialAccount', 'Read social account metadata and actions', 200,
+    z.object({ account }), { params: byAccount }, scopedSecurity, 'social_accounts:read');
+  add('delete', workspaceAccounts + '/{accountId}', 'disconnectSocialAccount', 'Disconnect a social account as an administrator',
+    204, undefined, { params: byAccount, idempotency: 'required' }, human);
+  add('get', workspacePosts, 'listPosts', 'Page through drafts and publications in a workspace', 200,
+    z.object({ drafts: z.array(draftRead), posts: z.array(post), pagination }).describe(
+      'One cursor for both arrays. The from and to filters apply to scheduled times and exclude drafts.',
+    ), { params: byId, query: workspacePostQuery },
+    scopedSecurity, 'posts:read', ['postset.list_posts']);
+  add('post', workspacePosts, 'createPost', 'Create a draft', 201, draftMutation,
+    { params: byId, body: workspaceDraftCreate, idempotency: 'required' }, scopedSecurity, 'posts:write', ['postset.create_post']);
+  add('patch', workspacePosts + '/{postId}', 'updatePost', 'Update a draft with its current revision', 200, draftMutation,
+    { params: byPost, body: draftUpdate, idempotency: 'required' }, scopedSecurity, 'posts:write', ['postset.update_post']);
+  add('post', workspacePosts + '/{postId}/schedule', 'schedulePost', 'Schedule a draft or request review', 202, queuedPost,
+    { params: byPost, body: schedulePostInput, idempotency: 'required' }, scopedSecurity, 'posts:schedule', ['postset.schedule_post']);
+  add('post', workspacePosts + '/{postId}/publish', 'publishPost', 'Queue immediate publication to the selected destinations', 202, queuedPost,
+    { params: byPost, body: publishPostInput, idempotency: 'required' }, scopedSecurity, 'posts:publish', ['postset.publish_post_now']);
+  add('post', workspacePosts + '/{postId}/cancel', 'cancelPost', 'Cancel the remaining scheduled destinations', 200, mutation,
+    { params: byPost, idempotency: 'required' }, scopedSecurity, 'posts:schedule', ['postset.cancel_post']);
+  add('post', workspacePosts + '/{postId}/targets/{targetId}/retry', 'retryPostTarget', 'Retry a confirmed failure using a human session', 202,
+    mutation, { params: byPost.extend({ targetId: id }), idempotency: 'required' }, human);
+  add('get', workspacePosts + '/{postId}', 'getPost', 'Read a post and its available actions', 200,
+    z.object({ post: z.union([draftRead.extend({ status: z.literal('draft') }), post]) }), { params: byPost }, scopedSecurity, 'posts:read', ['postset.get_post', 'postset.get_publish_status']);
   add('get', '/api/v1/workspaces/{id}/social-accounts/{accountId}/capabilities', 'getSocialCapabilities',
-    'Read the actions and provider availability for a connection', 200, socialCapabilityResponse, { params: byId.extend({ accountId: id }) });
+    'Read the actions and provider availability for a connection', 200, socialCapabilityResponse, { params: byAccount }, scopedSecurity, 'social_accounts:read', ['postset.get_social_capabilities']);
   add('get', '/api/v1/workspaces/{id}/accounts', 'listAccounts', 'List accessible social accounts', 200,
     z.object({ accounts: z.array(account), canSchedule: z.boolean() }), { params: byId });
   add('get', '/api/v1/publications', 'listPublications', 'List visible publications and destination status', 200,
@@ -106,6 +144,13 @@ export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], opti
   add('post', '/api/v1/inbox/{id}/resolve', 'resolveInbox', 'Resolve or reopen a conversation', 204,
     undefined, { params: byId, body: z.object({ resolved: z.boolean() }), idempotency: 'optional' });
   if (options.media) {
+    add('post', workspaceMedia + '/uploads', 'createMediaUpload', 'Create a workspace media upload intent', 201,
+      createdMedia, { params: byId, body: workspaceMediaIntent, idempotency: 'required' },
+      scopedSecurity, 'media:write', ['postset.create_media_upload']);
+    add('post', workspaceMedia + '/uploads/{mediaId}/complete', 'completeMediaUpload', 'Mark validated media ready', 200,
+      finalMedia, { params: byMedia, idempotency: 'required' }, scopedSecurity, 'media:write', ['postset.complete_media_upload']);
+    add('get', workspaceMedia + '/{mediaId}', 'getMediaMetadata', 'Read metadata for a ready media asset', 200,
+      finalMedia.extend({ filename: z.string() }), { params: byMedia }, scopedSecurity, 'media:read');
     add('post', '/api/v1/media/intents', 'uploadIntent', 'Create a media upload intent', 201, createdMedia, { body: mediaIntent, idempotency: 'required' });
     add('put', '/api/v1/media/{id}/content', 'uploadMedia', 'Upload bytes matching the intent checksum and format', 204,
       undefined, { params: byId, body: z.string().openapi({ format: 'binary' }), binary: true });

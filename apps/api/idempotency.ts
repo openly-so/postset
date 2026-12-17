@@ -1,9 +1,11 @@
 import type { Context } from 'hono';
-import { fingerprintRequest } from '../../packages/application/idempotency.ts';
+import { fingerprintRequest, type Idempotency } from '../../packages/application/idempotency.ts';
 import { AppError } from '../../packages/application/identity.ts';
 import { idempotencyKey } from '../../packages/contracts/idempotency.ts';
 
-export async function restIdempotency(context: Context, required = false) {
+export function restIdempotency(context: Context, required: true, workspaceId?: string): Promise<Idempotency>;
+export function restIdempotency(context: Context): Promise<Idempotency | undefined>;
+export async function restIdempotency(context: Context, required = false, workspaceId?: string) {
   const header = context.req.header('Idempotency-Key');
   if (header === undefined && !required) return;
   const key = idempotencyKey.safeParse(header);
@@ -14,5 +16,5 @@ export async function restIdempotency(context: Context, required = false) {
     try { body = { json: JSON.parse(raw) }; }
     catch { body = { raw }; }
   }
-  return fingerprintRequest(key.data, body);
+  return fingerprintRequest(key.data, workspaceId ? { workspaceId, body } : body);
 }

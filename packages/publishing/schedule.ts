@@ -1,3 +1,4 @@
+import { draftViews } from '../application/drafts.ts';
 import { writeOnce, type Idempotency } from '../application/idempotency.ts';
 import type { Vault } from '../auth/secrets.ts';
 import { Temporal } from '@js-temporal/polyfill';
@@ -5,9 +6,9 @@ import { expectedMedia } from '../media/normalize.ts';
 import { reconcileCredits } from '../billing/usage.ts';
 import { and, asc, desc, eq, exists, gte, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import type { approvalInput, publicationPageInput, reconcileInput, scheduleInput } from '../contracts/publishing.ts';
+import type { approvalInput, publicationPageInput, publishPostInput, reconcileInput, scheduleInput } from '../contracts/publishing.ts';
 import { AppError, listWorkspaces, mutableWorkspace, requireWorkspaceOperation, workspaceAccess, type Human, type WorkspaceAccess } from '../application/identity.ts';
-import { capabilityFor, needsReview, onlyHuman, requireCapability, requireScheduleScope, requireScope } from '../application/access.ts';
+import { capabilityFor, needsReview, onlyHuman, requireCapability, requireDirectPublication, requireScheduleScope, requireScope } from '../application/access.ts';
 import { accountVisible, canAccessAccount, requirePublishingAccount, type SocialServices } from '../application/social.ts';
 import type { Capability } from '../contracts/capabilities.ts';
 import { publishingAvailability } from '../application/workspace-capabilities.ts';
@@ -27,9 +28,9 @@ export function scheduledInstant(local: string, timezone: string) {
   }
 }
 
-export async function scheduledPost(db: DatabaseTransaction, human: Human, postId: string, operation: 'compose' | 'approve') {
+export async function scheduledPost(db: DatabaseTransaction, human: Human, postId: string, operation: 'compose' | 'approve', workspaceId?: string) {
   const [entry] = await db.select({ workspaceId: posts.workspaceId }).from(posts).where(eq(posts.id, postId));
-  if (!entry) throw new AppError(404, 'Post not found');
+  if (!entry || (workspaceId && entry.workspaceId !== workspaceId)) throw new AppError(404, 'Post not found', 'not_found');
   const workspace = await mutableWorkspace(db, human, entry.workspaceId, operation);
   const [post] = await db.select().from(posts).where(and(eq(posts.id, postId), eq(posts.organizationId, workspace.organizationId))).for('update');
   if (!post) throw new AppError(404, 'Post not found');
@@ -51,10 +52,21 @@ async function enqueue(db: DatabaseTransaction, targets: Pick<Target, 'id' | 'wo
   })));
 }
 
-export async function schedulePost(db: Database, human: Human, postId: string, request: z.infer<typeof scheduleInput>, services: SocialServices, idempotency?: Idempotency) {
+type PublicationRequest = { workspaceId?: string; availability: Capability };
+
+export function publishPost(db: Database, human: Human, postId: string, input: z.infer<typeof publishPostInput>,
+  services: SocialServices, idempotency: Idempotency, options: PublicationRequest) {
+  return schedulePost(db, human, postId, { ...input, when: { type: 'now' } }, services, idempotency,
+    { ...options, direct: true });
+}
+
+export async function schedulePost(db: Database, human: Human, postId: string, request: z.infer<typeof scheduleInput>,
+  services: SocialServices, idempotency?: Idempotency, options?: PublicationRequest & { direct?: boolean }) {
   requireScheduleScope(human, request.when.type === 'now');
   return db.transaction(async tx => {
-    const { workspace, post } = await scheduledPost(tx, human, postId, 'compose');
+    const { workspace, post } = await scheduledPost(tx, human, postId, 'compose', options?.workspaceId);
+    if (options?.direct) requireDirectPublication(workspace);
+    if (options) requireCapability(options.availability);
     const ids = request.destinations.map(target => target.accountId);
     if (ids.some(id => !canAccessAccount(workspace, id))) throw new AppError(403, 'You do not have access to every destination.');
     return writeOnce(tx, human, workspace.organizationId, `POST /api/v1/publications/${postId.toLowerCase()}/schedule`, idempotency, async () => {
@@ -213,10 +225,10 @@ function submittedBy(post: Post, human: Human) {
   return post.submittedBy === human.id && post.submittedCredentialId === (human.delegation?.id ?? null);
 }
 
-export async function cancelScheduledPost(db: Database, human: Human, postId: string, idempotency?: Idempotency) {
+export async function cancelScheduledPost(db: Database, human: Human, postId: string, idempotency?: Idempotency, workspaceId?: string) {
   requireScope(human, 'posts:schedule');
   return db.transaction(async tx => {
-    const { post, workspace } = await scheduledPost(tx, human, postId, 'compose');
+    const { post, workspace } = await scheduledPost(tx, human, postId, 'compose', workspaceId);
     const targets = await tx.select().from(postTargets).where(eq(postTargets.postId, postId));
     requireEveryDestination(workspace, targets);
     requireOwnSubmission(workspace, post, human);
@@ -262,13 +274,14 @@ export async function reschedulePost(db: Database, human: Human, postId: string,
   });
 }
 
-export async function retryTarget(db: Database, human: Human, postId: string, targetId: string, services: SocialServices, idempotency?: Idempotency) {
+export async function retryTarget(db: Database, human: Human, postId: string, targetId: string, services: SocialServices, idempotency?: Idempotency, options?: PublicationRequest) {
   onlyHuman(human);
   return db.transaction(async tx => {
-    const { post, workspace } = await scheduledPost(tx, human, postId, 'compose');
+    const { post, workspace } = await scheduledPost(tx, human, postId, 'compose', options?.workspaceId);
     const [target] = await tx.select().from(postTargets).where(and(eq(postTargets.id, targetId), eq(postTargets.postId, postId)));
     if (!target || !canAccessAccount(workspace, target.accountId)) throw new AppError(404, 'Destination not found');
     requireRetry(post, workspace, human);
+    if (options) requireCapability(options.availability);
     return writeOnce(tx, human, workspace.organizationId, `POST /api/v1/publications/${postId.toLowerCase()}/targets/${targetId.toLowerCase()}/retry`, idempotency, async () => {
       requireFailedTarget(target);
       const [connection] = await tx.select().from(socialAccounts).where(eq(socialAccounts.id, target.accountId));
@@ -297,20 +310,22 @@ const publicationAnchor = z.tuple([z.string(), z.uuid()]);
 
 export async function publicationList(db: Database, human: Human, vault: Vault, workspaceId?: string,
   range: z.infer<typeof publicationPageInput> = { limit: 50 },
-  options?: { availability: Capability; services: SocialServices; postId?: string }) {
+  options?: { availability: Capability; services: SocialServices; postId?: string; includeDrafts?: boolean }) {
   requireScope(human, 'posts:read');
   const from = range.from && new Date(range.from);
   const to = range.to && new Date(range.to);
   if (from && to && from >= to) throw new AppError(400, 'The range must start before it ends.');
   const workspaces = workspaceId ? [await workspaceAccess(db, human, workspaceId)] : await listWorkspaces(db, human);
-  const context = JSON.stringify(['publications', human.id, human.delegation?.id, workspaceId, from, to,
+  const includeDrafts = options?.includeDrafts && !from && !to;
+  const sortTime = includeDrafts ? sql`coalesce(${posts.scheduledAt}, ${posts.updatedAt})` : posts.scheduledAt;
+  const context = JSON.stringify([options?.includeDrafts ? 'posts' : 'publications', human.id, human.delegation?.id, workspaceId, from, to,
     workspaces.map(space => [space.id, space.organizationId, space.accountScope?.toSorted()]).sort((a, b) => String(a[0]).localeCompare(String(b[0])))]);
   let anchor: z.infer<typeof publicationAnchor> | undefined;
   if (range.cursor) {
     try { anchor = publicationAnchor.parse(JSON.parse(await vault.open(range.cursor, context))); }
     catch { throw new AppError(400, 'Use a cursor from the same publication listing.', 'invalid_cursor'); }
   }
-  const empty = { posts: [], pagination: { next_cursor: null, has_more: false } };
+  const empty = { posts: [], ...(options?.includeDrafts ? { drafts: [] } : {}), pagination: { next_cursor: null, has_more: false } };
   if (!workspaces.length) return empty;
   const visibleDestination = db.select({ id: postTargets.id }).from(postTargets)
     .innerJoin(socialAccounts, eq(postTargets.accountId, socialAccounts.id))
@@ -318,18 +333,27 @@ export async function publicationList(db: Database, human: Human, vault: Vault, 
       or(...workspaces.map(space => and(eq(posts.workspaceId, space.id), eq(posts.organizationId, space.organizationId),
         space.accountScope === null ? undefined : inArray(postTargets.accountId, space.accountScope)))),
       human.delegation ? ne(socialAccounts.provider, 'google_business') : undefined));
-  const rows = await db.select({ post: posts, anchorTime: sql<string>`${posts.scheduledAt}::text` }).from(posts).where(and(
-    inArray(posts.workspaceId, workspaces.map(space => space.id)), ne(posts.status, 'draft'), isNotNull(posts.scheduledAt),
+  const rows = await db.select({ post: posts, anchorTime: sql<string>`${sortTime}::text` }).from(posts).where(and(
+    inArray(posts.workspaceId, workspaces.map(space => space.id)), eq(posts.organizationId, workspaces[0].organizationId),
+    or(includeDrafts ? eq(posts.status, 'draft') : undefined,
+      and(ne(posts.status, 'draft'), isNotNull(posts.scheduledAt), exists(visibleDestination))),
     from ? gte(posts.scheduledAt, from) : undefined, to ? lt(posts.scheduledAt, to) : undefined,
-    anchor ? sql`(${posts.scheduledAt}, ${posts.id}) < (${anchor[0]}::timestamptz, ${anchor[1]}::uuid)` : undefined,
-    options?.postId ? eq(posts.id, options.postId) : undefined, exists(visibleDestination),
-  )).orderBy(desc(posts.scheduledAt), desc(posts.id)).limit(range.limit + 1);
+    anchor ? sql`(${sortTime}, ${posts.id}) < (${anchor[0]}::timestamptz, ${anchor[1]}::uuid)` : undefined,
+    options?.postId ? eq(posts.id, options.postId) : undefined,
+  )).orderBy(desc(sortTime), desc(posts.id)).limit(range.limit + 1);
   if (!rows.length) return empty;
   const page = rows.slice(0, range.limit);
-  const visiblePosts = page.map(row => row.post);
+  const pagePosts = page.map(row => row.post);
+  const visiblePosts = pagePosts.filter(post => post.status !== 'draft');
   const last = page.at(-1)!;
   const hasMore = rows.length > range.limit;
   const nextCursor = hasMore ? await vault.seal(JSON.stringify([last.anchorTime, last.post.id]), context) : null;
+  const pagination = { next_cursor: nextCursor, has_more: hasMore };
+  const availability = options?.availability ?? publishingAvailability(true, true);
+  const draftPage = options?.includeDrafts
+    ? { drafts: await draftViews(db, human, workspaces, pagePosts.filter(post => post.status === 'draft'), availability) }
+    : {};
+  if (!visiblePosts.length) return { posts: [], ...draftPage, pagination };
   const targets = await db.select({
     id: postTargets.id, postId: postTargets.postId, accountId: postTargets.accountId, provider: socialAccounts.provider,
     label: socialAccounts.label, username: socialAccounts.username, body: postTargets.body, status: postTargets.status,
@@ -361,7 +385,6 @@ export async function publicationList(db: Database, human: Human, vault: Vault, 
   ]);
   const retryable = new Set(completed.map(job => job.id));
   const now = new Date();
-  const availability = options?.availability ?? publishingAvailability(true, true);
   const visible = visiblePosts.flatMap(post => {
     const access = workspaces.find(workspace => workspace.id === post.workspaceId)!;
     const destinations = targets.filter(target => target.postId === post.id);
@@ -432,7 +455,7 @@ export async function publicationList(db: Database, human: Human, vault: Vault, 
       canReview: capabilities.approve.allowed || capabilities.requestChanges.allowed,
     }];
   });
-  return { posts: visible, pagination: { next_cursor: nextCursor, has_more: hasMore } };
+  return { posts: visible, ...draftPage, pagination };
 }
 
 export async function reconcileTarget(db: Database, human: Human, postId: string, targetId: string, result: z.infer<typeof reconcileInput>) {

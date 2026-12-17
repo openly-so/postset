@@ -9,7 +9,7 @@ import { publishingAvailability, schedulingCapabilities } from './workspace-capa
 import { tokenHash } from '../auth/secrets.ts';
 import { auditLogs, mediaAssets, postApprovals, postMedia, posts, users } from '../database/schema.ts';
 import type { draftCreate, draftUpdate } from '../contracts/posts.ts';
-import { AppError, listWorkspaces, mutableWorkspace, requireWorkspaceOperation, type Human } from './identity.ts';
+import { AppError, listWorkspaces, mutableWorkspace, requireWorkspaceOperation, type Human, type WorkspaceAccess } from './identity.ts';
 import { checkCampaign } from './campaigns.ts';
 
 type Attachment = { id: string; filename: string; mimeType: string };
@@ -60,20 +60,26 @@ export async function listDrafts(db: Database, human: Human, options?: { workspa
     inArray(posts.workspaceId, workspaces.map(workspace => workspace.id)), eq(posts.status, 'draft'),
     options?.postId ? eq(posts.id, options.postId) : undefined,
   )).orderBy(desc(posts.updatedAt)).limit(200);
+  return draftViews(db, human, workspaces, visible, availability);
+}
+
+export async function draftViews(db: Database, human: Human, workspaces: WorkspaceAccess[],
+  visible: Pick<typeof posts.$inferSelect, keyof typeof columns>[], availability: Capability) {
   const media = await attachments(db, visible.map(draft => draft.id));
   const reviews = visible.length ? await db.select({ postId: postApprovals.postId, decision: postApprovals.decision, note: postApprovals.note,
     createdAt: postApprovals.createdAt, reviewer: users.name }).from(postApprovals).innerJoin(users, eq(postApprovals.reviewerId, users.id))
     .where(inArray(postApprovals.postId, visible.map(draft => draft.id))).orderBy(desc(postApprovals.createdAt)) : [];
-  return visible.map(draft => {
-    const workspace = workspaces.find(space => space.id === draft.workspaceId)!;
+  return visible.map(({ id, workspaceId, body, revision, updatedAt, createdBy, campaignId, plannedAt }) => {
+    const workspace = workspaces.find(space => space.id === workspaceId)!;
     return {
-      ...draft, media: media.get(draft.id) ?? [], review: reviews.find(review => review.postId === draft.id) ?? null,
+      id, workspaceId, body, revision, updatedAt, createdBy, campaignId, plannedAt,
+      media: media.get(id) ?? [], review: reviews.find(review => review.postId === id) ?? null,
       capabilities: {
         edit: capabilityFor(() => { requireScope(human, 'posts:write'); requireWorkspaceOperation(workspace, 'compose'); }),
         delete: capabilityFor(() => {
           onlyHuman(human);
           requireScope(human, 'posts:write');
-          requireWorkspaceOperation(workspace, discardOperation(human, draft.createdBy));
+          requireWorkspaceOperation(workspace, discardOperation(human, createdBy));
         }),
         ...schedulingCapabilities(human, workspace, availability),
       },
@@ -104,11 +110,13 @@ export async function createDraft(db: Database, human: Human, input: z.infer<typ
   });
 }
 
-export async function updateDraft(db: Database, human: Human, postId: string, input: z.infer<typeof draftUpdate>, idempotency?: Idempotency) {
+export async function updateDraft(db: Database, human: Human, postId: string, input: z.infer<typeof draftUpdate>, idempotency?: Idempotency, workspaceId?: string) {
   requireScope(human, 'posts:write');
   return db.transaction(async tx => {
     const [entry] = await tx.select({ workspaceId: posts.workspaceId, status: posts.status }).from(posts).where(eq(posts.id, postId));
-    if (!entry || (!idempotency && entry.status !== 'draft')) throw new AppError(404, 'Draft not found');
+    if (!entry || (workspaceId && entry.workspaceId !== workspaceId) || (!idempotency && entry.status !== 'draft')) {
+      throw new AppError(404, 'Draft not found', 'not_found');
+    }
     const workspace = await mutableWorkspace(tx, human, entry.workspaceId, 'compose');
     return writeOnce(tx, human, workspace.organizationId, `POST /api/v1/drafts/${postId.toLowerCase()}`, idempotency, async () => {
       if (entry.status !== 'draft') throw new AppError(404, 'Draft not found');

@@ -10,3 +10,5 @@ export const mediaIntent = z.object({
   size: z.number().int().positive().max(maximumMediaBytes),
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
 });
+
+export const workspaceMediaIntent = mediaIntent.omit({ workspaceId: true });

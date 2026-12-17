@@ -20,7 +20,7 @@ function endpointClass(context: Context) {
   if (path === '/mcp') return 'mcp';
   if (/^\/api\/v1\/inbox(?:\/|$)/.test(path) || /\/(?:inbox|saved-replies)(?:\/|$)/.test(path)) return 'inbox';
   if (/^\/api\/v1\/webhooks(?:\/|$)/.test(path)) return 'webhook';
-  if (/^\/api\/v1\/publications\//.test(path)) return 'publish';
+  if (/^\/api\/v1\/(?:publications\/|workspaces\/[^/]+\/posts\/[^/]+\/(?:schedule|publish|cancel|targets\/))/.test(path)) return 'publish';
   return isRead(context.req.method) ? 'read' : 'write';
 }
 

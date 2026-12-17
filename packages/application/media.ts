@@ -6,6 +6,7 @@ import { mediaIntent, maximumMediaBytes } from '../contracts/media.ts';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
 import { mediaAssets } from '../database/schema.ts';
 import type { Storage } from '../storage/index.ts';
+import { requireScope } from './access.ts';
 import { AppError, mutableWorkspace, workspaceAccess, type Human } from './identity.ts';
 
 type Asset = typeof mediaAssets.$inferSelect;
@@ -22,6 +23,7 @@ export function detectMediaType(bytes: Uint8Array) {
 }
 
 export async function beginUpload<T extends { id: string } = { id: string }>(db: Database, human: Human, input: z.infer<typeof mediaIntent>, idempotency?: Idempotency, response?: (id: string) => Promise<T>, vault?: Vault) {
+  requireScope(human, 'media:write');
   return db.transaction(async tx => {
     const workspace = await mutableWorkspace(tx, human, input.workspaceId, 'compose');
     return writeOnce(tx, human, workspace.organizationId, 'POST /api/v1/media/intents', idempotency, async () => {
@@ -33,10 +35,10 @@ export async function beginUpload<T extends { id: string } = { id: string }>(db:
   });
 }
 
-async function ownedAsset(db: Database | DatabaseTransaction, human: Human, id: string, write: boolean) {
+async function ownedAsset(db: Database | DatabaseTransaction, human: Human, id: string, write: boolean, workspaceId?: string) {
   const [item] = await db.select().from(mediaAssets).where(eq(mediaAssets.id, id));
-  if (!item || (write && item.createdBy !== human.id) || (!write && item.status !== 'ready')) {
-    throw new AppError(404, 'Media not found');
+  if (!item || (workspaceId && item.workspaceId !== workspaceId) || (write && item.createdBy !== human.id) || (!write && item.status !== 'ready')) {
+    throw new AppError(404, 'Media not found', 'not_found');
   }
   await workspaceAccess(db, human, item.workspaceId, write ? 'compose' : 'read');
   if (write && item.status !== 'ready' && item.expiresAt <= new Date()) throw new AppError(409, 'Upload intent expired');
@@ -81,15 +83,22 @@ export async function uploadMedia(db: Database, storage: Storage, human: Human, 
   ));
 }
 
-export async function completeMedia(db: Database, human: Human, id: string, idempotency?: Idempotency) {
+export async function completeMedia(db: Database, human: Human, id: string, idempotency?: Idempotency, workspaceId?: string) {
+  requireScope(human, 'media:write');
   return db.transaction(async tx => {
-    const item = await ownedAsset(tx, human, id, true);
+    const item = await ownedAsset(tx, human, id, true, workspaceId);
     return writeOnce(tx, human, item.organizationId, `POST /api/v1/media/${id.toLowerCase()}/complete`, idempotency, async () => {
       if (item.status === 'pending') throw new AppError(409, 'Upload the file before completing the intent');
       await tx.update(mediaAssets).set({ status: 'ready' }).where(and(eq(mediaAssets.id, id), eq(mediaAssets.status, 'uploaded')));
       return { id: item.id, mimeType: item.mimeType, size: item.size };
     });
   });
+}
+
+export async function mediaMetadata(db: Database, human: Human, workspaceId: string, mediaId: string) {
+  requireScope(human, 'media:read');
+  const { id, filename, mimeType, size } = await ownedAsset(db, human, mediaId, false, workspaceId);
+  return { id, filename, mimeType, size };
 }
 
 export async function getMedia(db: Database, storage: Storage, human: Human, id: string) {

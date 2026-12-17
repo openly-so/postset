@@ -7,7 +7,7 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import { z } from 'zod';
 import type { Capability } from '../../packages/contracts/capabilities.ts';
 import { workspacesWithCapabilities } from '../../packages/application/workspace-capabilities.ts';
-import { getPost } from '../../packages/application/posts.ts';
+import { getPost, listPosts } from '../../packages/application/posts.ts';
 import { createAccessInput, scopes } from '../../packages/contracts/access.ts';
 import { draftCreate, draftUpdate } from '../../packages/contracts/posts.ts';
 import { mediaIntent } from '../../packages/contracts/media.ts';
@@ -16,14 +16,14 @@ import type { requestLimiter } from './rate-limit.ts';
 import { mediaTransfer } from './media-transfer.ts';
 import { inboxFilters, replyInput } from '../../packages/contracts/inbox.ts';
 import { assignThread, listInbox, readThread, queueReply, resolveThread } from '../../packages/inbox/service.ts';
-import { publicationPageInput, rescheduleInput, scheduleInput } from '../../packages/contracts/publishing.ts';
+import { pageInput, publicationPageInput, publishPostInput, rescheduleInput, scheduleInput } from '../../packages/contracts/publishing.ts';
 import { AppError, listWorkspaces, type Human } from '../../packages/application/identity.ts';
-import { listCredentials, makeCredential, principalForAgentToken, recordCredentialUse, requireCapability, requireScope, revokeCredential } from '../../packages/application/access.ts';
+import { listCredentials, makeCredential, principalForAgentToken, recordCredentialUse, requireScope, revokeCredential } from '../../packages/application/access.ts';
 import { authorizationConsent, authorizationQuery, getOAuthTokens, oauthAuthorize, tokenInput,
   verifyClientDocument, type ClientDocumentReader } from '../../packages/application/oauth.ts';
-import { createDraft, listDrafts, updateDraft } from '../../packages/application/drafts.ts';
+import { createDraft, updateDraft } from '../../packages/application/drafts.ts';
 import { listAccounts, socialCapabilities, type SocialServices } from '../../packages/application/social.ts';
-import { cancelScheduledPost, publicationList, reschedulePost, schedulePost } from '../../packages/publishing/schedule.ts';
+import { cancelScheduledPost, publishPost, reschedulePost, schedulePost } from '../../packages/publishing/schedule.ts';
 import type { Database } from '../../packages/database/index.ts';
 import type { Storage } from '../../packages/storage/index.ts';
 
@@ -109,8 +109,9 @@ export function publicAccessRoutes(
       return { workspaces: await workspacesWithCapabilities(db, agent, await listWorkspaces(db, agent), mode, await publishing(agent)) };
     });
     tool('postset.list_social_accounts', 'List connected accounts and publishing permissions', {
-      workspaceId: z.uuid(),
-    }, async (args, agent) => listAccounts(db, agent, args.workspaceId, services, await publishing(agent)));
+      workspaceId: z.uuid(), ...pageInput.shape, limit: pageInput.shape.limit.removeDefault().optional(),
+    }, async ({ workspaceId, limit, cursor }, agent) => listAccounts(db, agent, workspaceId, services, await publishing(agent),
+      limit !== undefined || cursor ? pageInput.parse({ limit, cursor }) : undefined));
     tool('postset.get_social_capabilities', 'Inspect a social account available to this agent', {
       workspaceId: z.uuid(), accountId: z.uuid(),
     }, async (args, agent) => {
@@ -118,35 +119,43 @@ export function publicAccessRoutes(
       const { account, snapshot } = await socialCapabilities(db, agent, args.workspaceId, args.accountId, services, availability);
       return { ...snapshot, account };
     });
-    tool('postset.get_post', 'Read an accessible post and its available actions', {
-      workspaceId: z.uuid(), postId: z.uuid(),
-    }, async (args, agent) => getPost(db, agent, args.workspaceId, args.postId, await publishing(agent), services));
-    tool('postset.list_posts', 'Read visible drafts and publications. Filter scheduled times with inclusive from and exclusive to.', {
+    for (const [name, description] of [
+      ['postset.get_post', 'Read an accessible post and its available actions'],
+      ['postset.get_publish_status', 'Read the status and destination results of an accessible post'],
+    ]) {
+      tool(name, description, { workspaceId: z.uuid(), postId: z.uuid() },
+        async (args, agent) => getPost(db, agent, args.workspaceId, args.postId, await publishing(agent), services));
+    }
+    tool('postset.list_posts', 'Read visible drafts and page through publications. Filter scheduled times with inclusive from and exclusive to.', {
       workspaceId: z.uuid().optional(), ...publicationPageInput.shape,
-    }, async (args, agent) => {
-      const availability = await publishing(agent);
-      const [drafts, page] = await Promise.all([
-        listDrafts(db, agent, { availability }), publicationList(db, agent, services.vault, args.workspaceId, args, { availability, services }),
-      ]);
-      return { drafts: args.workspaceId ? drafts.filter(draft => draft.workspaceId === args.workspaceId) : drafts, ...page };
-    });
+    }, async (args, agent) => listPosts(db, agent, args.workspaceId, args, await publishing(agent), services, 'separate'));
     const optionalKey = idempotencyKey.optional();
     const mutation = (key: string | undefined, args: unknown) => key ? fingerprintRequest(key, args) : undefined;
-    tool('postset.create_draft', 'Save a draft in a granted workspace', {
-      ...draftCreate.shape, idempotencyKey,
-    }, async ({ idempotencyKey: key, ...args }, agent) => createDraft(db, agent, args, await fingerprintRequest(key, args)));
+    for (const name of ['postset.create_post', 'postset.create_draft']) {
+      tool(name, 'Create a draft in a granted workspace', { ...draftCreate.shape, idempotencyKey },
+        async ({ idempotencyKey: key, ...args }, agent) => createDraft(db, agent, args, await fingerprintRequest(key, args)));
+    }
+    tool('postset.update_post', 'Update an editable post with its current draft revision', {
+      workspaceId: z.uuid(), postId: z.uuid(), ...draftUpdate.shape, idempotencyKey,
+    }, async ({ workspaceId, postId, idempotencyKey: key, ...args }, agent) =>
+      updateDraft(db, agent, postId, args, await fingerprintRequest(key, args), workspaceId));
+    tool('postset.publish_post_now', 'Queue this post for immediate publication to the selected destinations', {
+      workspaceId: z.uuid(), postId: z.uuid(), ...publishPostInput.shape, idempotencyKey,
+    }, async ({ workspaceId, postId, idempotencyKey: key, ...args }, agent) =>
+      publishPost(db, agent, postId, args, services, await fingerprintRequest(key, args),
+        { workspaceId, availability: await publishing(agent) }));
     tool('postset.update_draft', 'Update an existing draft using its current revision', {
       postId: z.uuid(), ...draftUpdate.shape, idempotencyKey: optionalKey,
     }, async ({ postId, idempotencyKey: key, ...args }, agent) => updateDraft(db, agent, postId, args, await mutation(key, args)));
     tool('postset.schedule_post', 'Schedule a draft or send it for the required approval', {
-      postId: z.uuid(), ...scheduleInput.shape, idempotencyKey,
-    }, async ({ postId, idempotencyKey: key, ...args }, agent) => {
-      requireCapability(await publishing(agent));
-      return schedulePost(db, agent, postId, args, services, await fingerprintRequest(key, args));
-    });
+      workspaceId: z.uuid().optional(), postId: z.uuid(), ...scheduleInput.shape, idempotencyKey,
+    }, async ({ workspaceId, postId, idempotencyKey: key, ...args }, agent) =>
+      schedulePost(db, agent, postId, args, services, await fingerprintRequest(key, args),
+        { workspaceId, availability: await publishing(agent) }));
     tool('postset.cancel_post', 'Cancel the remaining scheduled destinations of an accessible post', {
-      postId: z.uuid(), idempotencyKey: optionalKey,
-    }, async ({ postId, idempotencyKey: key }, agent) => cancelScheduledPost(db, agent, postId, await mutation(key, {})));
+      workspaceId: z.uuid().optional(), postId: z.uuid(), idempotencyKey: optionalKey,
+    }, async ({ workspaceId, postId, idempotencyKey: key }, agent) =>
+      cancelScheduledPost(db, agent, postId, await mutation(key, {}), workspaceId));
     tool('postset.reschedule_post', 'Change the scheduled time of an accessible post', {
       postId: z.uuid(), ...rescheduleInput.shape, idempotencyKey: optionalKey,
     }, async ({ postId, idempotencyKey: key, ...args }, agent) => reschedulePost(db, agent, postId, args.local, await mutation(key, args)));
@@ -154,16 +163,13 @@ export function publicAccessRoutes(
       tool('postset.create_media_upload', 'Create an intent and temporary authorization for a media upload', {
         ...mediaIntent.shape, idempotencyKey,
       }, async ({ idempotencyKey: key, ...args }, agent) => {
-        requireScope(agent, 'media:write');
         return beginUpload(db, agent, args, await fingerprintRequest(key, args),
           id => mediaTransfer(services.vault, agent, appUrl, id, 'write'), services.vault);
       });
       tool('postset.complete_media_upload', 'Confirm that uploaded media is ready for use in a draft', {
-        mediaId: z.uuid(), idempotencyKey: optionalKey,
-      }, async ({ mediaId, idempotencyKey: key }, agent) => {
-        requireScope(agent, 'media:write');
-        return completeMedia(db, agent, mediaId, await mutation(key, {}));
-      });
+        workspaceId: z.uuid().optional(), mediaId: z.uuid(), idempotencyKey: optionalKey,
+      }, async ({ workspaceId, mediaId, idempotencyKey: key }, agent) =>
+        completeMedia(db, agent, mediaId, await mutation(key, {}), workspaceId));
       tool('postset.get_media_link', 'Get a short-lived URL and authorization for an accessible media asset', { mediaId: z.uuid() }, async (args, agent) => {
         requireScope(agent, 'media:read');
         const existing = await getMedia(db, storage, agent, args.mediaId);
