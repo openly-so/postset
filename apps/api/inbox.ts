@@ -1,3 +1,4 @@
+import { restIdempotency } from './idempotency.ts';
 import type { OpenAPIHono } from '@hono/zod-openapi';
 import type { Context } from 'hono';
 import { z } from 'zod';
@@ -71,7 +72,7 @@ export function inboxRoutes(
     members: await inboxAssignees(db, context.get('human'), id(context.req.param('id')), mode),
   }));
   app.post('/api/v1/inbox/:id/reply', async context => context.json(
-    await queueReply(db, context.get('human'), id(context.req.param('id')), await input(context, replyInput), mode, services), 202,
+    await queueReply(db, context.get('human'), id(context.req.param('id')), await input(context, replyInput), mode, services, await restIdempotency(context, true)), 202,
   ));
   app.post('/api/v1/inbox/:id/replies/:messageId/reconcile', async context => {
     await reconcileReply(db, context.get('human'), id(context.req.param('id')), id(context.req.param('messageId')),
@@ -80,12 +81,12 @@ export function inboxRoutes(
   });
   app.post('/api/v1/inbox/:id/resolve', async context => {
     const { resolved } = await input(context, z.object({ resolved: z.boolean() }));
-    await resolveThread(db, context.get('human'), id(context.req.param('id')), resolved, mode);
+    await resolveThread(db, context.get('human'), id(context.req.param('id')), resolved, mode, await restIdempotency(context));
     return context.body(null, 204);
   });
   app.post('/api/v1/inbox/:id/assign', async context => {
     const { userId } = await input(context, z.object({ userId: z.string().max(200).nullable() }));
-    await assignThread(db, context.get('human'), id(context.req.param('id')), userId, mode);
+    await assignThread(db, context.get('human'), id(context.req.param('id')), userId, mode, await restIdempotency(context));
     return context.body(null, 204);
   });
   app.post('/api/v1/workspaces/:id/accounts/:accountId/inbox', async context => {

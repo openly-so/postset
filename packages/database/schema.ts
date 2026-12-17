@@ -313,10 +313,7 @@ export const idempotencyRequests = pgTable('api_idempotency_requests', {
   operation: text('operation').notNull(),
   key: text('key').notNull(),
   fingerprint: text('fingerprint').notNull(),
-  response: jsonb('response').$type<{
-    id: string; workspaceId: string; body: string; revision: number; updatedAt: string;
-    media: { id: string; filename: string; mimeType: string }[];
-  }>(),
+  response: jsonb('response'),
   createdAt: created(),
 }, t => [
   unique().on(t.organizationId, t.userId, t.operation, t.key),

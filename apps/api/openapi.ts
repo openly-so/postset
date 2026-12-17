@@ -1,13 +1,17 @@
 import { type OpenAPIHono, z } from '@hono/zod-openapi';
+import { createAccessInput } from '../../packages/contracts/access.ts';
+import { idempotencyKey } from '../../packages/contracts/idempotency.ts';
 import { id } from '../../packages/contracts/identity.ts';
 import { inboxFilters, replyInput } from '../../packages/contracts/inbox.ts';
 import { mediaIntent } from '../../packages/contracts/media.ts';
-import { postStates, publicationRange, rescheduleInput, scheduleInput, targetStates } from '../../packages/contracts/publishing.ts';
+import { approvalInput, pagination, postStates, publicationQuery, rescheduleInput, scheduleInput, targetStates } from '../../packages/contracts/publishing.ts';
 import { webhookInput } from '../../packages/contracts/webhooks.ts';
 
 export const scopedSecurity: Record<string, string[]>[] = [{ apiKey: [] }, { session: [] }];
 const human: Record<string, string[]>[] = [{ session: [] }];
 const failure = z.object({ error: z.object({ code: z.string(), message: z.string(), requestId: z.string().optional() }) });
+export const idempotencyConflict = { description: 'The key was already used with a different request.',
+  content: { 'application/json': { schema: failure } } };
 const byId = z.object({ id });
 const nullableTime = z.iso.datetime({ offset: true }).nullable();
 const workspace = z.object({ id, organizationId: id, name: z.string(), timezone: z.string(),
@@ -33,17 +37,21 @@ export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], opti
   registry.registerComponent('securitySchemes', 'session', { type: 'apiKey', in: 'cookie', name: 'better-auth.session_token',
     description: 'Postset browser session. HTTPS deployments use a secure cookie.' });
   function add(method: 'get' | 'post' | 'put', path: string, operationId: string, summary: string, status: number, response?: z.ZodType,
-    request?: { params?: z.ZodObject; query?: z.ZodObject; body?: z.ZodType; binary?: boolean }, security = scopedSecurity) {
+    request?: { params?: z.ZodObject; query?: z.ZodObject; body?: z.ZodType; binary?: boolean; idempotency?: 'required' | 'optional' }, security = scopedSecurity) {
     registry.registerPath({
       method, path, operationId, summary, security,
       ...(request ? { request: {
         params: request.params, query: request.query,
+        ...(request.idempotency ? { headers: z.object({
+          'Idempotency-Key': request.idempotency === 'required' ? idempotencyKey : idempotencyKey.optional(),
+        }) } : {}),
         ...(request.body ? { body: { required: true, content: {
           [request.binary ? 'application/octet-stream' : 'application/json']: { schema: request.body },
         } } } : {}),
       } } : {}),
       responses: {
         [status]: { description: summary, ...(response ? { content: { 'application/json': { schema: response } } } : {}) },
+        ...(request?.idempotency ? { 409: idempotencyConflict } : {}),
         default: { description: 'Request could not be completed', content: { 'application/json': { schema: failure } } },
       },
     });
@@ -58,28 +66,35 @@ export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], opti
   add('get', '/api/v1/workspaces/{id}/accounts', 'listAccounts', 'List accessible social accounts', 200,
     z.object({ accounts: z.array(account), canSchedule: z.boolean() }), { params: byId });
   add('get', '/api/v1/publications', 'listPublications', 'List visible publications and destination status', 200,
-    z.object({ posts: z.array(post) }), { query: publicationRange.extend({ workspace: id.optional() }) });
+    z.object({ posts: z.array(post), pagination }), { query: publicationQuery });
   add('post', '/api/v1/publications/{id}/schedule', 'schedulePublication', 'Queue a draft for publication or approval', 202,
-    mutation, { params: byId, body: scheduleInput });
+    mutation, { params: byId, body: scheduleInput, idempotency: 'required' });
   add('post', '/api/v1/publications/{id}/reschedule', 'reschedulePublication', 'Change the planned time before publication', 200,
-    mutation, { params: byId, body: rescheduleInput });
-  add('post', '/api/v1/publications/{id}/cancel', 'cancelPublication', 'Cancel pending destinations', 200, mutation, { params: byId });
+    mutation, { params: byId, body: rescheduleInput, idempotency: 'optional' });
+  add('post', '/api/v1/publications/{id}/cancel', 'cancelPublication', 'Cancel pending destinations', 200, mutation, { params: byId, idempotency: 'optional' });
+  add('post', '/api/v1/publications/{id}/review', 'reviewPublication', 'Decide on a publication awaiting approval', 200,
+    mutation, { params: byId, body: approvalInput, idempotency: 'optional' }, human);
+  add('post', '/api/v1/publications/{id}/targets/{targetId}/retry', 'retryTarget', 'Retry a failed publication destination', 202,
+    mutation, { params: byId.extend({ targetId: id }), idempotency: 'required' }, human);
+  add('post', '/api/v1/access', 'createCredential', 'Issue a credential for API or agent access', 201,
+    z.object({ id, name: z.string(), clientId: z.string().nullable(), key: z.string().nullable() }),
+    { body: createAccessInput, idempotency: 'required' }, human);
   add('get', '/api/v1/inbox', 'listInbox', 'List accessible Inbox conversations', 200,
     z.object({ threads: z.array(thread) }), { query: inboxFilters });
   add('get', '/api/v1/inbox/{id}', 'readInbox', 'Read an Inbox conversation', 200,
     z.object({ conversation: thread, messages: z.array(z.object({ id, text: z.string(), status: z.string(),
       author: z.string(), direction: z.enum(['inbound', 'outbound']), createdAt: z.iso.datetime({ offset: true }) })) }), { params: byId });
   add('post', '/api/v1/inbox/{id}/reply', 'queueReply', 'Queue a reply to an incoming message', 202,
-    z.object({ id, status: z.string() }), { params: byId, body: replyInput });
+    z.object({ id, status: z.string() }), { params: byId, body: replyInput, idempotency: 'required' });
   add('post', '/api/v1/inbox/{id}/assign', 'assignInbox', 'Assign a conversation to a workspace member', 204,
-    undefined, { params: byId, body: z.object({ userId: z.string().max(200).nullable() }) });
+    undefined, { params: byId, body: z.object({ userId: z.string().max(200).nullable() }), idempotency: 'optional' });
   add('post', '/api/v1/inbox/{id}/resolve', 'resolveInbox', 'Resolve or reopen a conversation', 204,
-    undefined, { params: byId, body: z.object({ resolved: z.boolean() }) });
+    undefined, { params: byId, body: z.object({ resolved: z.boolean() }), idempotency: 'optional' });
   if (options.media) {
-    add('post', '/api/v1/media/intents', 'uploadIntent', 'Create a media upload intent', 201, createdMedia, { body: mediaIntent });
+    add('post', '/api/v1/media/intents', 'uploadIntent', 'Create a media upload intent', 201, createdMedia, { body: mediaIntent, idempotency: 'required' });
     add('put', '/api/v1/media/{id}/content', 'uploadMedia', 'Upload bytes matching the intent checksum and format', 204,
       undefined, { params: byId, body: z.string().openapi({ format: 'binary' }), binary: true });
-    add('post', '/api/v1/media/{id}/complete', 'completeUpload', 'Mark an uploaded media asset ready', 200, finalMedia, { params: byId });
+    add('post', '/api/v1/media/{id}/complete', 'completeUpload', 'Mark an uploaded media asset ready', 200, finalMedia, { params: byId, idempotency: 'optional' });
     registry.registerPath({ method: 'get', path: '/api/v1/media/{id}/content', summary: 'Download an accessible media asset',
       operationId: 'downloadMedia', security: scopedSecurity, request: { params: byId },
       responses: { 200: { description: 'Media bytes with the original content type',
@@ -89,12 +104,12 @@ export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], opti
   if (options.webhooks) {
     add('get', '/api/v1/webhooks', 'listWebhooks', 'List webhook endpoints', 200, z.object({ endpoints: z.array(endpoint) }), undefined, human);
     add('post', '/api/v1/webhooks', 'registerWebhook', 'Register a signed webhook endpoint', 201,
-      endpoint.extend({ secret: z.string() }), { body: webhookInput }, human);
+      endpoint.extend({ secret: z.string() }), { body: webhookInput, idempotency: 'required' }, human);
     add('get', '/api/v1/webhooks/{id}/deliveries', 'webhookHistory', 'Read recent webhook delivery results', 200,
       z.object({ deliveries: z.array(delivery) }), { params: byId }, human);
-    add('post', '/api/v1/webhooks/{id}/disable', 'disableWebhook', 'Disable a webhook endpoint', 204, undefined, { params: byId }, human);
+    add('post', '/api/v1/webhooks/{id}/disable', 'disableWebhook', 'Disable a webhook endpoint', 204, undefined, { params: byId, idempotency: 'optional' }, human);
     add('post', '/api/v1/webhooks/{id}/rotate-secret', 'rotateWebhookSecret', 'Replace the webhook signing secret', 200,
       z.object({ secret: z.string() }), { params: byId }, human);
-    add('post', '/api/v1/webhooks/deliveries/{id}/retry', 'retryWebhook', 'Retry a failed webhook delivery', 204, undefined, { params: byId }, human);
+    add('post', '/api/v1/webhooks/deliveries/{id}/retry', 'retryWebhook', 'Retry a failed webhook delivery', 204, undefined, { params: byId, idempotency: 'optional' }, human);
   }
 }

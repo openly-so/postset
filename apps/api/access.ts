@@ -1,3 +1,6 @@
+import { fingerprintRequest, type Idempotency } from '../../packages/application/idempotency.ts';
+import { idempotencyKey } from '../../packages/contracts/idempotency.ts';
+import type { Vault } from '../../packages/auth/secrets.ts';
 import { OpenAPIHono } from '@hono/zod-openapi';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
@@ -9,8 +12,8 @@ import { beginUpload, completeMedia, getMedia } from '../../packages/application
 import { mediaTransfer } from './media-transfer.ts';
 import { inboxFilters, replyInput } from '../../packages/contracts/inbox.ts';
 import { assignThread, listInbox, readThread, queueReply, resolveThread } from '../../packages/inbox/service.ts';
-import { publicationRange, rescheduleInput, scheduleInput } from '../../packages/contracts/publishing.ts';
-import { adminFor, AppError, listWorkspaces, type Human } from '../../packages/application/identity.ts';
+import { publicationPageInput, rescheduleInput, scheduleInput } from '../../packages/contracts/publishing.ts';
+import { AppError, listWorkspaces, type Human } from '../../packages/application/identity.ts';
 import { listCredentials, makeCredential, principalForAgentToken, requireScope, revokeCredential } from '../../packages/application/access.ts';
 import { authorizationConsent, authorizationQuery, getOAuthTokens, oauthAuthorize, tokenInput,
   verifyClientDocument, type ClientDocumentReader } from '../../packages/application/oauth.ts';
@@ -109,36 +112,44 @@ export function publicAccessRoutes(
       return { account };
     });
     tool('postset.list_posts', 'Read visible drafts and publications. Filter scheduled times with inclusive from and exclusive to.', {
-      workspaceId: z.uuid().optional(), ...publicationRange.shape,
+      workspaceId: z.uuid().optional(), ...publicationPageInput.shape,
     }, async args => {
-      const [drafts, posts] = await Promise.all([listDrafts(db, agent), publicationList(db, agent, args.workspaceId, args)]);
-      return { drafts: args.workspaceId ? drafts.filter(draft => draft.workspaceId === args.workspaceId) : drafts, posts };
+      const [drafts, page] = await Promise.all([listDrafts(db, agent), publicationList(db, agent, services.vault, args.workspaceId, args)]);
+      return { drafts: args.workspaceId ? drafts.filter(draft => draft.workspaceId === args.workspaceId) : drafts, ...page };
     });
+    const optionalKey = idempotencyKey.optional();
+    const mutation = (key: string | undefined, args: unknown) => key ? fingerprintRequest(key, args) : undefined;
     tool('postset.create_draft', 'Save a draft in a granted workspace', {
-      ...draftCreate.shape, idempotencyKey: z.string().regex(/^[!-~]{1,128}$/).optional(),
-    }, ({ idempotencyKey, ...args }) => createDraft(db, agent, args, idempotencyKey));
+      ...draftCreate.shape, idempotencyKey,
+    }, async ({ idempotencyKey: key, ...args }) => createDraft(db, agent, args, await fingerprintRequest(key, args)));
     tool('postset.update_draft', 'Update an existing draft using its current revision', {
-      postId: z.uuid(), ...draftUpdate.shape,
-    }, ({ postId, ...args }) => updateDraft(db, agent, postId, args));
+      postId: z.uuid(), ...draftUpdate.shape, idempotencyKey: optionalKey,
+    }, async ({ postId, idempotencyKey: key, ...args }) => updateDraft(db, agent, postId, args, await mutation(key, args)));
     tool('postset.schedule_post', 'Schedule a draft or send it for the required approval', {
-      postId: z.uuid(), ...scheduleInput.shape,
-    }, async ({ postId, ...args }) => {
+      postId: z.uuid(), ...scheduleInput.shape, idempotencyKey,
+    }, async ({ postId, idempotencyKey: key, ...args }) => {
       if (!await canPublish(agent)) throw new AppError(409, 'Publishing is unavailable for this organization.');
-      return schedulePost(db, agent, postId, args, services);
+      return schedulePost(db, agent, postId, args, services, await fingerprintRequest(key, args));
     });
-    tool('postset.cancel_post', 'Cancel the remaining scheduled destinations of an accessible post', { postId: z.uuid() },
-      args => cancelScheduledPost(db, agent, args.postId));
-    tool('postset.reschedule_post', 'Change the scheduled time of an accessible post', { postId: z.uuid(), ...rescheduleInput.shape },
-      args => reschedulePost(db, agent, args.postId, args.local));
+    tool('postset.cancel_post', 'Cancel the remaining scheduled destinations of an accessible post', {
+      postId: z.uuid(), idempotencyKey: optionalKey,
+    }, async ({ postId, idempotencyKey: key }) => cancelScheduledPost(db, agent, postId, await mutation(key, {})));
+    tool('postset.reschedule_post', 'Change the scheduled time of an accessible post', {
+      postId: z.uuid(), ...rescheduleInput.shape, idempotencyKey: optionalKey,
+    }, async ({ postId, idempotencyKey: key, ...args }) => reschedulePost(db, agent, postId, args.local, await mutation(key, args)));
     if (storage) {
-      tool('postset.create_media_upload', 'Create an intent and temporary authorization for a media upload', mediaIntent.shape, async args => {
+      tool('postset.create_media_upload', 'Create an intent and temporary authorization for a media upload', {
+        ...mediaIntent.shape, idempotencyKey,
+      }, async ({ idempotencyKey: key, ...args }) => {
         requireScope(agent, 'media:write');
-        const asset = await beginUpload(db, agent, args);
-        return mediaTransfer(services.vault, agent, appUrl, asset.id, 'write');
+        return beginUpload(db, agent, args, await fingerprintRequest(key, args),
+          id => mediaTransfer(services.vault, agent, appUrl, id, 'write'), services.vault);
       });
-      tool('postset.complete_media_upload', 'Confirm that uploaded media is ready for use in a draft', { mediaId: z.uuid() }, async args => {
+      tool('postset.complete_media_upload', 'Confirm that uploaded media is ready for use in a draft', {
+        mediaId: z.uuid(), idempotencyKey: optionalKey,
+      }, async ({ mediaId, idempotencyKey: key }) => {
         requireScope(agent, 'media:write');
-        return completeMedia(db, agent, args.mediaId);
+        return completeMedia(db, agent, mediaId, await mutation(key, {}));
       });
       tool('postset.get_media_link', 'Get a short-lived URL and authorization for an accessible media asset', { mediaId: z.uuid() }, async args => {
         requireScope(agent, 'media:read');
@@ -151,12 +162,21 @@ export function publicAccessRoutes(
       args => listInbox(db, agent, args, mode));
     tool('postset.read_inbox_thread', 'Read visible messages in one Inbox conversation',
       { threadId: z.uuid() }, args => readThread(db, agent, args.threadId, mode, services.config.policy));
-    tool('postset.reply_to_inbox_thread', 'Queue a reply to an incoming Inbox message',
-      { threadId: z.uuid(), ...replyInput.shape }, ({ threadId, ...args }) => queueReply(db, agent, threadId, args, mode, services));
-    tool('postset.assign_inbox_thread', 'Assign a conversation to a workspace member', { threadId: z.uuid(), userId: z.string().max(200).nullable() },
-      async ({ threadId, userId }) => { await assignThread(db, agent, threadId, userId, mode); return { assigned: true }; });
-    tool('postset.resolve_inbox_thread', 'Mark a conversation done or reopen it', { threadId: z.uuid(), resolved: z.boolean() },
-      async ({ threadId, resolved }) => { await resolveThread(db, agent, threadId, resolved, mode); return { resolved }; });
+    tool('postset.reply_to_inbox_thread', 'Queue a reply to an incoming Inbox message', {
+      threadId: z.uuid(), ...replyInput.shape, idempotencyKey,
+    }, async ({ threadId, idempotencyKey: key, ...args }) => queueReply(db, agent, threadId, args, mode, services, await fingerprintRequest(key, args)));
+    tool('postset.assign_inbox_thread', 'Assign a conversation to a workspace member', {
+      threadId: z.uuid(), userId: z.string().max(200).nullable(), idempotencyKey: optionalKey,
+    }, async ({ threadId, userId, idempotencyKey: key }) => {
+      await assignThread(db, agent, threadId, userId, mode, await mutation(key, { userId }));
+      return { assigned: true };
+    });
+    tool('postset.resolve_inbox_thread', 'Mark a conversation done or reopen it', {
+      threadId: z.uuid(), resolved: z.boolean(), idempotencyKey: optionalKey,
+    }, async ({ threadId, resolved, idempotencyKey: key }) => {
+      await resolveThread(db, agent, threadId, resolved, mode, await mutation(key, { resolved }));
+      return { resolved };
+    });
     await mcp.connect(transport);
     try { return await transport.handleRequest(context.req.raw); }
     finally { await mcp.close(); }
@@ -167,12 +187,12 @@ export function publicAccessRoutes(
 export function accessManager(db: Database, human: Human, readDocument?: ClientDocumentReader) {
   return {
     list: () => listCredentials(db, human),
-    async create(input: z.infer<typeof createAccessInput>) {
-      if (input.kind === 'agent' && input.clientId) {
-        await adminFor(db, human);
-        await verifyClientDocument(input.clientId, input.redirectUri, readDocument);
-      }
-      return makeCredential(db, human, input);
+    create(input: z.infer<typeof createAccessInput>, idempotency: Idempotency | undefined, vault: Vault) {
+      const clientId = input.kind === 'agent' ? input.clientId : undefined;
+      const verify = input.kind === 'agent' && clientId
+        ? () => verifyClientDocument(clientId, input.redirectUri, readDocument)
+        : undefined;
+      return makeCredential(db, human, input, idempotency ? { request: idempotency, vault } : undefined, verify);
     },
     revoke: (id: string) => revokeCredential(db, human, id),
     requestConsent: (input: z.infer<typeof authorizationQuery>, resource: string) => authorizationConsent(db, human, input, resource, readDocument),

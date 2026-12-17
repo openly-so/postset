@@ -156,7 +156,7 @@ test('workspace approval, OAuth PKCE, durable queue retry, cancellation and unce
     await recoverPublishing(connection.db);
     await deliverPublication(connection.db, crash.id, runtime);
     assert.equal(times.get('first'), 1);
-    assert.equal((await publicationList(connection.db, owner)).find(post => post.id === crashed.id)?.status, 'outcome_unknown');
+    assert.equal((await publicationList(connection.db, owner, vault)).posts.find(post => post.id === crashed.id)?.status, 'outcome_unknown');
 
     const late = await createDraft(connection.db, owner, { workspaceId: workspace.id, body: 'Cancel while preparing', mediaIds: [] });
     await schedulePost(connection.db, owner, late.id, { revision: 1, when: immediate, destinations: [destinations[0]] }, service);

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import postgres from 'postgres';
 import { makeApp } from '../apps/api/app.ts';
@@ -10,7 +10,7 @@ import { issueMaintenanceToken } from '../packages/application/identity.ts';
 import { createVault, randomToken, tokenHash } from '../packages/auth/secrets.ts';
 import { loadConfig } from '../packages/config/index.ts';
 import { connect } from '../packages/database/index.ts';
-import { organizationMemberships, posts, postTargets, socialAccounts, workspaceMemberships, workspaces } from '../packages/database/schema.ts';
+import { idempotencyRequests, organizationMemberships, posts, postTargets, scheduledJobs, socialAccounts, workspaceMemberships, workspaces } from '../packages/database/schema.ts';
 import type { Storage } from '../packages/storage/index.ts';
 
 const fixtureUrl = process.env.POSTSET_TEST_DATABASE_URL;
@@ -36,11 +36,16 @@ test('external MCP client uses scoped OAuth with PKCE and immediate revocation',
   const external = new Client({ name: 'postset-e2e', version: '1.0.0' });
   try {
     await migrate(connection.db, { migrationsFolder: 'packages/database/migrations' });
-    const config = loadConfig({ APP_URL: origin, AUTH_SECRET: randomToken(), DATABASE_URL: url.href }, 'node');
+    const config = loadConfig({
+      APP_URL: origin, AUTH_SECRET: randomToken(), DATABASE_URL: url.href, X_CLIENT_ID: 'fixture', X_CLIENT_SECRET: randomToken(),
+    }, 'node');
     const app = makeApp(connection.db, config, await createVault(randomToken()), storage);
-    const call = (path: string, value?: unknown, cookie?: string, key?: string) => {
+    const call = (path: string, value?: unknown, cookie?: string, key?: string, idempotencyKey: string | null = crypto.randomUUID()) => {
       const headers = new Headers();
-      if (value !== undefined) headers.set('content-type', 'application/json');
+      if (value !== undefined) {
+        headers.set('content-type', 'application/json');
+        if (idempotencyKey !== null) headers.set('Idempotency-Key', idempotencyKey);
+      }
       if (cookie) { headers.set('cookie', cookie); headers.set('origin', origin); }
       if (key) headers.set('authorization', 'Bearer ' + key);
       return app.request(origin + path, { method: value === undefined ? 'GET' : 'POST',
@@ -62,16 +67,34 @@ test('external MCP client uses scoped OAuth with PKCE and immediate revocation',
       workspaceId: workspace.id, role: 'editor', accountScope: null, canSelfApprove: false,
     }] };
 
-    const keyResponse = await call('/api/v1/access', { ...grant, kind: 'api_key' }, cookie);
+    const issueKey = () => call('/api/v1/access', { ...grant, kind: 'api_key' }, cookie, undefined, 'issue-key');
+    const keyResponse = await issueKey();
     assert.equal(keyResponse.status, 201);
     const { key: apiKey, id: keyId } = await keyResponse.json();
     assert.ok(apiKey.startsWith('psk_'));
+    const repeatedKey = await issueKey();
+    assert.equal(repeatedKey.status, 201);
+    assert.ok((await repeatedKey.json()).key === apiKey);
+    const [storedKey] = await connection.db.select({ response: idempotencyRequests.response })
+      .from(idempotencyRequests).where(eq(idempotencyRequests.key, 'issue-key'));
+    assert.ok(typeof (storedKey.response as { sealed?: unknown }).sealed === 'string');
+    assert.ok(!JSON.stringify(storedKey).includes(apiKey));
     const externalWorkspaces = await call('/api/v1/workspaces', undefined, undefined, apiKey);
     assert.equal(externalWorkspaces.status, 200);
     assert.deepEqual((await externalWorkspaces.json()).workspaces.map((item: { id: string }) => item.id), [workspace.id]);
     assert.equal((await call('/api/v1/workspaces', { name: 'No', timezone: 'UTC' }, undefined, apiKey)).status, 403);
     assert.equal((await call('/api/v1/drafts', { workspaceId: hidden.id, body: 'No', mediaIds: [] }, undefined, apiKey)).status, 404);
-    assert.equal((await call('/api/v1/drafts', { workspaceId: workspace.id, body: 'REST draft', mediaIds: [] }, undefined, apiKey)).status, 201);
+    const restDraft = (body: string, key: string | null = 'rest-draft') => call('/api/v1/drafts',
+      { workspaceId: workspace.id, body, mediaIds: [] }, undefined, apiKey, key);
+    assert.equal((await restDraft('REST draft', null)).status, 400);
+    const restCopies = await Promise.all([restDraft('REST draft'), restDraft('REST draft')]);
+    assert.deepEqual(restCopies.map(copy => copy.status), [201, 201]);
+    const [firstRest, secondRest] = await Promise.all(restCopies.map(copy => copy.text()));
+    assert.equal(firstRest, secondRest);
+    const restConflict = await restDraft('Changed REST draft');
+    assert.equal(restConflict.status, 409);
+    assert.equal((await restConflict.json()).error.code, 'idempotency_key_conflict');
+    assert.equal((await connection.db.select().from(posts).where(eq(posts.body, 'REST draft'))).length, 1);
     const challenge = await call('/mcp', undefined, undefined, apiKey);
     assert.equal(challenge.status, 401);
     assert.match(challenge.headers.get('www-authenticate') ?? '', /oauth-protected-resource\/mcp/);
@@ -123,14 +146,28 @@ test('external MCP client uses scoped OAuth with PKCE and immediate revocation',
     });
     await external.connect(transport);
     assert.ok((await external.listTools()).tools.some(tool => tool.name === 'postset.create_draft'));
-    const result = await external.callTool({ name: 'postset.create_draft', arguments: { workspaceId: workspace.id, body: 'MCP test draft' } });
-    assert.equal(result.isError, undefined);
-    const denied = await external.callTool({ name: 'postset.create_draft', arguments: { workspaceId: hidden.id, body: 'MCP denied' } });
+    const mcpDraft = (body: string, workspaceId = workspace.id) => external.callTool({
+      name: 'postset.create_draft', arguments: { workspaceId, body, idempotencyKey: 'mcp-draft' },
+    });
+    const mcpCopies = await Promise.all([mcpDraft('MCP test draft'), mcpDraft('MCP test draft')]);
+    assert.equal(mcpCopies[0].isError, undefined);
+    assert.deepEqual(mcpCopies[0].content, mcpCopies[1].content);
+    const resultBody = (result: Awaited<ReturnType<Client['callTool']>>) => {
+      const block = Array.isArray(result.content) ? result.content[0] : undefined;
+      assert.ok(block?.type === 'text' && typeof block.text === 'string');
+      return JSON.parse(block.text);
+    };
+    const mcpConflict = await mcpDraft('Changed MCP draft');
+    assert.equal(mcpConflict.isError, true);
+    assert.equal(resultBody(mcpConflict).error, 'idempotency_key_conflict');
+    assert.equal((await connection.db.select().from(posts).where(eq(posts.body, 'MCP test draft'))).length, 1);
+    const denied = await mcpDraft('MCP denied', hidden.id);
     assert.equal(denied.isError, true);
+
     const bytes = new Uint8Array([255, 216, 255, 217]);
     const sha256 = Buffer.from(await crypto.subtle.digest('SHA-256', bytes)).toString('hex');
     const upload = await external.callTool({ name: 'postset.create_media_upload', arguments: {
-      workspaceId: workspace.id, filename: 'fixture.jpg', mimeType: 'image/jpeg', size: bytes.byteLength, sha256,
+      workspaceId: workspace.id, idempotencyKey: 'media-upload', filename: 'fixture.jpg', mimeType: 'image/jpeg', size: bytes.byteLength, sha256,
     } });
     const transfer = JSON.parse((upload.content as { text: string }[])[0].text) as { id: string; url: string; authorization: string };
     const uploaded = await app.request(transfer.url, { method: 'PUT', headers: { authorization: transfer.authorization }, body: bytes });
@@ -144,7 +181,7 @@ test('external MCP client uses scoped OAuth with PKCE and immediate revocation',
     assert.equal(media.status, 200);
     assert.deepEqual(new Uint8Array(await media.arrayBuffer()), bytes);
 
-    await t.test('REST and MCP list recent publications and filter before the 500 post limit', async () => {
+    await t.test('REST and MCP traverse 503 visible publications with stable cursor ties and date filters', async () => {
       const { db } = connection;
       const [space] = await db.select().from(workspaces).where(eq(workspaces.id, workspace.id));
       const scope = { workspaceId: space.id, organizationId: space.organizationId };
@@ -153,23 +190,102 @@ test('external MCP client uses scoped OAuth with PKCE and immediate revocation',
       }).returning();
       const rows = Array.from({ length: 503 }, (_, index) => ({
         ...scope, createdBy: space.createdBy, body: String(index), status: 'scheduled' as const,
-        scheduledAt: new Date(Date.UTC(2030, 0, 1, 0, index)),
+        scheduledAt: new Date(Date.UTC(2030, 0, 1, 0, Math.min(index, 50))),
       }));
       const scheduled = await db.insert(posts).values(rows).returning();
       await db.insert(postTargets).values(scheduled.map(post => ({
         ...scope, postId: post.id, accountId: account.id, accountGeneration: account.generation, body: post.body, status: 'scheduled' as const,
       })));
+      // Preserve the timestamp precision PostgreSQL uses for sorting, even within one JS millisecond.
+      await db.update(posts).set({ scheduledAt: sql`${posts.scheduledAt} + interval '1 microsecond'` }).where(eq(posts.id, scheduled[502].id));
+      const [invisible] = await db.insert(posts).values({ ...rows[502], body: 'no visible target' }).returning();
       const path = '/api/v1/publications?workspace=' + workspace.id;
-      const recent = await (await call(path, undefined, undefined, apiKey)).json();
-      assert.equal(recent.posts.length, 500);
-      assert.equal(recent.posts[0].body, '502');
+      const restPage = async (filters: Record<string, string> = {}) => {
+        const response = await call(path + '&' + new URLSearchParams(filters), undefined, undefined, apiKey);
+        assert.equal(response.status, 200);
+        return response.json();
+      };
+      const mcpPage = async (filters: Record<string, string | number>) => {
+        const result = await external.callTool({ name: 'postset.list_posts', arguments: { workspaceId: workspace.id, ...filters } });
+        assert.equal(result.isError, undefined);
+        return resultBody(result);
+      };
+      type Page = { posts: { id: string; body: string }[]; pagination: { has_more: boolean; next_cursor: string | null } };
+      async function walk(getPage: (cursor?: string) => Promise<Page>) {
+        const ids: string[] = [];
+        let cursor: string | undefined;
+        for (let i = 0; i < 10; i++) {
+          const page = await getPage(cursor);
+          assert.equal(page.pagination.has_more, page.pagination.next_cursor !== null);
+          ids.push(...page.posts.map(post => post.id));
+          if (!page.pagination.next_cursor) return ids;
+          cursor = page.pagination.next_cursor;
+        }
+        assert.fail('Pagination did not reach the last page');
+      }
+      const dateWindow = { from: '2030-01-01T00:00:00Z', to: '2030-01-02T00:00:00Z' };
+      const recent: Page = await restPage();
+      assert.equal(recent.posts.length, 50);
+      assert.equal(recent.posts[0].id, scheduled[502].id);
+      // A one-item page puts the sub-millisecond row directly at the cursor boundary.
+      const first: Page = await restPage({ ...dateWindow, limit: '1' });
+      assert.equal(first.posts[0].id, scheduled[502].id);
+      const traversed = await walk(cursor => restPage({ ...dateWindow, limit: cursor ? '100' : '1', ...(cursor ? { cursor } : {}) }));
+      const byMcp = await walk(cursor => mcpPage({ ...dateWindow, limit: cursor ? 100 : 1, ...(cursor ? { cursor } : {}) }));
+      assert.deepEqual(byMcp, traversed);
+      const expected = await db.select({ id: posts.id }).from(posts)
+        .where(and(eq(posts.workspaceId, space.id), sql`${posts.id} <> ${invisible.id} and ${posts.scheduledAt} is not null`))
+        .orderBy(sql`${posts.scheduledAt} desc, ${posts.id} desc`);
+      assert.equal(expected.length, 503);
+      assert.deepEqual(traversed, expected.map(post => post.id));
       const range = { from: '2030-01-01T00:01:00Z', to: '2030-01-01T00:03:00Z' };
-      const page = await (await call(path + '&' + new URLSearchParams(range), undefined, undefined, apiKey)).json();
-      const bodies = (page: { posts: { body: string }[] }) => page.posts.map(post => post.body);
-      assert.deepEqual(bodies(page), ['2', '1']);
-      const listed = await external.callTool({ name: 'postset.list_posts', arguments: { workspaceId: workspace.id, ...range } });
-      assert.deepEqual(bodies(JSON.parse((listed.content as { text: string }[])[0].text)), ['2', '1']);
-      assert.equal((await call(path + '&from=invalid', undefined, undefined, apiKey)).status, 400);
+      const bodies = (page: Page) => page.posts.map(post => post.body);
+      assert.deepEqual(bodies(await restPage(range)), ['2', '1']);
+      assert.deepEqual(bodies(await mcpPage(range)), ['2', '1']);
+      for (const filters of ['from=invalid', 'limit=101', 'cursor=invalid', 'cursor=' + first.pagination.next_cursor]) {
+        assert.equal((await call(path + '&' + filters, undefined, undefined, apiKey)).status, 400);
+      }
+      const wrongContext = await external.callTool({ name: 'postset.list_posts',
+        arguments: { workspaceId: workspace.id, ...range, cursor: first.pagination.next_cursor } });
+      assert.equal(resultBody(wrongContext).error, 'invalid_cursor');
+    });
+
+    await t.test('REST and MCP scheduling replay after the draft revision advances', async () => {
+      const { db } = connection;
+      const [space] = await db.select().from(workspaces).where(eq(workspaces.id, workspace.id));
+      const scope = { workspaceId: space.id, organizationId: space.organizationId };
+      await db.update(workspaces).set({ requiresApproval: false }).where(eq(workspaces.id, space.id));
+      const [account] = await db.insert(socialAccounts).values({
+        ...scope, provider: 'x', label: 'Scheduling', externalId: 'schedule', status: 'connected', scopes: ['tweet.write', 'offline.access'], credentials: 'unused-fixture',
+      }).returning();
+      const restPostId = JSON.parse(firstRest).draft.id;
+      const mcpPostId = resultBody(mcpCopies[0]).id;
+      const input = {
+        revision: 1, when: { type: 'scheduled', local: '2097-01-01T10:00' },
+        destinations: [{ accountId: account.id }],
+      };
+      const rest = (revision: number) => call('/api/v1/publications/' + restPostId + '/schedule',
+        { ...input, revision }, undefined, apiKey, 'schedule');
+      const [restFirst, restReplay] = await Promise.all([rest(1), rest(1)]);
+      assert.equal(restFirst.status, 202);
+      assert.equal(restReplay.status, 202);
+      assert.equal(await restFirst.text(), await restReplay.text());
+      const conflict = await rest(2);
+      assert.equal(conflict.status, 409);
+      assert.equal((await conflict.json()).error.code, 'idempotency_key_conflict');
+
+      const mcp = (revision: number) => external.callTool({ name: 'postset.schedule_post',
+        arguments: { ...input, revision, postId: mcpPostId, idempotencyKey: 'schedule' } });
+      const [mcpFirst, mcpReplay] = await Promise.all([mcp(1), mcp(1)]);
+      assert.equal(mcpFirst.isError, undefined);
+      assert.deepEqual(mcpFirst.content, mcpReplay.content);
+      assert.equal(resultBody(await mcp(2)).error, 'idempotency_key_conflict');
+
+      for (const id of [restPostId, mcpPostId]) {
+        const targets = await db.select().from(postTargets).where(eq(postTargets.postId, id));
+        assert.equal(targets.length, 1);
+        assert.equal((await db.select().from(scheduledJobs).where(eq(scheduledJobs.targetId, targets[0].id))).length, 1);
+      }
     });
 
     await t.test('Editor credentials only manage their own submissions, even with the same Admin creator', async () => {

@@ -1,3 +1,5 @@
+import { restIdempotency } from './idempotency.ts';
+import { idempotencyKey } from '../../packages/contracts/idempotency.ts';
 import { latestPushed, listNotifications, markRead, readInput, removePushSubscriptions, savePushSubscription, subscriptionInput } from '../../packages/application/notifications.ts';
 import { createRoute, OpenAPIHono, z as openApiSchema } from '@hono/zod-openapi';
 import { and, desc, eq, gt, ne, sql } from 'drizzle-orm';
@@ -8,7 +10,7 @@ import { inboxRoutes } from './inbox.ts';
 import { securityRoutes } from './security.ts';
 import { blueskyConnectionRoutes, blueskyDiscovery } from './bluesky.ts';
 import { blueskyProvider } from '../../packages/social/bluesky.ts';
-import { describePublicApi, scopedSecurity } from './openapi.ts';
+import { describePublicApi, idempotencyConflict, scopedSecurity } from './openapi.ts';
 import { mediaResponse, mediaTransferRoutes } from './media-transfer.ts';
 import { readProviderMedia } from '../../packages/media/provider-link.ts';
 import { incomingSocial } from './incoming-social.ts';
@@ -206,7 +208,7 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
   });
   app.get('/api/v1/access', async context => context.json({ credentials: await accessManager(db, context.get('human')).list() }));
   app.post('/api/v1/access', async context => context.json(
-    await accessManager(db, context.get('human'), egress?.readDocument).create(await input(context, createAccessInput)), 201,
+    await accessManager(db, context.get('human'), egress?.readDocument).create(await input(context, createAccessInput), await restIdempotency(context, true), vault), 201,
   ));
   app.post('/api/v1/access/:id/revoke', async context => {
     const credential = id.safeParse(context.req.param('id'));
@@ -333,22 +335,22 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
     method: 'post', path: '/api/v1/drafts',
     security: scopedSecurity,
     request: {
-      headers: openApiSchema.object({ 'Idempotency-Key': openApiSchema.string().regex(/^[!-~]{1,128}$/).optional() }),
+      headers: openApiSchema.object({ 'Idempotency-Key': idempotencyKey }),
       body: { required: true, content: { 'application/json': { schema: draftCreate } } },
     },
-    responses: { 201: { description: 'Draft created', content: { 'application/json': { schema: openApiSchema.object({ draft }) } } } },
+    responses: { 201: { description: 'Draft created', content: { 'application/json': { schema: openApiSchema.object({ draft }) } } }, 409: idempotencyConflict },
   }), async context => {
-    const row = await createDraft(db, context.get('human'), context.req.valid('json'), context.req.valid('header')['Idempotency-Key']);
+    const row = await createDraft(db, context.get('human'), context.req.valid('json'), await restIdempotency(context, true));
     return context.json({ draft: row }, 201);
   });
   app.openapi(createRoute({
     method: 'post', path: '/api/v1/drafts/{id}',
     security: scopedSecurity,
-    request: { params: openApiSchema.object({ id }), body: { required: true, content: { 'application/json': { schema: draftUpdate } } } },
-    responses: { 200: { description: 'Draft updated', content: { 'application/json': { schema: openApiSchema.object({ draft }) } } } },
+    request: { params: openApiSchema.object({ id }), headers: openApiSchema.object({ 'Idempotency-Key': idempotencyKey.optional() }), body: { required: true, content: { 'application/json': { schema: draftUpdate } } } },
+    responses: { 200: { description: 'Draft updated', content: { 'application/json': { schema: openApiSchema.object({ draft }) } } }, 409: idempotencyConflict },
   }), async context => {
-    const row = await updateDraft(db, context.get('human'), context.req.valid('param').id, context.req.valid('json'));
-    return context.json({ draft: { ...row, updatedAt: row.updatedAt.toISOString() } }, 200);
+    const row = await updateDraft(db, context.get('human'), context.req.valid('param').id, context.req.valid('json'), await restIdempotency(context));
+    return context.json({ draft: row }, 200);
   });
   app.post('/api/v1/drafts/:id/delete', async context => {
     const draftId = id.safeParse(context.req.param('id'));
@@ -359,7 +361,7 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
   if (storage) {
     app.post('/api/v1/media/intents', async context => {
       requireScope(context.get('human'), 'media:write');
-      const item = await beginUpload(db, context.get('human'), await input(context, mediaIntent));
+      const item = await beginUpload(db, context.get('human'), await input(context, mediaIntent), await restIdempotency(context, true));
       return context.json({ id: item.id, uploadUrl: `/api/v1/media/${item.id}/content` }, 201);
     });
     app.put('/api/v1/media/:id/content', async context => {
@@ -373,7 +375,7 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
       requireScope(context.get('human'), 'media:write');
       const asset = id.safeParse(context.req.param('id'));
       if (!asset.success) throw new AppError(404, 'Media not found');
-      return context.json(await completeMedia(db, context.get('human'), asset.data));
+      return context.json(await completeMedia(db, context.get('human'), asset.data, await restIdempotency(context)));
     });
     app.get('/api/v1/media/:id/content', async context => {
       requireScope(context.get('human'), 'media:read');

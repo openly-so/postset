@@ -1,10 +1,11 @@
+import { restIdempotency } from './idempotency.ts';
 import type { OpenAPIHono } from '@hono/zod-openapi';
 import { z } from 'zod';
 import type { Context } from 'hono';
 import type { Database } from '../../packages/database/index.ts';
 import { AppError, type Human } from '../../packages/application/identity.ts';
 import { beginConnection, connectDiscovered, disconnectAccount, finishConnection, listAccounts, listDiscovered, videoCreator, type SocialServices } from '../../packages/application/social.ts';
-import { approvalInput, publicationRange, reconcileInput, rescheduleInput, scheduleInput, socialProviderInput } from '../../packages/contracts/publishing.ts';
+import { approvalInput, publicationQuery, reconcileInput, rescheduleInput, scheduleInput, socialProviderInput } from '../../packages/contracts/publishing.ts';
 import { cancelScheduledPost, publicationList, reconcileTarget, reschedulePost, retryTarget, reviewPost, schedulePost } from '../../packages/publishing/schedule.ts';
 
 function validId(value: unknown) {
@@ -61,35 +62,34 @@ export function publicationRoutes(
     await videoCreator(db, context.get('human'), validId(context.req.param('id')), validId(context.req.param('accountId')), services),
   ));
   app.get('/api/v1/publications', async context => {
-    const workspace = context.req.query('workspace');
-    const range = publicationRange.safeParse(context.req.query());
-    if (!range.success) throw new AppError(400, 'Use ISO timestamps with a timezone for from and to.');
-    return context.json({ posts: await publicationList(db, context.get('human'), workspace ? validId(workspace) : undefined, range.data) });
+    const range = publicationQuery.safeParse(context.req.query());
+    if (!range.success) throw new AppError(400, 'Invalid publication filters or page size.', 'invalid_input');
+    return context.json(await publicationList(db, context.get('human'), services.vault, range.data.workspace, range.data));
   });
   app.post('/api/v1/publications/:id/schedule', async context => {
     const human = context.get('human');
     if (!await enabled(human)) throw new AppError(409, 'Publishing is unavailable for this organization.', 'publishing_disabled');
-    const post = await schedulePost(db, human, validId(context.req.param('id')), await input(context, scheduleInput), services);
+    const post = await schedulePost(db, human, validId(context.req.param('id')), await input(context, scheduleInput), services, await restIdempotency(context, true));
     return context.json({ post }, 202);
   });
   app.post('/api/v1/publications/:id/review', async context => {
     const human = context.get('human');
     const decision = await input(context, approvalInput);
     if (decision.decision === 'approve' && !await enabled(human)) throw new AppError(409, 'Publishing is unavailable for this organization.');
-    return context.json({ post: await reviewPost(db, human, validId(context.req.param('id')), decision) });
+    return context.json({ post: await reviewPost(db, human, validId(context.req.param('id')), decision, await restIdempotency(context)) });
   });
   app.post('/api/v1/publications/:id/cancel', async context => {
-    return context.json({ post: await cancelScheduledPost(db, context.get('human'), validId(context.req.param('id'))) });
+    return context.json({ post: await cancelScheduledPost(db, context.get('human'), validId(context.req.param('id')), await restIdempotency(context)) });
   });
   app.post('/api/v1/publications/:id/reschedule', async context => {
     const { local } = await input(context, rescheduleInput);
-    return context.json({ post: await reschedulePost(db, context.get('human'), validId(context.req.param('id')), local) });
+    return context.json({ post: await reschedulePost(db, context.get('human'), validId(context.req.param('id')), local, await restIdempotency(context)) });
   });
   app.post('/api/v1/publications/:id/targets/:targetId/retry', async context => {
     const human = context.get('human');
     if (!await enabled(human)) throw new AppError(409, 'Publishing is unavailable for this organization.');
     return context.json({
-      post: await retryTarget(db, human, validId(context.req.param('id')), validId(context.req.param('targetId')), services),
+      post: await retryTarget(db, human, validId(context.req.param('id')), validId(context.req.param('targetId')), services, await restIdempotency(context, true)),
     }, 202);
   });
   app.post('/api/v1/publications/:id/targets/:targetId/reconcile', async context => context.json({

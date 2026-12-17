@@ -1,10 +1,11 @@
+import { writeOnce, type Idempotency } from './idempotency.ts';
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
 import { publishEvent } from '../publishing/state.ts';
 import { requireScope } from './access.ts';
 import { tokenHash } from '../auth/secrets.ts';
-import { auditLogs, idempotencyRequests, mediaAssets, postApprovals, postMedia, posts, users } from '../database/schema.ts';
+import { auditLogs, mediaAssets, postApprovals, postMedia, posts, users } from '../database/schema.ts';
 import type { draftCreate, draftUpdate } from '../contracts/posts.ts';
 import { AppError, listWorkspaces, mutableWorkspace, type Human } from './identity.ts';
 import { checkCampaign } from './campaigns.ts';
@@ -58,65 +59,54 @@ export async function listDrafts(db: Database, human: Human) {
   return visible.map(draft => ({ ...draft, media: media.get(draft.id) ?? [], review: reviews.find(review => review.postId === draft.id) ?? null }));
 }
 
-export async function createDraft(db: Database, human: Human, input: z.infer<typeof draftCreate>, key?: string) {
+export async function createDraft(db: Database, human: Human, input: z.infer<typeof draftCreate>, idempotency?: Idempotency) {
   requireScope(human, 'posts:write');
-  const operation = 'draft.create';
-  const fingerprint = key ? await tokenHash(JSON.stringify(input)) : undefined;
   return db.transaction(async tx => {
     const workspace = await mutableWorkspace(tx, human, input.workspaceId, 'compose');
-    const scope = { organizationId: workspace.organizationId, userId: human.id, operation: human.delegation ? `${operation}:${human.delegation.id}` : operation };
-    const idempotency = key ? and(
-      eq(idempotencyRequests.organizationId, scope.organizationId), eq(idempotencyRequests.userId, scope.userId),
-      eq(idempotencyRequests.operation, scope.operation), eq(idempotencyRequests.key, key),
-    ) : undefined;
-    if (key && fingerprint) {
-      const [claim] = await tx.insert(idempotencyRequests).values({ ...scope, key, fingerprint })
-        .onConflictDoNothing().returning({ key: idempotencyRequests.key });
-      if (!claim) {
-        const [prior] = await tx.select().from(idempotencyRequests).where(idempotency);
-        if (!prior || prior.fingerprint !== fingerprint) throw new AppError(409, 'This idempotency key was already used with a different request', 'idempotency_conflict');
-        if (!prior.response) throw new AppError(409, 'This request is already in progress', 'idempotency_conflict');
-        return prior.response;
-      }
-    }
-    const [post] = await tx.insert(posts).values({
-      body: input.body, workspaceId: input.workspaceId, organizationId: workspace.organizationId, createdBy: human.id,
-      campaignId: await checkCampaign(tx, workspace.id, input.campaignId), plannedAt: input.plannedAt ? new Date(input.plannedAt) : null,
-    }).returning(columns);
-    if (human.delegation) await tx.insert(auditLogs).values({
-      organizationId: workspace.organizationId, actorId: human.id, credentialId: human.delegation.id,
-      action: 'draft.created', subjectId: post.id,
-    });
-    await replaceMedia(tx, post.id, workspace.id, workspace.organizationId, input.mediaIds);
-    await publishEvent(tx, { id: post.id, workspaceId: workspace.id, organizationId: workspace.organizationId }, 'post.created');
-    const result = { ...post, updatedAt: post.updatedAt.toISOString(), media: (await attachments(tx, [post.id])).get(post.id) ?? [] };
-    if (idempotency) await tx.update(idempotencyRequests).set({ response: result }).where(idempotency);
-    return result;
+    // Keep the original operation namespace so existing draft retries still resolve.
+    const legacyFingerprint = idempotency ? await tokenHash(JSON.stringify(input)) : undefined;
+    return writeOnce(tx, human, workspace.organizationId, 'draft.create', idempotency, async () => {
+      const [post] = await tx.insert(posts).values({
+        body: input.body, workspaceId: input.workspaceId, organizationId: workspace.organizationId, createdBy: human.id,
+        campaignId: await checkCampaign(tx, workspace.id, input.campaignId), plannedAt: input.plannedAt ? new Date(input.plannedAt) : null,
+      }).returning(columns);
+      if (human.delegation) await tx.insert(auditLogs).values({
+        organizationId: workspace.organizationId, actorId: human.id, credentialId: human.delegation.id,
+        action: 'draft.created', subjectId: post.id,
+      });
+      await replaceMedia(tx, post.id, workspace.id, workspace.organizationId, input.mediaIds);
+      await publishEvent(tx, { id: post.id, workspaceId: workspace.id, organizationId: workspace.organizationId }, 'post.created');
+      const result = { ...post, updatedAt: post.updatedAt.toISOString(), media: (await attachments(tx, [post.id])).get(post.id) ?? [] };
+      return result;
+    }, { legacyFingerprint });
   });
 }
 
-export async function updateDraft(db: Database, human: Human, postId: string, input: z.infer<typeof draftUpdate>) {
+export async function updateDraft(db: Database, human: Human, postId: string, input: z.infer<typeof draftUpdate>, idempotency?: Idempotency) {
   requireScope(human, 'posts:write');
   return db.transaction(async tx => {
-    const [entry] = await tx.select({ workspaceId: posts.workspaceId }).from(posts).where(and(eq(posts.id, postId), eq(posts.status, 'draft')));
-    if (!entry) throw new AppError(404, 'Draft not found');
+    const [entry] = await tx.select({ workspaceId: posts.workspaceId, status: posts.status }).from(posts).where(eq(posts.id, postId));
+    if (!entry || (!idempotency && entry.status !== 'draft')) throw new AppError(404, 'Draft not found');
     const workspace = await mutableWorkspace(tx, human, entry.workspaceId, 'compose');
-    const [post] = await tx.update(posts).set({
-      body: input.body, revision: sql`${posts.revision} + 1`, updatedAt: new Date(),
-      ...(input.campaignId !== undefined ? { campaignId: await checkCampaign(tx, workspace.id, input.campaignId) } : {}),
-      ...(input.plannedAt !== undefined ? { plannedAt: input.plannedAt ? new Date(input.plannedAt) : null } : {}),
-    }).where(and(
-      eq(posts.id, postId), eq(posts.workspaceId, workspace.id), eq(posts.organizationId, workspace.organizationId),
-      eq(posts.status, 'draft'), eq(posts.revision, input.revision),
-    )).returning(columns);
-    if (!post) throw new AppError(409, 'This draft changed. Reopen it before saving.', 'revision_conflict');
-    if (human.delegation) await tx.insert(auditLogs).values({
-      organizationId: workspace.organizationId, actorId: human.id, credentialId: human.delegation.id,
-      action: 'draft.updated', subjectId: post.id,
+    return writeOnce(tx, human, workspace.organizationId, `POST /api/v1/drafts/${postId.toLowerCase()}`, idempotency, async () => {
+      if (entry.status !== 'draft') throw new AppError(404, 'Draft not found');
+      const [post] = await tx.update(posts).set({
+        body: input.body, revision: sql`${posts.revision} + 1`, updatedAt: new Date(),
+        ...(input.campaignId !== undefined ? { campaignId: await checkCampaign(tx, workspace.id, input.campaignId) } : {}),
+        ...(input.plannedAt !== undefined ? { plannedAt: input.plannedAt ? new Date(input.plannedAt) : null } : {}),
+      }).where(and(
+        eq(posts.id, postId), eq(posts.workspaceId, workspace.id), eq(posts.organizationId, workspace.organizationId),
+        eq(posts.status, 'draft'), eq(posts.revision, input.revision),
+      )).returning(columns);
+      if (!post) throw new AppError(409, 'This draft changed. Reopen it before saving.', 'revision_conflict');
+      if (human.delegation) await tx.insert(auditLogs).values({
+        organizationId: workspace.organizationId, actorId: human.id, credentialId: human.delegation.id,
+        action: 'draft.updated', subjectId: post.id,
+      });
+      if (input.mediaIds) await replaceMedia(tx, post.id, workspace.id, workspace.organizationId, input.mediaIds);
+      await publishEvent(tx, { id: post.id, workspaceId: workspace.id, organizationId: workspace.organizationId }, 'post.updated');
+      return { ...post, media: (await attachments(tx, [post.id])).get(post.id) ?? [] };
     });
-    if (input.mediaIds) await replaceMedia(tx, post.id, workspace.id, workspace.organizationId, input.mediaIds);
-    await publishEvent(tx, { id: post.id, workspaceId: workspace.id, organizationId: workspace.organizationId }, 'post.updated');
-    return { ...post, media: (await attachments(tx, [post.id])).get(post.id) ?? [] };
   });
 }
 

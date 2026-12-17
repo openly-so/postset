@@ -74,11 +74,15 @@ For TikTok, verify ownership of the HTTPS origin or the `<APP_URL>/api/provider-
 
 ## API, agents, and webhooks
 
-Health and OpenAPI are available at `/api/v1/health` and `/api/v1/openapi.json`. An organization administrator creates a scoped API key under Settings. Send it as a bearer token. For draft creation, an `Idempotency-Key` can be reused with the same input after a network interruption.
+Health and OpenAPI are available at `/api/v1/health` and `/api/v1/openapi.json`. An organization administrator creates a scoped API key under Settings. Send it as a bearer token.
 
-Remote agents use Streamable HTTP at `<APP_URL>/mcp` and discover OAuth endpoints through `/.well-known/oauth-protected-resource/mcp`. Register the agent's exact callback and choose its workspace roles, accounts, and scopes. Clients may use an HTTPS client metadata document when discovery is enabled. Access tokens expire after 15 minutes. Refresh tokens rotate and revocation also ends grants to queued operations. Agent media tools return temporary transfer authorization separate from the OAuth access token.
+Send a fresh `Idempotency-Key` when you create a draft, schedule or publish a post, retry a failed destination, queue an Inbox reply, start a media upload, register a webhook, or issue a credential. For other writes that accept the header, OpenAPI marks it as optional. Resend the same key with the same JSON when retrying a request. Postset replays the original successful result and returns `409 idempotency_key_conflict` if you change the payload. This implementation keeps replay records for 24 hours and removes expired records through the existing background worker. Temporary authorizations in replayed responses keep their original expiry.
 
-Admins can register outbound webhooks and view delivery history in Settings. Validate `Postset-Signature` against the HMAC-SHA256 of `Postset-Timestamp`, a period, and the original body bytes. Reject stale timestamps and deduplicate using `Postset-Event-Id`. Endpoint secrets appear at creation and rotation.
+Use `limit` (50 by default, up to 100) on `GET /api/v1/publications` or `postset.list_posts`. Keep your workspace and date filters when passing `pagination.next_cursor` back as `cursor`. A null cursor marks the final page. The `from` boundary is inclusive and `to` is exclusive.
+
+Remote agents use Streamable HTTP at `<APP_URL>/mcp` and discover OAuth endpoints through `/.well-known/oauth-protected-resource/mcp`. Register the agent's exact callback and choose its workspace roles, accounts, and scopes. Clients may use an HTTPS client metadata document when discovery is enabled. Access tokens expire after 15 minutes. Refresh tokens rotate and revocation also ends grants to queued operations. Agent media tools return temporary transfer authorization separate from the OAuth access token. Supply `idempotencyKey` in the arguments to draft creation, scheduling, Inbox reply, and upload-intent tools.
+
+Admins can register outbound webhooks and view delivery history in Settings. Validate `Postset-Signature` against the HMAC-SHA256 of `Postset-Timestamp`, a period, and the original body bytes. Reject stale timestamps and deduplicate using `Postset-Event-Id`. Endpoint secrets appear at creation and rotation. An idempotent retry of creation can replay its original response.
 
 ## Develop and verify
 

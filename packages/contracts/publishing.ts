@@ -1,10 +1,19 @@
 import { z } from 'zod';
 import { id } from './identity.ts';
 
-export const publicationRange = z.object({
+export const publicationPageInput = z.object({
+  limit: z.number().int().min(1).max(100).default(50),
+  cursor: z.string().min(1).max(2048).optional(),
   from: z.iso.datetime({ offset: true }).optional(),
   to: z.iso.datetime({ offset: true }).optional(),
 });
+
+export const publicationQuery = publicationPageInput.extend({
+  workspace: id.optional(),
+  limit: z.preprocess(value => typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value, publicationPageInput.shape.limit),
+});
+
+export const pagination = z.object({ next_cursor: z.string().nullable(), has_more: z.boolean() });
 
 export const postStates = [
   'draft', 'pending_approval', 'scheduled', 'publishing', 'published',

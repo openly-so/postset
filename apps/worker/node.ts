@@ -1,3 +1,4 @@
+import { pruneIdempotencyRequests } from '../../packages/application/idempotency.ts';
 import { setTimeout } from 'node:timers/promises';
 import { loadConfig } from '../../packages/config/index.ts';
 import { purgeTrash } from '../../packages/application/workspace-lifecycle.ts';
@@ -45,7 +46,10 @@ try {
       await deliverPush(db, config.push, config.appUrl);
       await deliverNotificationEmails(db, vault, config.appUrl, !!config.smtp);
       await queueWeeklySummaries(db, vault, config.appUrl, !!config.smtp);
-      if (new Date().getUTCMinutes() === 0) await pruneNotifications(db);
+      if (new Date().getUTCMinutes() === 0) {
+        await pruneNotifications(db);
+        await pruneIdempotencyRequests(db);
+      }
     } catch {
       console.error('Postset background worker could not finish this iteration.');
     }
