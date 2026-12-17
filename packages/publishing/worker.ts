@@ -120,8 +120,13 @@ async function finish(tx: DatabaseTransaction, locked: Locked, result: Result, n
 async function finishClaim(db: Database, job: Job, result: Result) {
   await db.transaction(async tx => {
     const locked = await lockedJob(tx, job.id);
-    if (!locked || locked.job.status !== 'running' || locked.job.lease !== job.lease) return;
-    await finish(tx, locked, result, new Date());
+    if (!locked) return;
+    const active = locked.job.status === 'running' && locked.job.lease === job.lease;
+    // Recovery clears the lease. Only the same attempt can settle an unresolved send.
+    const recovered = locked.job.status === 'complete' && locked.target.status === 'outcome_unknown' &&
+      locked.job.attempts === job.attempts && (result.kind === 'published' || result.kind === 'failed');
+    if (!active && !recovered) return;
+    await finish(tx, { ...locked, job: { ...locked.job, lease: job.lease } }, result, new Date());
   });
 }
 
@@ -289,6 +294,7 @@ export async function deliverPublication(db: Database, jobId: string, runtime: R
       return false;
     }
     // From this point recovery must assume the provider may have performed the publish.
+    await tx.update(scheduledJobs).set({ leaseUntil: new Date(Date.now() + leaseMs) }).where(eq(scheduledJobs.id, jobId));
     await tx.update(publishAttempts).set({ status: 'request_sent' }).where(eq(publishAttempts.id, claimed.lease));
     return true;
   });

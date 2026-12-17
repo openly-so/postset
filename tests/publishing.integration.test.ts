@@ -30,7 +30,7 @@ test('workspace time rejects both a DST gap and an ambiguous local time', () => 
   assert.equal(scheduledInstant('2026-11-07T08:30', 'Europe/Berlin').toISOString(), '2026-11-07T07:30:00.000Z');
 });
 
-test('workspace approval, OAuth PKCE, durable queue retry, cancellation and uncertain outcomes', { skip: !fixtureUrl }, async () => {
+test('workspace approval, OAuth PKCE, durable queue retry, cancellation and uncertain outcomes', { skip: !fixtureUrl }, async t => {
   const name = `postset_publish_${crypto.randomUUID().replaceAll('-', '')}`;
   const admin = postgres(fixtureUrl!, { max: 1 });
   const url = new URL(fixtureUrl!);
@@ -176,6 +176,35 @@ test('workspace approval, OAuth PKCE, durable queue retry, cancellation and unce
     await deliverPublication(connection.db, lateJob.id, runtime);
     assert.equal(times.get('first'), 1);
     assert.equal((await connection.db.select().from(scheduledJobs).where(eq(scheduledJobs.id, lateJob.id)))[0].status, 'canceled');
+
+    await t.test('a slow send renews the lease and settles its recovered attempt exactly once', async () => {
+      const draft = await createDraft(connection.db, owner, { workspaceId: workspace.id, body: 'Slow provider', mediaIds: [] });
+      await schedulePost(connection.db, owner, draft.id, { revision: 1, when: immediate, destinations: [destinations[0]] }, service);
+      const [target] = await connection.db.select().from(postTargets).where(eq(postTargets.postId, draft.id));
+      const [job] = await connection.db.select().from(scheduledJobs).where(eq(scheduledJobs.targetId, target.id));
+      const nearExpiry = new Date(Date.now() + 30000);
+      let sends = 0;
+      let renewed = false;
+      const slow = { ...adapter, async prepare() {
+        await connection.db.update(scheduledJobs).set({ leaseUntil: nearExpiry }).where(eq(scheduledJobs.id, job.id));
+        return { async request() {
+          sends++;
+          const [sending] = await connection.db.select().from(scheduledJobs).where(eq(scheduledJobs.id, job.id));
+          renewed = sending.leaseUntil! > nearExpiry;
+          await recoverPublishing(connection.db, sending.leaseUntil!);
+          const [recovered] = await connection.db.select().from(postTargets).where(eq(postTargets.id, target.id));
+          assert.equal(recovered.status, 'outcome_unknown');
+          return { kind: 'published' as const, externalId: 'late-success' };
+        } };
+      } };
+      const slowRuntime = { ...runtime, adapters: { x: slow } };
+      await deliverPublication(connection.db, job.id, slowRuntime);
+      await deliverPublication(connection.db, job.id, slowRuntime);
+      const [saved] = await connection.db.select().from(postTargets).where(eq(postTargets.id, target.id));
+      const attempts = await connection.db.select().from(publishAttempts).where(eq(publishAttempts.jobId, job.id));
+      assert.deepEqual({ renewed, sends, status: saved.status, id: saved.externalId, attempts: attempts.map(row => row.status) },
+        { renewed: true, sends: 1, status: 'published', id: 'late-success', attempts: ['published'] });
+    });
 
     const future = await createDraft(connection.db, owner, { workspaceId: workspace.id, body: 'Archive this', mediaIds: [] });
     await schedulePost(connection.db, owner, future.id, { revision: 1, when: immediate, destinations: [destinations[0]] }, service);
