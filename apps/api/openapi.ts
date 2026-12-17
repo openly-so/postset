@@ -12,6 +12,11 @@ const human: Record<string, string[]>[] = [{ session: [] }];
 const failure = z.object({ error: z.object({ code: z.string(), message: z.string(), requestId: z.string().optional() }) });
 export const idempotencyConflict = { description: 'The key was already used with a different request.',
   content: { 'application/json': { schema: failure } } };
+export const rateLimited = {
+  description: 'Request rate exceeded',
+  headers: { 'Retry-After': { description: 'Seconds until the request can be retried', schema: { type: 'integer' as const } } },
+  content: { 'application/json': { schema: failure } },
+};
 const byId = z.object({ id });
 const nullableTime = z.iso.datetime({ offset: true }).nullable();
 const workspace = z.object({ id, organizationId: id, name: z.string(), timezone: z.string(),
@@ -52,6 +57,7 @@ export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], opti
       responses: {
         [status]: { description: summary, ...(response ? { content: { 'application/json': { schema: response } } } : {}) },
         ...(request?.idempotency ? { 409: idempotencyConflict } : {}),
+        ...(operationId === 'health' ? {} : { 429: rateLimited }),
         default: { description: 'Request could not be completed', content: { 'application/json': { schema: failure } } },
       },
     });
@@ -97,7 +103,7 @@ export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], opti
     add('post', '/api/v1/media/{id}/complete', 'completeUpload', 'Mark an uploaded media asset ready', 200, finalMedia, { params: byId, idempotency: 'optional' });
     registry.registerPath({ method: 'get', path: '/api/v1/media/{id}/content', summary: 'Download an accessible media asset',
       operationId: 'downloadMedia', security: scopedSecurity, request: { params: byId },
-      responses: { 200: { description: 'Media bytes with the original content type',
+      responses: { 429: rateLimited, 200: { description: 'Media bytes with the original content type',
         content: { 'application/octet-stream': { schema: z.string().openapi({ format: 'binary' }) } } } },
     });
   }

@@ -1,6 +1,7 @@
 import { pruneIdempotencyRequests } from '../../packages/application/idempotency.ts';
 import { collectMetrics } from '../../packages/publishing/metrics.ts';
 import { deliverNotificationEmails, deliverPush, pruneNotifications, queueWeeklySummaries } from '../../packages/application/notifications.ts';
+import { pruneRateLimits } from '../../packages/database/rate-limits.ts';
 import { loadConfig } from '../../packages/config/index.ts';
 import { accrueMonthlyCredits, entitlement } from '../../packages/billing/service.ts';
 import { purgeTrash } from '../../packages/application/workspace-lifecycle.ts';
@@ -44,7 +45,7 @@ function causeCode(error: unknown) {
 }
 
 async function backgroundDatabase(config: ReturnType<typeof loadConfig>) {
-  const vault = await createVault(config.encryptionKey);
+  const vault = await createVault(config.encryptionKey, config.previousEncryptionKey);
   for (let attempt = 0; ; attempt++) {
     const connection = connect(config.databaseUrl, 3, 'worker');
     try {
@@ -73,7 +74,7 @@ export default {
       const connection = connect(config.databaseUrl, 4, 'worker');
       close = connection.close;
       step = 'encryption';
-      const vault = await createVault(config.encryptionKey);
+      const vault = await createVault(config.encryptionKey, config.previousEncryptionKey);
       step = 'database validation';
       await validateVault(connection.db, vault);
       if (path === '/api/realtime') return await connectRealtime(request, connection.db, config, vault, env.REALTIME);
@@ -98,6 +99,7 @@ export default {
     try {
       const { connection, vault } = await backgroundDatabase(config);
       close = connection.close;
+      await pruneRateLimits(connection.db);
       if (env.PUBLISH_QUEUE) {
         const queue = env.PUBLISH_QUEUE;
         await dispatchPublishing(connection.db, jobId => queue.send({ jobId }));

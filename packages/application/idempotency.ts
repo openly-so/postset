@@ -15,6 +15,10 @@ export async function fingerprintRequest(key: string, body: unknown): Promise<Id
   return { key, fingerprint: await tokenHash(serialized ?? '') };
 }
 
+export function idempotencyResponseContext(organizationId: string, userId: string, operation: string, key: string) {
+  return JSON.stringify(['api-response', organizationId, userId, operation, key]);
+}
+
 export async function writeOnce<T>(tx: DatabaseTransaction, human: Human, organizationId: string, route: string,
   request: Idempotency | undefined, write: () => Promise<T>, options?: { vault?: Vault; legacyFingerprint?: string }): Promise<T> {
   if (!request) return write();
@@ -29,7 +33,7 @@ export async function writeOnce<T>(tx: DatabaseTransaction, human: Human, organi
     set: { fingerprint, response: null, createdAt: sql`now()` },
     setWhere: lte(requests.createdAt, retention),
   }).returning({ key: requests.key });
-  const encryptionContext = JSON.stringify(['api-response', organizationId, human.id, operation, key]);
+  const encryptionContext = idempotencyResponseContext(organizationId, human.id, operation, key);
   if (!claim) {
     const [prior] = await tx.select({ fingerprint: requests.fingerprint, response: requests.response }).from(requests).where(filter);
     if (prior?.fingerprint === options?.legacyFingerprint && options?.legacyFingerprint &&

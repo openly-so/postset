@@ -229,6 +229,12 @@ export const emailDeliveries = pgTable('email_deliveries', {
   createdAt: created(),
 }, t => [index('email_pending').on(t.status, t.availableAt)]);
 
+export const requestRateLimits = pgTable('request_rate_limits', {
+  key: text('key').primaryKey(),
+  hits: integer('hits').notNull(),
+  expiresAt: time('expires_at').notNull(),
+}, t => [index('request_rate_limits_expiry').on(t.expiresAt)]);
+
 export const encryptionState = pgTable('encryption_state', {
   id: integer('id').primaryKey(),
   checkValue: text('check_value').notNull(),

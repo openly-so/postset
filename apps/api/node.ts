@@ -16,7 +16,7 @@ import { makeApp } from './app.ts';
 
 const config = loadConfig(process.env, 'node');
 const connection = connect(config.databaseUrl);
-const vault = await createVault(config.encryptionKey);
+const vault = await createVault(config.encryptionKey, config.previousEncryptionKey);
 await validateVault(connection.db, vault);
 const app = new OpenAPIHono();
 const storage = config.storage ? s3Storage(config.storage) : localStorage(process.env.POSTSET_STORAGE_DIR ?? '.postset/storage');

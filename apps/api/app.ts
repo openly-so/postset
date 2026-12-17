@@ -10,7 +10,7 @@ import { inboxRoutes } from './inbox.ts';
 import { securityRoutes } from './security.ts';
 import { blueskyConnectionRoutes, blueskyDiscovery } from './bluesky.ts';
 import { blueskyProvider } from '../../packages/social/bluesky.ts';
-import { describePublicApi, idempotencyConflict, scopedSecurity } from './openapi.ts';
+import { describePublicApi, idempotencyConflict, rateLimited, scopedSecurity } from './openapi.ts';
 import { mediaResponse, mediaTransferRoutes } from './media-transfer.ts';
 import { readProviderMedia } from '../../packages/media/provider-link.ts';
 import { incomingSocial } from './incoming-social.ts';
@@ -26,6 +26,7 @@ import { publicationRoutes } from './publishing.ts';
 import { adapters } from '../../packages/social/index.ts';
 import type { SocialAdapters } from '../../packages/social/provider.ts';
 import { rewriteDraft, rewriteStyles, type RewriteStyle } from '../../packages/ai/index.ts';
+import { requestLimiter } from './rate-limit.ts';
 import { makeAuth } from '../../packages/auth/index.ts';
 import type { Vault } from '../../packages/auth/secrets.ts';
 import type { Config } from '../../packages/config/index.ts';
@@ -62,6 +63,11 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
     },
   });
   const auth = makeAuth(db, config, vault);
+  const limiter = requestLimiter(db, config);
+  for (const path of ['/api/*', '/mcp', '/oauth/token',
+    '/.well-known/oauth-authorization-server', '/.well-known/oauth-protected-resource/mcp']) {
+    app.use(path, limiter.ingress);
+  }
   describePublicApi(app.openAPIRegistry, { media: !!storage, webhooks: !!egress });
   const bluesky = config.bluesky && blueskyProvider(db, vault, config.bluesky);
   const services = { adapters: bluesky ? { ...social, bluesky: bluesky.adapter } : social, config, vault, canNormalize };
@@ -74,8 +80,8 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
   app.route('/', stripeWebhooks(db, config));
   app.route('/', incomingSocial(db, config));
   if (config.bluesky) app.route('/', blueskyDiscovery(config.bluesky));
-  app.route('/', publicAccessRoutes(config.appUrl, db, services, publishEnabled, config.mode, !!egress?.readDocument, storage));
-  if (storage) app.route('/', mediaTransferRoutes(db, vault, storage));
+  app.route('/', publicAccessRoutes(config.appUrl, db, services, publishEnabled, config.mode, !!egress?.readDocument, limiter, storage));
+  if (storage) app.route('/', mediaTransferRoutes(db, vault, storage, limiter));
   if (storage) app.on(['GET', 'HEAD'], '/api/provider-media/:token', async context => {
     const object = await readProviderMedia(db, vault, storage, context.req.param('token'));
     if (!object) throw new AppError(404, 'Media unavailable.');
@@ -105,7 +111,15 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
     context.header('Referrer-Policy', 'no-referrer');
     await next();
   });
-  app.on(['GET', 'POST'], '/api/auth/*', context => auth.handler(context.req.raw));
+  app.on(['GET', 'POST'], '/api/auth/*', async context => {
+    const response = await auth.handler(context.req.raw);
+    const retryAfter = response.headers.get('retry-after') ?? response.headers.get('x-retry-after');
+    if (response.status !== 429 || !retryAfter) return response;
+    const headers = new Headers(response.headers);
+    headers.set('Retry-After', retryAfter);
+    headers.set('Cache-Control', 'no-store');
+    return new Response(response.body, { status: 429, headers });
+  });
   app.get('/api/v1/health', async context => {
     try {
       await db.execute(sql`select 1`);
@@ -139,6 +153,8 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
     if (context.req.header('authorization')) {
       const principal = token ? await principalForKey(db, token) : null;
       if (!principal) throw new AppError(401, 'Invalid API key.');
+      const limited = await limiter.principal(context, principal);
+      if (limited) return limited;
       const path = context.req.path;
       const allowed = /^\/api\/v1\/(drafts(?:\/[0-9a-f-]+)?|publications(?:\/[0-9a-f-]+\/(?:schedule|cancel|reschedule))?|inbox(?:\/[0-9a-f-]+(?:\/(?:assignees|resolve|reply|assign))?)?|workspaces(?:\/[0-9a-f-]+\/accounts)?|media(?:\/intents|\/[0-9a-f-]+\/(?:content|complete)))$/i.test(path);
       if (!allowed || (context.req.method !== 'GET' && /\/(?:workspaces|accounts)$/.test(path))) {
@@ -150,6 +166,8 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
     const session = await auth.api.getSession({ headers: context.req.raw.headers });
     if (!session) throw new AppError(401, 'Sign in to continue');
     if (config.smtp && !session.user.emailVerified) throw new AppError(403, 'Verify your email first');
+    const limited = await limiter.principal(context, session.user);
+    if (limited) return limited;
     context.set('human', session.user);
     await next();
   });
@@ -326,7 +344,7 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
   app.openapi(createRoute({
     method: 'get', path: '/api/v1/drafts',
     security: scopedSecurity,
-    responses: { 200: { description: 'Accessible drafts', content: { 'application/json': { schema: openApiSchema.object({ drafts: openApiSchema.array(draft) }) } } } },
+    responses: { 429: rateLimited, 200: { description: 'Accessible drafts', content: { 'application/json': { schema: openApiSchema.object({ drafts: openApiSchema.array(draft) }) } } } },
   }), async context => {
     const drafts = await listDrafts(db, context.get('human'));
     return context.json({ drafts: drafts.map(row => ({ ...row, updatedAt: row.updatedAt.toISOString() })) }, 200);
@@ -338,7 +356,7 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
       headers: openApiSchema.object({ 'Idempotency-Key': idempotencyKey }),
       body: { required: true, content: { 'application/json': { schema: draftCreate } } },
     },
-    responses: { 201: { description: 'Draft created', content: { 'application/json': { schema: openApiSchema.object({ draft }) } } }, 409: idempotencyConflict },
+    responses: { 201: { description: 'Draft created', content: { 'application/json': { schema: openApiSchema.object({ draft }) } } }, 409: idempotencyConflict, 429: rateLimited },
   }), async context => {
     const row = await createDraft(db, context.get('human'), context.req.valid('json'), await restIdempotency(context, true));
     return context.json({ draft: row }, 201);
@@ -347,7 +365,7 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
     method: 'post', path: '/api/v1/drafts/{id}',
     security: scopedSecurity,
     request: { params: openApiSchema.object({ id }), headers: openApiSchema.object({ 'Idempotency-Key': idempotencyKey.optional() }), body: { required: true, content: { 'application/json': { schema: draftUpdate } } } },
-    responses: { 200: { description: 'Draft updated', content: { 'application/json': { schema: openApiSchema.object({ draft }) } } }, 409: idempotencyConflict },
+    responses: { 200: { description: 'Draft updated', content: { 'application/json': { schema: openApiSchema.object({ draft }) } } }, 409: idempotencyConflict, 429: rateLimited },
   }), async context => {
     const row = await updateDraft(db, context.get('human'), context.req.valid('param').id, context.req.valid('json'), await restIdempotency(context));
     return context.json({ draft: row }, 200);
