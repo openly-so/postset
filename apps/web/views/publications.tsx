@@ -1,3 +1,5 @@
+import type { z } from 'zod';
+import type { destinationCapabilities, publicationCapabilities } from '../../../packages/contracts/capabilities.ts';
 import { useState } from 'react';
 import { request, type Workspace } from '../client.ts';
 import { ApprovalsPage } from './approvals.tsx';
@@ -8,9 +10,9 @@ import type { Review } from './composer.tsx';
 
 export type Publication = {
   id: string; workspaceId: string; workspaceName: string; timezone: string;
-  body: string; status: PostStatus; scheduledAt: string; campaignId: string | null; canReview: boolean; canManage: boolean; canReconcile: boolean; canReschedule: boolean;
+  body: string; status: PostStatus; scheduledAt: string; campaignId: string | null; capabilities: z.infer<typeof publicationCapabilities>;
   author: { id: string; name: string; agent: string | null }; submittedAt: string; review: Review | null; media: { id: string; mimeType: string }[];
-  targets: { id: string; accountId: string; label: string; username: string | null; provider: string; body: string; status: TargetStatus; externalId: string | null; failure: string | null }[];
+  targets: { id: string; accountId: string; label: string; username: string | null; provider: string; body: string; status: TargetStatus; externalId: string | null; capabilities: z.infer<typeof destinationCapabilities>; failure: string | null }[];
 };
 
 const failureLabels: Record<string, string> = {
@@ -66,22 +68,22 @@ export function PublicationDetail({ post, onChange }: { post: Publication; onCha
         {target.failure && <p>{failureLabels[target.failure] ?? 'The publication could not be completed.'}</p>}
         {target.status === 'outcome_unknown' && !target.failure && <p>Verify the post on the provider before attempting a new publication.</p>}
         {target.externalId && <p>Provider ID {target.externalId}</p>}
-        {post.canReconcile && target.status === 'outcome_unknown' && !target.failure && <ReconcileForm busy={busy}
+        {target.capabilities.reconcile.allowed && <ReconcileForm busy={busy}
           save={value => void act(`targets/${target.id}/reconcile`, value)} />}</div>
       <span className="pill">{stateForTarget(target)}</span>
-      {post.canManage && target.status === 'failed' && <button className="secondary" disabled={busy}
+      {target.capabilities.retry.allowed && <button className="secondary" disabled={busy}
         onClick={() => void act(`targets/${target.id}/retry`, {})}>Retry</button>}
     </li>)}</ul>
     {error && <p role="alert" className="error">{error}</p>}
-    {post.canReview && <>
+    {post.capabilities.requestChanges.allowed && <>
       <label className="field">Review note <textarea rows={3} value={note} maxLength={1000} onChange={event => setNote(event.target.value)} /></label>
       <div className="form-actions">
         <button className="secondary" disabled={busy || !note.trim()} onClick={() => void act('review', { decision: 'reject', note })}>Reject</button>
         <button className="secondary" disabled={busy || !note.trim()} onClick={() => void act('review', { decision: 'request_changes', note })}>Request changes</button>
-        <button className="primary" disabled={busy} onClick={() => void act('review', { decision: 'approve', note })}>Approve</button>
+        <button className="primary" title={post.capabilities.approve.reason ?? undefined} disabled={busy || !post.capabilities.approve.allowed} onClick={() => void act('review', { decision: 'approve', note })}>Approve</button>
       </div>
     </>}
-    {post.canReschedule && <details className="reconcile">
+    {post.capabilities.reschedule.allowed && <details className="reconcile">
       <summary>Change scheduled time</summary>
       <form className="fields" onSubmit={event => {
         event.preventDefault();
@@ -91,7 +93,7 @@ export function PublicationDetail({ post, onChange }: { post: Publication; onCha
         <button className="secondary" disabled={busy}>Save new time</button>
       </form>
     </details>}
-    {post.canManage && post.targets.some(target => ['scheduled', 'retrying', 'pending_approval', 'publishing'].includes(target.status)) &&
+    {post.capabilities.cancel.allowed &&
       <div><button className="secondary" disabled={busy} onClick={() => void act('cancel', {})}>Cancel pending destinations</button></div>}
   </div>;
 }

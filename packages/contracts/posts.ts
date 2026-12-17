@@ -1,4 +1,5 @@
 import { z } from '@hono/zod-openapi';
+import { draftCapabilities } from './capabilities.ts';
 import { id } from './identity.ts';
 
 const body = z.string().max(20000);
@@ -9,3 +10,5 @@ export const draft = z.object({
   id, workspaceId: id, body, revision: z.number().int().positive(), campaignId: id.nullable().optional(),
   updatedAt: z.iso.datetime(), media: z.array(z.object({ id, filename: z.string(), mimeType: z.string() })),
 });
+
+export const draftRead = draft.extend({ capabilities: draftCapabilities });

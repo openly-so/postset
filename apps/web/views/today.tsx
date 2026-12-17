@@ -132,7 +132,7 @@ export function Today({ identity, workspace, posts, drafts, hour12, organization
 
   useEffect(() => {
     let live = true;
-    if (role !== 'viewer' && inbox) request<{ threads: Thread[] }>(`/api/v1/inbox?status=open&sort=latest&workspaceId=${workspace.id}`)
+    if (inbox) request<{ threads: Thread[] }>(`/api/v1/inbox?status=open&sort=latest&workspaceId=${workspace.id}`)
       .then(result => { if (live) setThreads(result.threads); }).catch(() => undefined);
     const key = `postset.lastVisit.${workspace.id}`;
     const since = localStorage.getItem(key) ?? '';
@@ -148,7 +148,7 @@ export function Today({ identity, workspace, posts, drafts, hour12, organization
   const today = dateKey(new Date(), zone);
   const todayPosts = posts.filter(post => dateKey(post.scheduledAt, zone) === today);
   const waiting = posts.filter(post => post.status === 'pending_approval');
-  const reviewable = waiting.filter(post => post.canReview);
+  const reviewable = waiting.filter(post => post.capabilities.requestChanges.allowed);
   const reconnect = accounts.filter(account => account.status === 'reauthorization_required');
   const unassigned = threads.filter(thread => !thread.assignedTo);
   const mine = threads.filter(thread => thread.assignedTo === me);

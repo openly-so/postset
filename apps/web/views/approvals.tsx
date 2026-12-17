@@ -49,7 +49,7 @@ export function ApprovalsPage({ workspace, posts, changed, hour12 }: { workspace
   }, [workspace.id]);
 
   const visible = (post: Publication) => post.targets.some(target => !hidden.has(target.accountId)) && post.body.toLowerCase().includes(query.trim().toLowerCase());
-  const waiting = posts.filter(post => post.status === 'pending_approval' && post.canReview);
+  const waiting = posts.filter(post => post.status === 'pending_approval' && post.capabilities.requestChanges.allowed);
   const approved = posts.filter(post => post.review?.decision === 'approve' && new Date(post.scheduledAt).getTime() > Date.now() - 86_400_000);
   const sentBack = drafts.filter(draft => draft.review && draft.review.decision !== 'approve');
   const list = useMemo(() => (tab === 'waiting' ? waiting : approved).filter(visible).sort((a, b) => sort === 'soonest'
@@ -135,13 +135,13 @@ export function ApprovalsPage({ workspace, posts, changed, hour12 }: { workspace
           {current.review && <><span className="fact-label">ACTIVITY</span>
             <div className="ap-activity"><Avatar name={current.review.reviewer} size={28} /><div className="bubble"><span><b>{current.review.reviewer}</b> · {relativeTime(current.review.createdAt)}</span><p>{current.review.note || current.review.decision.replace('_', ' ')}</p></div></div></>}
         </div>
-        {current.canReview && <div className="ap-actions">
+        {current.capabilities.requestChanges.allowed && <div className="ap-actions">
           <input className="input" placeholder={`Leave a note for ${(current.author.agent ?? current.author.name).split(' ')[0]}…`} value={note} maxLength={1000} onChange={event => setNote(event.target.value)} />
           {problem && <p className="error" role="alert">{problem}</p>}
           <div className="ap-buttons"><button type="button" className="text-danger" disabled={busy} onClick={() => void decide('reject')}>Reject</button>
             <span className="page-spacer" />
             <button type="button" className="btn btn-lg" disabled={busy} onClick={() => void decide('request_changes')}>Request changes</button>
-            <button type="button" className="btn btn-dark btn-lg" disabled={busy} onClick={() => void decide('approve')}><Check size={16} strokeWidth={2.6} />Approve</button></div>
+            <button type="button" className="btn btn-dark btn-lg" title={current.capabilities.approve.reason ?? undefined} disabled={busy || !current.capabilities.approve.allowed} onClick={() => void decide('approve')}><Check size={16} strokeWidth={2.6} />Approve</button></div>
         </div>}
       </section> : <section className="ap-detail ap-none"><p>{tab === 'changes' ? 'Writers see your notes on their Today page and in the post.' : 'Select a post to review it.'}</p></section>}
     </div>

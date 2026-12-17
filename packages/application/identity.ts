@@ -106,11 +106,21 @@ export async function listWorkspaces(db: Database | DatabaseTransaction, human: 
 export async function workspaceAccess(db: Database | DatabaseTransaction, human: Human, workspaceId: string, operation: Operation = 'read') {
   const workspace = (await listWorkspaces(db, human)).find(entry => entry.id === workspaceId);
   if (!workspace) throw new AppError(404, 'Workspace not found', 'not_found');
-  if (!allowed[operation].includes(workspace.role)) throw new AppError(403, 'Permission denied');
-  if (workspace.status !== 'active' && operation !== 'read' && operation !== 'manage') {
-    throw new AppError(409, 'This workspace is archived');
-  }
+  requireWorkspaceOperation(workspace, operation);
   return workspace;
+}
+
+export type WorkspaceAccess = Awaited<ReturnType<typeof listWorkspaces>>[number];
+
+export function requireActiveWorkspace(workspace: Pick<WorkspaceAccess, 'status'>) {
+  if (workspace.status !== 'active') throw new AppError(409, 'This workspace is archived', 'workspace_archived');
+}
+
+export function requireWorkspaceOperation(workspace: WorkspaceAccess, operation: Operation) {
+  if (!allowed[operation].includes(workspace.role)) {
+    throw new AppError(403, 'Permission denied. Your workspace role does not allow this action.', 'insufficient_role');
+  }
+  if (operation !== 'read' && operation !== 'manage') requireActiveWorkspace(workspace);
 }
 
 export async function mutableWorkspace(tx: DatabaseTransaction, human: Human, workspaceId: string, operation: 'compose' | 'manage' | 'approve') {

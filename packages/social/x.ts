@@ -18,8 +18,10 @@ const mentionsSchema = z.object({
 });
 
 function xInbox(send: typeof fetch): InboxAdapter {
+  const requiredScopes = ['tweet.read', 'users.read', 'tweet.write'];
   return {
-    permits: scopes => ['tweet.read', 'users.read', 'tweet.write'].every(scope => scopes.includes(scope)),
+    requiredScopes,
+    permits: scopes => requiredScopes.every(scope => scopes.includes(scope)),
     async sync({ externalId, credential, newest, page }) {
       const account = mentionId.parse(externalId);
       const url = new URL(api + `/users/${account}/mentions`);

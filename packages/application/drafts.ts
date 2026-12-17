@@ -3,11 +3,13 @@ import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
 import { publishEvent } from '../publishing/state.ts';
-import { requireScope } from './access.ts';
+import { capabilityFor, onlyHuman, requireScope } from './access.ts';
+import type { Capability } from '../contracts/capabilities.ts';
+import { publishingAvailability, schedulingCapabilities } from './workspace-capabilities.ts';
 import { tokenHash } from '../auth/secrets.ts';
 import { auditLogs, mediaAssets, postApprovals, postMedia, posts, users } from '../database/schema.ts';
 import type { draftCreate, draftUpdate } from '../contracts/posts.ts';
-import { AppError, listWorkspaces, mutableWorkspace, type Human } from './identity.ts';
+import { AppError, listWorkspaces, mutableWorkspace, requireWorkspaceOperation, type Human } from './identity.ts';
 import { checkCampaign } from './campaigns.ts';
 
 type Attachment = { id: string; filename: string; mimeType: string };
@@ -45,18 +47,38 @@ async function replaceMedia(tx: DatabaseTransaction, postId: string, workspaceId
   }
 }
 
-export async function listDrafts(db: Database, human: Human) {
+function discardOperation(human: Human, createdBy: string) {
+  return createdBy === human.id ? 'compose' : 'approve';
+}
+
+export async function listDrafts(db: Database, human: Human, options?: { workspaceId?: string; postId?: string; availability: Capability }) {
+  const availability = options?.availability ?? publishingAvailability(true, true);
   requireScope(human, 'posts:read');
-  const workspaces = await listWorkspaces(db, human);
+  const workspaces = (await listWorkspaces(db, human)).filter(workspace => !options?.workspaceId || workspace.id === options.workspaceId);
   if (!workspaces.length) return [];
   const visible = await db.select(columns).from(posts).where(and(
     inArray(posts.workspaceId, workspaces.map(workspace => workspace.id)), eq(posts.status, 'draft'),
+    options?.postId ? eq(posts.id, options.postId) : undefined,
   )).orderBy(desc(posts.updatedAt)).limit(200);
   const media = await attachments(db, visible.map(draft => draft.id));
   const reviews = visible.length ? await db.select({ postId: postApprovals.postId, decision: postApprovals.decision, note: postApprovals.note,
     createdAt: postApprovals.createdAt, reviewer: users.name }).from(postApprovals).innerJoin(users, eq(postApprovals.reviewerId, users.id))
     .where(inArray(postApprovals.postId, visible.map(draft => draft.id))).orderBy(desc(postApprovals.createdAt)) : [];
-  return visible.map(draft => ({ ...draft, media: media.get(draft.id) ?? [], review: reviews.find(review => review.postId === draft.id) ?? null }));
+  return visible.map(draft => {
+    const workspace = workspaces.find(space => space.id === draft.workspaceId)!;
+    return {
+      ...draft, media: media.get(draft.id) ?? [], review: reviews.find(review => review.postId === draft.id) ?? null,
+      capabilities: {
+        edit: capabilityFor(() => { requireScope(human, 'posts:write'); requireWorkspaceOperation(workspace, 'compose'); }),
+        delete: capabilityFor(() => {
+          onlyHuman(human);
+          requireScope(human, 'posts:write');
+          requireWorkspaceOperation(workspace, discardOperation(human, draft.createdBy));
+        }),
+        ...schedulingCapabilities(human, workspace, availability),
+      },
+    };
+  });
 }
 
 export async function createDraft(db: Database, human: Human, input: z.infer<typeof draftCreate>, idempotency?: Idempotency) {
@@ -112,11 +134,12 @@ export async function updateDraft(db: Database, human: Human, postId: string, in
 
 /** Discards a draft. Authors may discard their own drafts; Supervisors and Admins may discard any. */
 export async function deleteDraft(db: Database, human: Human, postId: string) {
+  onlyHuman(human);
   requireScope(human, 'posts:write');
   return db.transaction(async tx => {
     const [entry] = await tx.select({ workspaceId: posts.workspaceId, createdBy: posts.createdBy }).from(posts).where(and(eq(posts.id, postId), eq(posts.status, 'draft')));
     if (!entry) throw new AppError(404, 'Draft not found');
-    const workspace = await mutableWorkspace(tx, human, entry.workspaceId, entry.createdBy === human.id ? 'compose' : 'approve');
+    const workspace = await mutableWorkspace(tx, human, entry.workspaceId, discardOperation(human, entry.createdBy));
     const [removed] = await tx.delete(posts).where(and(
       eq(posts.id, postId), eq(posts.workspaceId, workspace.id), eq(posts.organizationId, workspace.organizationId), eq(posts.status, 'draft'),
     )).returning({ id: posts.id });

@@ -19,9 +19,10 @@ import { webhookRoutes } from './webhooks.ts';
 import { billingRoutes, stripeWebhooks } from './billing.ts';
 import { entitlement } from '../../packages/billing/service.ts';
 import { accessManager, bearer, publicAccessRoutes } from './access.ts';
+import { publishingAvailability, workspacesWithCapabilities } from '../../packages/application/workspace-capabilities.ts';
 import { createAccessInput } from '../../packages/contracts/access.ts';
 import { agentRegistration, authorizationQuery } from '../../packages/application/oauth.ts';
-import { onlyHuman, principalForKey, requireScope } from '../../packages/application/access.ts';
+import { onlyHuman, principalForKey, recordCredentialUse, requireScope } from '../../packages/application/access.ts';
 import { publicationRoutes } from './publishing.ts';
 import { adapters } from '../../packages/social/index.ts';
 import type { SocialAdapters } from '../../packages/social/provider.ts';
@@ -35,7 +36,7 @@ import { sessions } from '../../packages/database/schema.ts';
 import { mediaIntent } from '../../packages/contracts/media.ts';
 import { beginUpload, completeMedia, getMedia, uploadMedia } from '../../packages/application/media.ts';
 import type { Storage } from '../../packages/storage/index.ts';
-import { draft, draftCreate, draftUpdate } from '../../packages/contracts/posts.ts';
+import { draft, draftCreate, draftRead, draftUpdate } from '../../packages/contracts/posts.ts';
 import { createDraft, deleteDraft, listDrafts, updateDraft } from '../../packages/application/drafts.ts';
 import { acceptInput, id, inviteInput, invitesInput, memberUpdate, onboardingInput, resetInput, workspaceInput } from '../../packages/contracts/identity.ts';
 import { invitePeople, removeMember, updateMember } from '../../packages/application/members.ts';
@@ -71,16 +72,16 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
   describePublicApi(app.openAPIRegistry, { media: !!storage, webhooks: !!egress });
   const bluesky = config.bluesky && blueskyProvider(db, vault, config.bluesky);
   const services = { adapters: bluesky ? { ...social, bluesky: bluesky.adapter } : social, config, vault, canNormalize };
-  const publishEnabled = async (human: Human) => {
-    if (!storage) return false;
-    if (config.mode === 'self-hosted') return true;
+  const publishing = async (human: Human) => {
+    if (!storage || config.mode === 'self-hosted') return publishingAvailability(!!storage, true);
     const membership = await organizationFor(db, human);
-    return !!membership && (await entitlement(db, membership.organizationId, config.mode, !!config.policy)).publishing;
+    return publishingAvailability(true, !!membership &&
+      (await entitlement(db, membership.organizationId, config.mode, !!config.policy)).publishing);
   };
   app.route('/', stripeWebhooks(db, config));
   app.route('/', incomingSocial(db, config));
   if (config.bluesky) app.route('/', blueskyDiscovery(config.bluesky));
-  app.route('/', publicAccessRoutes(config.appUrl, db, services, publishEnabled, config.mode, !!egress?.readDocument, limiter, storage));
+  app.route('/', publicAccessRoutes(config.appUrl, db, services, publishing, config.mode, !!egress?.readDocument, limiter, storage));
   if (storage) app.route('/', mediaTransferRoutes(db, vault, storage, limiter));
   if (storage) app.on(['GET', 'HEAD'], '/api/provider-media/:token', async context => {
     const object = await readProviderMedia(db, vault, storage, context.req.param('token'));
@@ -155,9 +156,11 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
       if (!principal) throw new AppError(401, 'Invalid API key.');
       const limited = await limiter.principal(context, principal);
       if (limited) return limited;
-      const path = context.req.path;
+      await recordCredentialUse(db, principal.delegation.id);
+      const { method, path } = context.req;
       const allowed = /^\/api\/v1\/(drafts(?:\/[0-9a-f-]+)?|publications(?:\/[0-9a-f-]+\/(?:schedule|cancel|reschedule))?|inbox(?:\/[0-9a-f-]+(?:\/(?:assignees|resolve|reply|assign))?)?|workspaces(?:\/[0-9a-f-]+\/accounts)?|media(?:\/intents|\/[0-9a-f-]+\/(?:content|complete)))$/i.test(path);
-      if (!allowed || (context.req.method !== 'GET' && /\/(?:workspaces|accounts)$/.test(path))) {
+      const resourceRead = /^\/api\/v1\/workspaces\/[0-9a-f-]+(?:\/posts\/[0-9a-f-]+|\/social-accounts\/[0-9a-f-]+\/capabilities)?$/i.test(path);
+      if (!(allowed || (method === 'GET' && resourceRead)) || (method !== 'GET' && /\/(?:workspaces|accounts)$/.test(path))) {
         throw new AppError(403, 'This endpoint requires a human session.');
       }
       context.set('human', principal);
@@ -222,7 +225,7 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
   app.get('/api/v1/workspaces', async context => {
     const subject = context.get('human');
     requireScope(subject, 'workspaces:read');
-    return context.json({ workspaces: await listWorkspaces(db, subject) });
+    return context.json({ workspaces: await workspacesWithCapabilities(db, subject, await listWorkspaces(db, subject), config.mode, await publishing(subject)) });
   });
   app.get('/api/v1/access', async context => context.json({ credentials: await accessManager(db, context.get('human')).list() }));
   app.post('/api/v1/access', async context => context.json(
@@ -249,14 +252,21 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
     return context.json({ workspace }, 201);
   });
   app.post('/api/v1/workspaces', async context => {
-    const workspace = await addWorkspace(db, context.get('human'), await input(context, workspaceInput),
+    const subject = context.get('human');
+    const created = await addWorkspace(db, subject, await input(context, workspaceInput),
       async (tx, organizationId) => (await entitlement(tx, organizationId, config.mode)).workspaceLimit);
+    const access = await workspaceAccess(db, subject, created.id);
+    const [workspace] = await workspacesWithCapabilities(db, subject, [access], config.mode, await publishing(subject));
     return context.json({ workspace }, 201);
   });
   app.get('/api/v1/workspaces/:id', async context => {
     const workspaceId = id.safeParse(context.req.param('id'));
     if (!workspaceId.success) throw new AppError(404, 'Workspace not found');
-    return context.json({ workspace: await workspaceAccess(db, context.get('human'), workspaceId.data) });
+    const subject = context.get('human');
+    requireScope(subject, 'workspaces:read');
+    const workspace = await workspaceAccess(db, subject, workspaceId.data);
+    const [result] = await workspacesWithCapabilities(db, subject, [workspace], config.mode, await publishing(subject));
+    return context.json({ workspace: result });
   });
   app.get('/api/v1/workspaces/:id/members', async context => {
     const workspaceId = id.safeParse(context.req.param('id'));
@@ -344,9 +354,10 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
   app.openapi(createRoute({
     method: 'get', path: '/api/v1/drafts',
     security: scopedSecurity,
-    responses: { 429: rateLimited, 200: { description: 'Accessible drafts', content: { 'application/json': { schema: openApiSchema.object({ drafts: openApiSchema.array(draft) }) } } } },
+    responses: { 429: rateLimited, 200: { description: 'Accessible drafts', content: { 'application/json': { schema: openApiSchema.object({ drafts: openApiSchema.array(draftRead) }) } } } },
   }), async context => {
-    const drafts = await listDrafts(db, context.get('human'));
+    const human = context.get('human');
+    const drafts = await listDrafts(db, human, { availability: await publishing(human) });
     return context.json({ drafts: drafts.map(row => ({ ...row, updatedAt: row.updatedAt.toISOString() })) }, 200);
   });
   app.openapi(createRoute({
@@ -403,7 +414,7 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
       return mediaResponse(object);
     });
   }
-  publicationRoutes(app, db, services, publishEnabled, input);
+  publicationRoutes(app, db, services, publishing, input);
   billingRoutes(app, db, config, input);
   inboxRoutes(app, db, services, config.mode, input, config.mode === 'self-hosted' ? config.ai : undefined);
   if (egress) webhookRoutes(app, db, vault, egress, input);

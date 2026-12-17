@@ -94,8 +94,6 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
   const [selected, setSelected] = useState(params.get('workspace') ?? localStorage.getItem('postset.workspace') ?? '');
   const requested = settingsSections.flatMap(group => group.items).find(name => sectionKey(name) === params.get('settings'));
   const initialSection = requested === 'Billing' && !cloud ? 'Profile' : requested;
-  // Cloud plans without the social inbox get no nav entry, only the upgrade page on direct links; self-hosted always has it.
-  const inbox = !(cloud && identity.plan?.inbox === false);
   const linked = (['today', 'calendar', 'inbox', 'approvals', 'analytics'] as const).find(name => name === params.get('view'));
   const [page, setPage] = useState<Page>(initialSection ? 'settings' : linked ?? 'today');
   const [section, setSection] = useState<Section>(initialSection ?? 'Profile');
@@ -120,7 +118,8 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
   const [hour12, setHour12] = useState(localStorage.getItem(preferences + '.hour12') === 'true');
   const organizationAdmin = identity.organization?.role === 'admin';
   const workspace = workspaces.find(item => item.id === selected) ?? workspaces.find(item => item.status === 'active') ?? workspaces[0];
-  const canWrite = !!workspace && workspace.role !== 'viewer' && workspace.status === 'active';
+  const canWrite = workspace?.capabilities.createDraft.allowed ?? false;
+  const inbox = workspace?.capabilities.inbox.allowed ?? false;
   const me = { ...identity, user: { ...identity.user, name: profileName } };
 
   useRealtime();
@@ -152,7 +151,7 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
   }, [workspaces, revision]);
 
   useEffect(() => {
-    if (!workspace || workspace.role === 'viewer' || !inbox) return;
+    if (!workspace || !inbox) return;
     let current = true;
     const load = () => request<{ counts: { open: number } }>(`/api/v1/inbox?view=open&workspaceId=${workspace.id}`)
       .then(result => { if (current) setCounts(previous => ({ ...previous, unread: result.counts.open })); })
@@ -203,13 +202,12 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
   const publications = [...new Map([...recent, ...inRange].map(post => [post.id, post])).values()]
     .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt));
   const visibleDrafts = drafts.filter(draft => draft.workspaceId === workspace?.id);
-  const role = workspace?.role;
-  const reviewCount = publications.filter(post => post.status === 'pending_approval' && post.canReview).length;
+  const reviewCount = publications.filter(post => post.capabilities.requestChanges.allowed).length;
   const nav = [
     { id: 'today', title: 'Today', icon: Sun },
     { id: 'calendar', title: 'Calendar', icon: CalendarDays },
-    ...(role !== 'viewer' && inbox ? [{ id: 'inbox', title: 'Inbox', icon: Inbox, badge: counts.unread }] : []),
-    ...(role === 'admin' || role === 'supervisor' ? [{ id: 'approvals', title: 'Approvals', icon: CircleCheck, badge: reviewCount }] : []),
+    ...(inbox ? [{ id: 'inbox', title: 'Inbox', icon: Inbox, badge: counts.unread }] : []),
+    ...(workspace?.capabilities.reviewPosts.allowed ? [{ id: 'approvals', title: 'Approvals', icon: CircleCheck, badge: reviewCount }] : []),
     { id: 'analytics', title: 'Analytics', icon: ChartColumn },
     { id: 'settings', title: 'Settings', icon: SlidersVertical },
   ] as { id: Page; title: string; icon: typeof Sun; badge?: number }[];
@@ -260,7 +258,9 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
         organizationAdmin={organizationAdmin} inbox={inbox} go={go} newPost={() => edit()} edit={edit} viewPost={viewPost} invite={openInvite} />}
       {page === 'calendar' && <CalendarPage key={workspace.id} onRange={setCalendarRange} workspace={workspace} drafts={visibleDrafts} posts={publications} edit={edit}
         viewPost={viewPost} sunday={sunday} hour12={hour12} newPost={() => edit()} />}
-      {page === 'inbox' && !inbox && <InboxLocked key={workspace.id} workspace={workspace} identity={me} go={go} />}
+      {page === 'inbox' && !inbox && (cloud && workspace.capabilities.inbox.code === 'inbox_unavailable'
+        ? <InboxLocked key={workspace.id} workspace={workspace} identity={me} go={go} />
+        : <p className="notice page-message">{workspace.capabilities.inbox.reason}</p>)}
       {page === 'inbox' && inbox && <InboxView key={workspace.id} workspace={workspace} identity={me} openPost={id => {
         const post = publications.find(item => item.id === id);
         if (post) { go('calendar'); viewPost(post); }
@@ -286,7 +286,7 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
       onClose={() => setModal(null)}>
       {modal === 'publication' && viewing && <PublicationDetail post={publications.find(post => post.id === viewing.id) ?? viewing}
         onChange={() => { setModal(null); setRevision(value => value + 1); }} />}
-      {modal === 'draft' && <Composer draft={editing} workspaces={editing ? workspaces.filter(item => item.id === editing.workspaceId) : workspaces.filter(item => item.role !== 'viewer' && item.status === 'active')}
+      {modal === 'draft' && <Composer draft={editing} workspaces={editing ? workspaces.filter(item => item.id === editing.workspaceId) : workspaces.filter(item => item.capabilities.createDraft.allowed)}
         selected={workspace.id} rewrite={rewrite} close={() => setModal(null)} connect={() => { setModal(null); go('settings', 'Accounts'); }} onDraftSaved={draft =>
           setDrafts(previous => [draft, ...previous.filter(item => item.id !== draft.id)])} onSave={() => {
           setRevision(i => i + 1);

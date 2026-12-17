@@ -27,7 +27,7 @@ export function Settings({ section, identity, workspace, workspaces, cloud, webh
   calendar: { sunday: boolean; hour12: boolean; setSunday: (value: boolean) => void; setHour12: (value: boolean) => void };
   invite: () => void; lifecycle: (action: 'trash' | 'transfer') => void;
 }) {
-  const admin = organizationAdmin && workspace.role === 'admin';
+  const admin = workspace.capabilities.manage.allowed;
   switch (section) {
     case 'Profile': return <ProfileSettings identity={identity} workspaces={workspaces} profile={profile} calendar={calendar}
       openWorkspace={id => { select(id); go('settings', 'General'); }} />;

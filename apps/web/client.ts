@@ -1,3 +1,6 @@
+import type { z } from 'zod';
+import type { workspaceCapabilities } from '../../packages/contracts/capabilities.ts';
+
 export type Workspace = {
   id: string;
   name: string;
@@ -7,6 +10,7 @@ export type Workspace = {
   role: 'admin' | 'supervisor' | 'editor' | 'viewer';
   requiresApproval: boolean;
   canSelfApprove: boolean;
+  capabilities: z.infer<typeof workspaceCapabilities>;
 };
 
 export type Identity = {

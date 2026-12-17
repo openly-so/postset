@@ -9,7 +9,8 @@ import {
   accessCredentials, accessWorkspaceGrants, auditLogs, inboxMessages, oauthFamilies, oauthTokens, organizationMemberships,
   socialAccounts, users, workspaces,
 } from '../database/schema.ts';
-import { AppError, adminFor, type Human } from './identity.ts';
+import type { Capability } from '../contracts/capabilities.ts';
+import { AppError, adminFor, type Access, type Human } from './identity.ts';
 
 export type AccessPrincipal = NonNullable<Human['delegation']>;
 type Store = Database | DatabaseTransaction;
@@ -22,8 +23,34 @@ export function requireScope(subject: Human, scope: Scope) {
   }
 }
 
+export function capabilityFor(check: () => void): Capability {
+  try {
+    check();
+    return { allowed: true, code: null, reason: null };
+  } catch (error) {
+    if (!(error instanceof AppError)) throw error;
+    return { allowed: false, code: error.code, reason: error.message };
+  }
+}
+
+export function requireCapability(capability: Capability) {
+  if (!capability.allowed) throw new AppError(409, capability.reason, capability.code);
+}
+
+export function needsReview(access: Access & { requiresApproval: boolean }) {
+  return access.role === 'editor' && access.requiresApproval && !access.canSelfApprove;
+}
+
+export function requireDirectPublication(access: Access & { requiresApproval: boolean }) {
+  if (needsReview(access)) throw new AppError(403, 'A reviewer must approve this post before it can go out.', 'approval_required');
+}
+
+export function requireScheduleScope(subject: Human, immediate: boolean) {
+  requireScope(subject, immediate ? 'posts:publish' : 'posts:schedule');
+}
+
 export function onlyHuman(subject: Human) {
-  if (subject.delegation) throw new AppError(403, 'This action requires an interactive account session.');
+  if (subject.delegation) throw new AppError(403, 'This action requires an interactive account session.', 'human_session_required');
 }
 
 /** Checks the grants against the organization and stores a credential with them. */
@@ -115,7 +142,7 @@ export async function listCredentials(db: Database, human: Human) {
 }
 
 // Touch at most once a minute, so busy integrations don't write on every request.
-async function touch(db: Store, id: string) {
+export async function recordCredentialUse(db: Store, id: string) {
   const now = new Date();
   await db.update(accessCredentials).set({ lastUsedAt: now }).where(and(eq(accessCredentials.id, id),
     or(isNull(accessCredentials.lastUsedAt), lt(accessCredentials.lastUsedAt, new Date(now.getTime() - 60_000)))));
@@ -132,7 +159,7 @@ export async function revokeCredential(db: Database, human: Human, id: string) {
   });
 }
 
-async function principal(db: Store, credential: Credential, family?: Family): Promise<Human | null> {
+async function principal(db: Store, credential: Credential, family?: Family): Promise<(Human & { delegation: AccessPrincipal }) | null> {
   if (credential.revokedAt || (credential.kind === 'agent' && !family) || (credential.kind === 'api_key' && family)) return null;
   if (family && (family.revokedAt || family.expiresAt <= new Date() || family.credentialId !== credential.id)) return null;
   const [owner] = await db.select({ id: users.id, email: users.email, name: users.name, emailVerified: users.emailVerified })
@@ -160,9 +187,7 @@ export async function principalForKey(db: Store, key: string) {
   if (!/^psk_[\w-]{43}$/.test(key)) return null;
   const [credential] = await db.select().from(accessCredentials).where(and(
     eq(accessCredentials.digest, await tokenHash(key)), eq(accessCredentials.kind, 'api_key')));
-  const found = credential ? await principal(db, credential) : null;
-  if (found) await touch(db, credential.id);
-  return found;
+  return credential ? principal(db, credential) : null;
 }
 
 export async function principalForAgentToken(db: Store, token: string, resource: string) {
@@ -172,9 +197,7 @@ export async function principalForAgentToken(db: Store, token: string, resource:
     .innerJoin(accessCredentials, eq(oauthFamilies.credentialId, accessCredentials.id))
     .where(and(eq(oauthTokens.digest, await tokenHash(token)), eq(oauthTokens.kind, 'access'),
       gt(oauthTokens.expiresAt, new Date()), eq(oauthFamilies.resource, resource)));
-  const found = record ? await principal(db, record.credential, record.family) : null;
-  if (found) await touch(db, record.credential.id);
-  return found;
+  return record ? principal(db, record.credential, record.family) : null;
 }
 
 export async function principalForJob(db: Store, id: string, familyId: string | null) {

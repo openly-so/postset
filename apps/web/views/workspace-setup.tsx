@@ -74,7 +74,7 @@ export function WorkspaceSetup({ identity, workspaces, email, resume, close, cre
     <div className="ws-accounts">
       {resume?.notice === 'incomplete' && step === 2 && <p className="error" role="alert">The connection didn’t finish. Try again.</p>}
       {discovery ? <AccountDiscovery workspace={workspace.id} discovery={discovery} finish={() => setDiscovery('')} cancel={() => setDiscovery('')} />
-        : <AccountGroups workspace={{ ...workspace, role: 'admin' }} setup onCount={(accounts, networks) => setCount(previous =>
+        : <AccountGroups workspace={workspace} setup onCount={(accounts, networks) => setCount(previous =>
           previous.accounts === accounts && previous.networks === networks ? previous : { accounts, networks })} />}
     </div>
     <footer className="iv-foot"><span className="ws-count">{count.accounts ? `${count.accounts} account${count.accounts === 1 ? '' : 's'} on ${count.networks} network${count.networks === 1 ? '' : 's'}` : '0 accounts connected'}</span>
