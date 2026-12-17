@@ -367,7 +367,7 @@ test('external MCP client uses scoped OAuth with PKCE and immediate revocation',
         if (key !== null) headers.set('idempotency-key', key ?? crypto.randomUUID());
         return app.request(path, { method, headers, body: value === undefined ? undefined : JSON.stringify(value) });
       };
-      const read = async (response: Promise<Response>, status = 200) => {
+      const read = async (response: Response | Promise<Response>, status = 200) => {
         const result = await response;
         assert.equal(result.status, status);
         return result.json();
