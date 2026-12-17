@@ -63,7 +63,8 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
   const [params] = useState(() => new URLSearchParams(location.search));
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [selected, setSelected] = useState(params.get('workspace') ?? localStorage.getItem('postset.workspace') ?? '');
-  const initialSection = settingsSections.flatMap(group => group.items).find(name => sectionKey(name) === params.get('settings'));
+  const requested = settingsSections.flatMap(group => group.items).find(name => sectionKey(name) === params.get('settings'));
+  const initialSection = requested === 'Billing' && !cloud ? 'Profile' : requested;
   // Cloud plans without the social inbox get no nav entry, only the upgrade page on direct links; self-hosted always has it.
   const inbox = !(cloud && identity.plan?.inbox === false);
   const linked = (['today', 'calendar', 'inbox', 'approvals', 'analytics'] as const).find(name => name === params.get('view'));
@@ -238,9 +239,9 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
           setHour12: value => { localStorage.setItem(preferences + '.hour12', String(value)); setHour12(value); } }}
         invite={openInvite} lifecycle={action => setModal(action)} />}
     </main>
-    {modal === 'workspace' && <WorkspaceSetup identity={me} workspaces={workspaces} email={email} resume={resume} close={() => { setModal(null); setResume(undefined); setRevision(i => i + 1); }}
+    {modal === 'workspace' && <WorkspaceSetup cloud={cloud} identity={me} workspaces={workspaces} email={email} resume={resume} close={() => { setModal(null); setResume(undefined); setRevision(i => i + 1); }}
       created={created => { select(created.id); setRevision(i => i + 1); }} />}
-    {modal === 'invite' && <InviteDialog workspace={workspace} identity={me} email={email} close={() => { setModal(null); setRevision(i => i + 1); }} />}
+    {modal === 'invite' && <InviteDialog cloud={cloud} workspace={workspace} identity={me} email={email} close={() => { setModal(null); setRevision(i => i + 1); }} />}
     {(modal === 'trash' || modal === 'transfer') && <LifecycleForm workspace={workspace} action={modal} close={() => setModal(null)}
       saved={() => { if (modal === 'trash') select(''); setRevision(value => value + 1); setModal(null); }} />}
     {modal && modal !== 'workspace' && modal !== 'invite' && modal !== 'trash' && modal !== 'transfer' && <Modal wide={modal === 'draft'} className={modal === 'draft' ? 'composer-modal' : ''}

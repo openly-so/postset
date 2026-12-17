@@ -121,6 +121,11 @@ test('identity, tenant integrity, draft revision, password reset and restart on 
     assert.deepEqual((await attached.json()).draft.media, [{ id: media.id, filename: 'pixel.png', mimeType: 'image/png' }]);
     const second = await call('/api/v1/workspaces', { name: 'Another studio', timezone: 'UTC' }, owner);
     const secondWorkspace = (await second.json()).workspace.id;
+    // Self-hosted has no plans: no plan details, no workspace limit and an open Inbox.
+    assert.equal((await (await call('/api/v1/me', undefined, owner)).json()).plan, null);
+    assert.equal(second.status, 201);
+    assert.equal((await call('/api/v1/workspaces', { name: 'Third studio', timezone: 'UTC' }, owner)).status, 201);
+    assert.equal((await call(`/api/v1/inbox?workspaceId=${secondWorkspace}`, undefined, owner)).status, 200);
     assert.equal((await call('/api/v1/drafts', { workspaceId: secondWorkspace, body: 'Invalid attachment', mediaIds: [media.id] }, owner)).status, 400);
 
 

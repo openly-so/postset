@@ -13,7 +13,8 @@ const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
  * Creates a workspace in three steps: name and logo, accounts, then teammates.
  * Connecting an account leaves Postset, so the wizard reopens on step 2 when the provider sends the person back.
  */
-export function WorkspaceSetup({ identity, workspaces, email, resume, close, created }: {
+export function WorkspaceSetup({ identity, workspaces, email, resume, close, created, cloud }: {
+  cloud: boolean;
   identity: Identity; workspaces: Workspace[]; email: boolean;
   resume?: { workspaceId: string; discovery: string | null; notice: string | null };
   close: () => void; created: (workspace: Workspace) => void;
@@ -84,7 +85,7 @@ export function WorkspaceSetup({ identity, workspaces, email, resume, close, cre
   </Modal>;
 
   return <Modal onClose={finish} className="iv-modal">
-    <DialogHead title={`Invite members to ${workspace.name}`} subtitle="No per-seat pricing: invite your whole team." close={finish} />
+    <DialogHead title={`Invite members to ${workspace.name}`} subtitle={cloud ? 'No per-seat pricing: invite your whole team.' : 'Invite your whole team.'} close={finish} />
     <InviteForm workspace={workspace} identity={identity} email={email} close={finish} done={finish} setup={{ back: () => setStep(2), skip: finish }} />
   </Modal>;
 }

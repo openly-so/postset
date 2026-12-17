@@ -57,7 +57,7 @@ function Menu({ label, items }: { label: string; items: { text: string; danger?:
       onClick={() => { setOpen(false); item.run(); }}>{item.text}</button>)}</span>}</span>;
 }
 
-export function Members({ workspace, identity, onInvite, revision }: { workspace: Workspace; identity: Identity; onInvite: () => void; revision: number }) {
+export function Members({ workspace, identity, onInvite, revision, cloud }: { cloud: boolean; workspace: Workspace; identity: Identity; onInvite: () => void; revision: number }) {
   const [result, setResult] = useState<Result>();
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -75,7 +75,7 @@ export function Members({ workspace, identity, onInvite, revision }: { workspace
   async function save(member: Member, patch: Partial<Pick<Member, 'role' | 'accountScope' | 'canSelfApprove'>>) {
     const next = { role: member.role, accountScope: member.accountScope, canSelfApprove: member.canSelfApprove, ...patch };
     if (next.role !== 'editor') next.canSelfApprove = false;
-    if (next.role === 'admin' && member.role !== 'admin' && !window.confirm(`Make ${member.name} an Admin? Admins manage billing, members and every workspace in your organization.`)) return;
+    if (next.role === 'admin' && member.role !== 'admin' && !window.confirm(`Make ${member.name} an Admin? Admins manage ${cloud ? 'billing, ' : ''}members and every workspace in your organization.`)) return;
     setError(''); setNotice('');
     setResult(previous => previous && { ...previous, members: previous.members.map(item => item.id === member.id ? { ...item, ...next } : item) });
     try { await request(`/api/v1/workspaces/${workspace.id}/members/${encodeURIComponent(member.id)}`, next); }
@@ -257,9 +257,9 @@ export function DialogHead({ title, subtitle, close }: { title: string; subtitle
     <button type="button" className="sq-btn" aria-label="Close dialog" onClick={close}><X size={16} /></button></header>;
 }
 
-export function InviteDialog({ workspace, identity, email, close }: { workspace: Workspace; identity: Identity; email: boolean; close: () => void }) {
+export function InviteDialog({ workspace, identity, email, close, cloud }: { cloud: boolean; workspace: Workspace; identity: Identity; email: boolean; close: () => void }) {
   return <Modal onClose={close} className="iv-modal">
-    <DialogHead title={`Invite members to ${workspace.name}`} subtitle="No per-seat pricing: invite your whole team." close={close} />
+    <DialogHead title={`Invite members to ${workspace.name}`} subtitle={cloud ? 'No per-seat pricing: invite your whole team.' : 'Invite your whole team.'} close={close} />
     <InviteForm workspace={workspace} identity={identity} email={email} close={close} done={close} />
   </Modal>;
 }

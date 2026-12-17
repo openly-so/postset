@@ -41,7 +41,7 @@ export function Settings({ section, identity, workspace, workspaces, cloud, webh
     case 'General': return <WorkspaceGeneral workspace={workspace} admin={admin} lifecycle={lifecycle} changed={changed}
       recovery={organizationAdmin && identity.organization ? <WorkspaceRecovery organizationId={identity.organization.organizationId}
         revision={revision} changed={changed} /> : null} accounts={counts[workspace.id]?.total ?? 0} />;
-    case 'Members': return admin ? <Members key={workspace.id} workspace={workspace} identity={identity} revision={revision} onInvite={invite} />
+    case 'Members': return admin ? <Members key={workspace.id} cloud={cloud} workspace={workspace} identity={identity} revision={revision} onInvite={invite} />
       : <Plain title="Members"><p>Ask an organization admin to manage invitations and members.</p></Plain>;
     case 'Accounts': return <AccountsSettings key={workspace.id} workspace={workspace} params={params} finishDiscovery={changed} />;
   }
