@@ -4,7 +4,7 @@ import type { Context } from 'hono';
 import type { Database } from '../../packages/database/index.ts';
 import { AppError, type Human } from '../../packages/application/identity.ts';
 import { beginConnection, connectDiscovered, disconnectAccount, finishConnection, listAccounts, listDiscovered, videoCreator, type SocialServices } from '../../packages/application/social.ts';
-import { approvalInput, reconcileInput, rescheduleInput, scheduleInput, socialProviderInput } from '../../packages/contracts/publishing.ts';
+import { approvalInput, publicationRange, reconcileInput, rescheduleInput, scheduleInput, socialProviderInput } from '../../packages/contracts/publishing.ts';
 import { cancelScheduledPost, publicationList, reconcileTarget, reschedulePost, retryTarget, reviewPost, schedulePost } from '../../packages/publishing/schedule.ts';
 
 function validId(value: unknown) {
@@ -62,7 +62,9 @@ export function publicationRoutes(
   ));
   app.get('/api/v1/publications', async context => {
     const workspace = context.req.query('workspace');
-    return context.json({ posts: await publicationList(db, context.get('human'), workspace ? validId(workspace) : undefined) });
+    const range = publicationRange.safeParse(context.req.query());
+    if (!range.success) throw new AppError(400, 'Use ISO timestamps with a timezone for from and to.');
+    return context.json({ posts: await publicationList(db, context.get('human'), workspace ? validId(workspace) : undefined, range.data) });
   });
   app.post('/api/v1/publications/:id/schedule', async context => {
     const human = context.get('human');

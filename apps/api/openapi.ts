@@ -2,7 +2,7 @@ import { type OpenAPIHono, z } from '@hono/zod-openapi';
 import { id } from '../../packages/contracts/identity.ts';
 import { inboxFilters, replyInput } from '../../packages/contracts/inbox.ts';
 import { mediaIntent } from '../../packages/contracts/media.ts';
-import { postStates, rescheduleInput, scheduleInput, targetStates } from '../../packages/contracts/publishing.ts';
+import { postStates, publicationRange, rescheduleInput, scheduleInput, targetStates } from '../../packages/contracts/publishing.ts';
 import { webhookInput } from '../../packages/contracts/webhooks.ts';
 
 export const scopedSecurity: Record<string, string[]>[] = [{ apiKey: [] }, { session: [] }];
@@ -58,7 +58,7 @@ export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], opti
   add('get', '/api/v1/workspaces/{id}/accounts', 'listAccounts', 'List accessible social accounts', 200,
     z.object({ accounts: z.array(account), canSchedule: z.boolean() }), { params: byId });
   add('get', '/api/v1/publications', 'listPublications', 'List visible publications and destination status', 200,
-    z.object({ posts: z.array(post) }), { query: z.object({ workspace: id.optional() }) });
+    z.object({ posts: z.array(post) }), { query: publicationRange.extend({ workspace: id.optional() }) });
   add('post', '/api/v1/publications/{id}/schedule', 'schedulePublication', 'Queue a draft for publication or approval', 202,
     mutation, { params: byId, body: scheduleInput });
   add('post', '/api/v1/publications/{id}/reschedule', 'reschedulePublication', 'Change the planned time before publication', 200,

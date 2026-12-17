@@ -9,7 +9,7 @@ import { beginUpload, completeMedia, getMedia } from '../../packages/application
 import { mediaTransfer } from './media-transfer.ts';
 import { inboxFilters, replyInput } from '../../packages/contracts/inbox.ts';
 import { assignThread, listInbox, readThread, queueReply, resolveThread } from '../../packages/inbox/service.ts';
-import { rescheduleInput, scheduleInput } from '../../packages/contracts/publishing.ts';
+import { publicationRange, rescheduleInput, scheduleInput } from '../../packages/contracts/publishing.ts';
 import { adminFor, AppError, listWorkspaces, type Human } from '../../packages/application/identity.ts';
 import { listCredentials, makeCredential, principalForAgentToken, requireScope, revokeCredential } from '../../packages/application/access.ts';
 import { authorizationConsent, authorizationQuery, getOAuthTokens, oauthAuthorize, tokenInput,
@@ -108,10 +108,10 @@ export function publicAccessRoutes(
       if (!account) throw new AppError(404, 'Social account not found.', 'not_found');
       return { account };
     });
-    tool('postset.list_posts', 'Read visible drafts and the publication state of each destination', {
-      workspaceId: z.uuid().optional(),
+    tool('postset.list_posts', 'Read visible drafts and publications. Filter scheduled times with inclusive from and exclusive to.', {
+      workspaceId: z.uuid().optional(), ...publicationRange.shape,
     }, async args => {
-      const [drafts, posts] = await Promise.all([listDrafts(db, agent), publicationList(db, agent, args.workspaceId)]);
+      const [drafts, posts] = await Promise.all([listDrafts(db, agent), publicationList(db, agent, args.workspaceId, args)]);
       return { drafts: args.workspaceId ? drafts.filter(draft => draft.workspaceId === args.workspaceId) : drafts, posts };
     });
     tool('postset.create_draft', 'Save a draft in a granted workspace', {

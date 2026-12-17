@@ -1,6 +1,11 @@
 import { z } from 'zod';
 import { id } from './identity.ts';
 
+export const publicationRange = z.object({
+  from: z.iso.datetime({ offset: true }).optional(),
+  to: z.iso.datetime({ offset: true }).optional(),
+});
+
 export const postStates = [
   'draft', 'pending_approval', 'scheduled', 'publishing', 'published',
   'partially_published', 'failed', 'canceled', 'outcome_unknown',

@@ -1,9 +1,9 @@
 import { Temporal } from '@js-temporal/polyfill';
 import { expectedMedia } from '../media/normalize.ts';
 import { reconcileCredits } from '../billing/usage.ts';
-import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, notInArray, or } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lt, ne, notInArray, or } from 'drizzle-orm';
 import type { z } from 'zod';
-import type { approvalInput, reconcileInput, scheduleInput } from '../contracts/publishing.ts';
+import type { approvalInput, publicationRange, reconcileInput, scheduleInput } from '../contracts/publishing.ts';
 import { AppError, listWorkspaces, mutableWorkspace, workspaceAccess, type Access, type Human } from '../application/identity.ts';
 import { onlyHuman, requireScope } from '../application/access.ts';
 import { canAccessAccount, supportsPublishing, type SocialServices } from '../application/social.ts';
@@ -240,13 +240,17 @@ export async function retryTarget(db: Database, human: Human, postId: string, ta
   });
 }
 
-export async function publicationList(db: Database, human: Human, workspaceId?: string) {
+export async function publicationList(db: Database, human: Human, workspaceId?: string, range: z.infer<typeof publicationRange> = {}) {
   requireScope(human, 'posts:read');
+  const from = range.from && new Date(range.from);
+  const to = range.to && new Date(range.to);
+  if (from && to && from >= to) throw new AppError(400, 'The range must start before it ends.');
   const workspaces = workspaceId ? [await workspaceAccess(db, human, workspaceId)] : await listWorkspaces(db, human);
   if (!workspaces.length) return [];
   const visiblePosts = await db.select().from(posts).where(and(
     inArray(posts.workspaceId, workspaces.map(workspace => workspace.id)), ne(posts.status, 'draft'), isNotNull(posts.scheduledAt),
-  )).orderBy(asc(posts.scheduledAt)).limit(500);
+    from ? gte(posts.scheduledAt, from) : undefined, to ? lt(posts.scheduledAt, to) : undefined,
+  )).orderBy(desc(posts.scheduledAt), desc(posts.id)).limit(500);
   if (!visiblePosts.length) return [];
   const targets = await db.select({
     id: postTargets.id, postId: postTargets.postId, accountId: postTargets.accountId, provider: socialAccounts.provider,

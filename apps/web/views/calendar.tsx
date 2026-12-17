@@ -61,7 +61,8 @@ function secondLine(body: string) {
   return lines[1] ?? '';
 }
 
-export function CalendarPage({ workspace, drafts, posts, edit, viewPost, sunday, hour12, newPost }: {
+export function CalendarPage({ workspace, drafts, posts, edit, viewPost, sunday, hour12, newPost, onRange }: {
+  onRange: (range: { start: string; days: number }) => void;
   workspace: Workspace; drafts: Draft[]; posts: Publication[]; edit: (draft: Draft) => void; viewPost: (post: Publication) => void;
   sunday: boolean; hour12: boolean; newPost: () => void;
 }) {
@@ -113,6 +114,9 @@ export function CalendarPage({ workspace, drafts, posts, edit, viewPost, sunday,
   const gridStart = addDays(monthFirst, -((monthFirst.getUTCDay() + (sunday ? 0 : 6)) % 7));
   const monthDays = Array.from({ length: Math.ceil(((monthFirst.getUTCDay() + (sunday ? 0 : 6)) % 7 + new Date(Date.UTC(anchorDate.getUTCFullYear(), anchorDate.getUTCMonth() + 1, 0)).getUTCDate()) / 7) * 7 },
     (_, index) => addDays(gridStart, index));
+  const visibleDays = view === 'month' ? monthDays : days;
+  const start = keyOf(visibleDays[0]);
+  useEffect(() => { onRange({ start, days: visibleDays.length }); }, [onRange, start, visibleDays.length]);
   const period = view === 'month' ? monthDays.filter(day => day.getUTCMonth() === anchorDate.getUTCMonth()) : days;
   const inPeriod = (item: Item) => period.some(day => keyOf(day) === dateKey(item.at, zone));
   const periodItems = items.filter(inPeriod);

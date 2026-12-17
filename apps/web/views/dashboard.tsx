@@ -1,3 +1,4 @@
+import { Temporal } from '@js-temporal/polyfill';
 import {
   CalendarDays, ChartColumn, Check, ChevronsUpDown, CircleCheck, Inbox, LogOut, Plus, Search, SlidersVertical, Sun,
   User, UserPlus, X,
@@ -7,7 +8,7 @@ import { request, type Identity, type Workspace } from '../client.ts';
 import { realtimeEvent, useRealtime } from '../realtime.ts';
 import { Avatar, WorkspaceMark } from '../ui.tsx';
 import { Composer, type Draft } from './composer.tsx';
-import { Approvals, PublicationDetail, type Publication } from './publications.tsx';
+import { Approvals, dateKey, PublicationDetail, type Publication } from './publications.tsx';
 import { Logo } from './auth.tsx';
 import { Today, type Go } from './today.tsx';
 import { CalendarPage } from './calendar.tsx';
@@ -59,6 +60,22 @@ export function ActionForm({ label, inputs, onSave, danger }: { label: string; i
 
 type Counts = { accounts: Record<string, { total: number; reconnect: number }>; unread: number };
 
+function usePublications(query: string, revision: number, onError: (message: string) => void) {
+  const [result, setResult] = useState<{ query: string; posts: Publication[] }>();
+  useEffect(() => {
+    if (!query) return;
+    let current = true;
+    const load = () => request<{ posts: Publication[] }>('/api/v1/publications?' + query)
+      .then(({ posts }) => { if (current) setResult({ query, posts }); });
+    load().catch(reason => { if (current) onError(reason.message); });
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') load().catch(() => undefined);
+    }, 20000);
+    return () => { current = false; window.clearInterval(timer); };
+  }, [query, revision, onError]);
+  return result?.query === query ? result.posts : [];
+}
+
 export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: { identity: Identity; rewrite: boolean; cloud: boolean; webhookDelivery: boolean; email: boolean }) {
   const [params] = useState(() => new URLSearchParams(location.search));
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
@@ -70,7 +87,7 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
   const linked = (['today', 'calendar', 'inbox', 'approvals', 'analytics'] as const).find(name => name === params.get('view'));
   const [page, setPage] = useState<Page>(initialSection ? 'settings' : linked ?? 'today');
   const [section, setSection] = useState<Section>(initialSection ?? 'Profile');
-  const [publications, setPublications] = useState<Publication[]>([]);
+  const [calendarRange, setCalendarRange] = useState<{ start: string; days: number }>();
   const [viewing, setViewing] = useState<Publication>();
   const [modal, setModal] = useState<'workspace' | 'invite' | 'draft' | 'publication' | 'trash' | 'transfer' | null>(() =>
     sessionStorage.getItem(setupKey) && params.get('settings') === 'accounts' && params.get('workspace') === sessionStorage.getItem(setupKey) ? 'workspace' : null);
@@ -106,17 +123,10 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
     Promise.all([
       request<{ workspaces: Workspace[] }>('/api/v1/workspaces'),
       request<{ drafts: Draft[] }>('/api/v1/drafts'),
-      request<{ posts: Publication[] }>('/api/v1/publications'),
-    ]).then(([space, content, schedule]) => {
-      if (current) { setWorkspaces(space.workspaces); setDrafts(content.drafts); setPublications(schedule.posts); }
+    ]).then(([space, content]) => {
+      if (current) { setWorkspaces(space.workspaces); setDrafts(content.drafts); }
     }).catch(reason => { if (current) setMessage(reason.message); });
-    const timer = window.setInterval(() => {
-      if (document.visibilityState !== 'visible') return;
-      request<{ posts: Publication[] }>('/api/v1/publications').then(({ posts }) => {
-        if (current) setPublications(posts);
-      }).catch(() => undefined);
-    }, 20000);
-    return () => { current = false; window.clearInterval(timer); };
+    return () => { current = false; };
   }, [revision]);
 
   useEffect(() => {
@@ -165,10 +175,24 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
   function viewPost(post: Publication) { setViewing(post); setModal('publication'); }
   function openInvite() { setModal('invite'); setMenu(false); }
 
-  const visiblePosts = publications.filter(post => post.workspaceId === workspace?.id);
+  // Keep recent posts for approvals and search even when browsing another period.
+  const query = workspace ? 'workspace=' + workspace.id : '';
+  const recent = usePublications(query, revision, setMessage);
+  const range = page === 'today' && workspace ? { start: dateKey(new Date(), workspace.timezone), days: 1 }
+    : page === 'calendar' ? calendarRange : undefined;
+  let period = '';
+  if (range && workspace) {
+    const start = Temporal.PlainDate.from(range.start);
+    const from = start.toZonedDateTime(workspace.timezone).toInstant().toString();
+    const to = start.add({ days: range.days }).toZonedDateTime(workspace.timezone).toInstant().toString();
+    period = query + '&' + new URLSearchParams({ from, to });
+  }
+  const inRange = usePublications(period, revision, setMessage);
+  const publications = [...new Map([...recent, ...inRange].map(post => [post.id, post])).values()]
+    .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt));
   const visibleDrafts = drafts.filter(draft => draft.workspaceId === workspace?.id);
   const role = workspace?.role;
-  const reviewCount = visiblePosts.filter(post => post.status === 'pending_approval' && post.canReview).length;
+  const reviewCount = publications.filter(post => post.status === 'pending_approval' && post.canReview).length;
   const nav = [
     { id: 'today', title: 'Today', icon: Sun },
     { id: 'calendar', title: 'Calendar', icon: CalendarDays },
@@ -220,16 +244,16 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
     </aside>
     <main className={`main main-${page}`}>
       {message && <p className="error page-message" role="alert">{message}</p>}
-      {page === 'today' && <Today key={workspace.id} identity={me} workspace={workspace} posts={visiblePosts} drafts={visibleDrafts} hour12={hour12}
+      {page === 'today' && <Today key={workspace.id} identity={me} workspace={workspace} posts={publications} drafts={visibleDrafts} hour12={hour12}
         organizationAdmin={organizationAdmin} inbox={inbox} go={go} newPost={() => edit()} edit={edit} viewPost={viewPost} invite={openInvite} />}
-      {page === 'calendar' && <CalendarPage key={workspace.id} workspace={workspace} drafts={visibleDrafts} posts={visiblePosts} edit={edit}
+      {page === 'calendar' && <CalendarPage key={workspace.id} onRange={setCalendarRange} workspace={workspace} drafts={visibleDrafts} posts={publications} edit={edit}
         viewPost={viewPost} sunday={sunday} hour12={hour12} newPost={() => edit()} />}
       {page === 'inbox' && !inbox && <InboxLocked key={workspace.id} workspace={workspace} identity={me} go={go} />}
       {page === 'inbox' && inbox && <InboxView key={workspace.id} workspace={workspace} identity={me} openPost={id => {
         const post = publications.find(item => item.id === id);
         if (post) { go('calendar'); viewPost(post); }
       }} />}
-      {page === 'approvals' && <Approvals key={workspace.id} workspace={workspace} posts={visiblePosts} changed={() => setRevision(value => value + 1)} hour12={hour12} />}
+      {page === 'approvals' && <Approvals key={workspace.id} workspace={workspace} posts={publications} changed={() => setRevision(value => value + 1)} hour12={hour12} />}
       {page === 'analytics' && <AnalyticsPage key={workspace.id} workspace={workspace} />}
       {page === 'settings' && <Settings section={section} identity={me} workspace={workspace} workspaces={workspaces} cloud={cloud}
         webhookDelivery={webhookDelivery} organizationAdmin={organizationAdmin} revision={revision} changed={() => setRevision(value => value + 1)}

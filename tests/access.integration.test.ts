@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { eq } from 'drizzle-orm';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import postgres from 'postgres';
 import { makeApp } from '../apps/api/app.ts';
@@ -9,6 +10,7 @@ import { issueMaintenanceToken } from '../packages/application/identity.ts';
 import { createVault, randomToken, tokenHash } from '../packages/auth/secrets.ts';
 import { loadConfig } from '../packages/config/index.ts';
 import { connect } from '../packages/database/index.ts';
+import { posts, postTargets, socialAccounts, workspaces } from '../packages/database/schema.ts';
 import type { Storage } from '../packages/storage/index.ts';
 
 const fixtureUrl = process.env.POSTSET_TEST_DATABASE_URL;
@@ -24,7 +26,7 @@ const storage: Storage = {
   },
 };
 
-test('external MCP client uses scoped OAuth with PKCE and immediate revocation', { skip: !fixtureUrl }, async () => {
+test('external MCP client uses scoped OAuth with PKCE and immediate revocation', { skip: !fixtureUrl }, async t => {
   const name = `postset_access_${crypto.randomUUID().replaceAll('-', '')}`;
   const admin = postgres(fixtureUrl!, { max: 1 });
   const url = new URL(fixtureUrl!);
@@ -141,6 +143,34 @@ test('external MCP client uses scoped OAuth with PKCE and immediate revocation',
     const media = await app.request(reading.url, { headers: { authorization: reading.authorization } });
     assert.equal(media.status, 200);
     assert.deepEqual(new Uint8Array(await media.arrayBuffer()), bytes);
+
+    await t.test('REST and MCP list recent publications and filter before the 500 post limit', async () => {
+      const { db } = connection;
+      const [space] = await db.select().from(workspaces).where(eq(workspaces.id, workspace.id));
+      const scope = { workspaceId: space.id, organizationId: space.organizationId };
+      const [account] = await db.insert(socialAccounts).values({
+        ...scope, provider: 'x', label: 'Studio', externalId: '1', scopes: [], status: 'disconnected',
+      }).returning();
+      const rows = Array.from({ length: 503 }, (_, index) => ({
+        ...scope, createdBy: space.createdBy, body: String(index), status: 'scheduled' as const,
+        scheduledAt: new Date(Date.UTC(2030, 0, 1, 0, index)),
+      }));
+      const scheduled = await db.insert(posts).values(rows).returning();
+      await db.insert(postTargets).values(scheduled.map(post => ({
+        ...scope, postId: post.id, accountId: account.id, accountGeneration: account.generation, body: post.body, status: 'scheduled' as const,
+      })));
+      const path = '/api/v1/publications?workspace=' + workspace.id;
+      const recent = await (await call(path, undefined, undefined, apiKey)).json();
+      assert.equal(recent.posts.length, 500);
+      assert.equal(recent.posts[0].body, '502');
+      const range = { from: '2030-01-01T00:01:00Z', to: '2030-01-01T00:03:00Z' };
+      const page = await (await call(path + '&' + new URLSearchParams(range), undefined, undefined, apiKey)).json();
+      const bodies = (page: { posts: { body: string }[] }) => page.posts.map(post => post.body);
+      assert.deepEqual(bodies(page), ['2', '1']);
+      const listed = await external.callTool({ name: 'postset.list_posts', arguments: { workspaceId: workspace.id, ...range } });
+      assert.deepEqual(bodies(JSON.parse((listed.content as { text: string }[])[0].text)), ['2', '1']);
+      assert.equal((await call(path + '&from=invalid', undefined, undefined, apiKey)).status, 400);
+    });
 
     const refresh = { client_id: agent.clientId, resource, grant_type: 'refresh_token', refresh_token: pair.refresh_token };
     const rotated = await token(refresh);
