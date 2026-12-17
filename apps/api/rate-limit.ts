@@ -19,13 +19,13 @@ function endpointClass(context: Context) {
   const path = context.req.path;
   if (path === '/mcp') return 'mcp';
   if (/^\/api\/v1\/inbox(?:\/|$)/.test(path) || /\/(?:inbox|saved-replies)(?:\/|$)/.test(path)) return 'inbox';
-  if (/^\/api\/v1\/webhooks(?:\/|$)/.test(path)) return 'webhook';
+  if (/^\/api\/v1\/(?:webhooks|webhook-endpoints|webhook-deliveries)(?:\/|$)/.test(path)) return 'webhook';
   if (/^\/api\/v1\/(?:publications\/|workspaces\/[^/]+\/posts\/[^/]+\/(?:schedule|publish|cancel|targets\/))/.test(path)) return 'publish';
   return isRead(context.req.method) ? 'read' : 'write';
 }
 
 function isAuthAction(path: string) {
-  return /^\/api\/v1\/(?:maintenance\/reset|agents\/consent(?:\/decision)?|security\/(?:password|backup-codes)|invitations\/(?:preview|accept)|social\/callback\/[^/]+)$/.test(path);
+  return /^\/api\/v1\/(?:maintenance\/reset|agents\/(?:consent(?:\/decision)?|[^/]+\/authorize)|security\/(?:password|backup-codes)|invitations\/(?:preview|accept)|social\/callback\/[^/]+)$/.test(path);
 }
 
 function clientNetwork(context: Context, runtime: Config['runtime']) {
