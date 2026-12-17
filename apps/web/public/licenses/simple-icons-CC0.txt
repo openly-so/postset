@@ -1,0 +1,6 @@
+Network logos (packages/contracts/networks.ts, apps/web/public/brands/*.png) are derived from
+Simple Icons, https://simpleicons.org, released under CC0 1.0 Universal (public domain):
+https://creativecommons.org/publicdomain/zero/1.0/
+
+The logos are trademarks of their respective owners (X Corp., LinkedIn, Meta, Bluesky,
+Google, Pinterest, ByteDance). Postset uses them only to identify the networks it connects to.

@@ -1,0 +1,100 @@
+import { type OpenAPIHono, z } from '@hono/zod-openapi';
+import { id } from '../../packages/contracts/identity.ts';
+import { inboxFilters, replyInput } from '../../packages/contracts/inbox.ts';
+import { mediaIntent } from '../../packages/contracts/media.ts';
+import { postStates, publicationRange, rescheduleInput, scheduleInput, targetStates } from '../../packages/contracts/publishing.ts';
+import { webhookInput } from '../../packages/contracts/webhooks.ts';
+
+export const scopedSecurity: Record<string, string[]>[] = [{ apiKey: [] }, { session: [] }];
+const human: Record<string, string[]>[] = [{ session: [] }];
+const failure = z.object({ error: z.object({ code: z.string(), message: z.string(), requestId: z.string().optional() }) });
+const byId = z.object({ id });
+const nullableTime = z.iso.datetime({ offset: true }).nullable();
+const workspace = z.object({ id, organizationId: id, name: z.string(), timezone: z.string(),
+  status: z.enum(['active', 'archived']), role: z.enum(['admin', 'supervisor', 'editor', 'viewer']),
+  accountScope: z.array(id).nullable(), requiresApproval: z.boolean(), canSelfApprove: z.boolean() });
+const account = z.object({ id, provider: z.string(), label: z.string(), username: z.string().nullable(),
+  status: z.enum(['connected', 'reauthorization_required', 'disconnected']), canPublish: z.boolean() });
+const post = z.object({ id, workspaceId: id, status: z.enum(postStates), body: z.string(), scheduledAt: nullableTime,
+  targets: z.array(z.object({ id, accountId: id, provider: z.string(), body: z.string(), status: z.enum(targetStates),
+    failure: z.string().nullable(), externalId: z.string().nullable() })) });
+const mutation = z.object({ post: z.object({ id, status: z.enum(postStates) }) });
+const thread = z.object({ id, accountId: id, workspaceId: id, author: z.string(), snippet: z.string(),
+  updatedAt: z.iso.datetime({ offset: true }), resolvedAt: nullableTime, assignedTo: z.string().nullable() });
+const endpoint = z.object({ id, url: z.string().url(), workspaceId: id.nullable(), events: z.array(z.string()),
+  createdAt: z.iso.datetime({ offset: true }), disabledAt: nullableTime });
+const delivery = z.object({ id, eventId: id, type: z.string(), status: z.enum(['pending', 'sending', 'delivered', 'failed']),
+  attempts: z.number().int(), statusCode: z.number().int().nullable(), createdAt: z.iso.datetime({ offset: true }) });
+const createdMedia = z.object({ id, uploadUrl: z.string() });
+const finalMedia = z.object({ id, mimeType: z.string(), size: z.number().int() });
+
+export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], options: { media: boolean; webhooks: boolean }) {
+  registry.registerComponent('securitySchemes', 'apiKey', { type: 'http', scheme: 'bearer', bearerFormat: 'Postset API key' });
+  registry.registerComponent('securitySchemes', 'session', { type: 'apiKey', in: 'cookie', name: 'better-auth.session_token',
+    description: 'Postset browser session. HTTPS deployments use a secure cookie.' });
+  function add(method: 'get' | 'post' | 'put', path: string, operationId: string, summary: string, status: number, response?: z.ZodType,
+    request?: { params?: z.ZodObject; query?: z.ZodObject; body?: z.ZodType; binary?: boolean }, security = scopedSecurity) {
+    registry.registerPath({
+      method, path, operationId, summary, security,
+      ...(request ? { request: {
+        params: request.params, query: request.query,
+        ...(request.body ? { body: { required: true, content: {
+          [request.binary ? 'application/octet-stream' : 'application/json']: { schema: request.body },
+        } } } : {}),
+      } } : {}),
+      responses: {
+        [status]: { description: summary, ...(response ? { content: { 'application/json': { schema: response } } } : {}) },
+        default: { description: 'Request could not be completed', content: { 'application/json': { schema: failure } } },
+      },
+    });
+  }
+  add('get', '/api/v1/health', 'health', 'Check PostgreSQL availability', 200, z.object({ status: z.literal('ok') }), undefined, []);
+  add('get', '/api/v1/me', 'identity', 'Read your current identity and organization', 200, z.object({
+    user: z.object({ id: z.string(), name: z.string(), email: z.string().email() }),
+    organization: z.object({ organizationId: id, name: z.string(), role: z.enum(['admin', 'member']) }).nullable(),
+    plan: z.object({ id: z.enum(['starter', 'pro', 'agency']).nullable(), interval: z.enum(['month', 'year']).nullable(), inbox: z.boolean() }).nullable(),
+  }), undefined, human);
+  add('get', '/api/v1/workspaces', 'listWorkspaces', 'List accessible workspaces', 200, z.object({ workspaces: z.array(workspace) }));
+  add('get', '/api/v1/workspaces/{id}/accounts', 'listAccounts', 'List accessible social accounts', 200,
+    z.object({ accounts: z.array(account), canSchedule: z.boolean() }), { params: byId });
+  add('get', '/api/v1/publications', 'listPublications', 'List visible publications and destination status', 200,
+    z.object({ posts: z.array(post) }), { query: publicationRange.extend({ workspace: id.optional() }) });
+  add('post', '/api/v1/publications/{id}/schedule', 'schedulePublication', 'Queue a draft for publication or approval', 202,
+    mutation, { params: byId, body: scheduleInput });
+  add('post', '/api/v1/publications/{id}/reschedule', 'reschedulePublication', 'Change the planned time before publication', 200,
+    mutation, { params: byId, body: rescheduleInput });
+  add('post', '/api/v1/publications/{id}/cancel', 'cancelPublication', 'Cancel pending destinations', 200, mutation, { params: byId });
+  add('get', '/api/v1/inbox', 'listInbox', 'List accessible Inbox conversations', 200,
+    z.object({ threads: z.array(thread) }), { query: inboxFilters });
+  add('get', '/api/v1/inbox/{id}', 'readInbox', 'Read an Inbox conversation', 200,
+    z.object({ conversation: thread, messages: z.array(z.object({ id, text: z.string(), status: z.string(),
+      author: z.string(), direction: z.enum(['inbound', 'outbound']), createdAt: z.iso.datetime({ offset: true }) })) }), { params: byId });
+  add('post', '/api/v1/inbox/{id}/reply', 'queueReply', 'Queue a reply to an incoming message', 202,
+    z.object({ id, status: z.string() }), { params: byId, body: replyInput });
+  add('post', '/api/v1/inbox/{id}/assign', 'assignInbox', 'Assign a conversation to a workspace member', 204,
+    undefined, { params: byId, body: z.object({ userId: z.string().max(200).nullable() }) });
+  add('post', '/api/v1/inbox/{id}/resolve', 'resolveInbox', 'Resolve or reopen a conversation', 204,
+    undefined, { params: byId, body: z.object({ resolved: z.boolean() }) });
+  if (options.media) {
+    add('post', '/api/v1/media/intents', 'uploadIntent', 'Create a media upload intent', 201, createdMedia, { body: mediaIntent });
+    add('put', '/api/v1/media/{id}/content', 'uploadMedia', 'Upload bytes matching the intent checksum and format', 204,
+      undefined, { params: byId, body: z.string().openapi({ format: 'binary' }), binary: true });
+    add('post', '/api/v1/media/{id}/complete', 'completeUpload', 'Mark an uploaded media asset ready', 200, finalMedia, { params: byId });
+    registry.registerPath({ method: 'get', path: '/api/v1/media/{id}/content', summary: 'Download an accessible media asset',
+      operationId: 'downloadMedia', security: scopedSecurity, request: { params: byId },
+      responses: { 200: { description: 'Media bytes with the original content type',
+        content: { 'application/octet-stream': { schema: z.string().openapi({ format: 'binary' }) } } } },
+    });
+  }
+  if (options.webhooks) {
+    add('get', '/api/v1/webhooks', 'listWebhooks', 'List webhook endpoints', 200, z.object({ endpoints: z.array(endpoint) }), undefined, human);
+    add('post', '/api/v1/webhooks', 'registerWebhook', 'Register a signed webhook endpoint', 201,
+      endpoint.extend({ secret: z.string() }), { body: webhookInput }, human);
+    add('get', '/api/v1/webhooks/{id}/deliveries', 'webhookHistory', 'Read recent webhook delivery results', 200,
+      z.object({ deliveries: z.array(delivery) }), { params: byId }, human);
+    add('post', '/api/v1/webhooks/{id}/disable', 'disableWebhook', 'Disable a webhook endpoint', 204, undefined, { params: byId }, human);
+    add('post', '/api/v1/webhooks/{id}/rotate-secret', 'rotateWebhookSecret', 'Replace the webhook signing secret', 200,
+      z.object({ secret: z.string() }), { params: byId }, human);
+    add('post', '/api/v1/webhooks/deliveries/{id}/retry', 'retryWebhook', 'Retry a failed webhook delivery', 204, undefined, { params: byId }, human);
+  }
+}

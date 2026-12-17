@@ -1,0 +1,2 @@
+ALTER TABLE "outbox_events" ADD COLUMN "realtime_at" timestamp with time zone;--> statement-breakpoint
+CREATE INDEX "outbox_realtime_pending" ON "outbox_events" USING btree ("created_at") WHERE "outbox_events"."realtime_at" is null;

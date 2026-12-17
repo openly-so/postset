@@ -1,0 +1,1 @@
+ALTER TABLE "post_targets" ADD COLUMN "tiktok_options" jsonb;
