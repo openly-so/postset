@@ -45,7 +45,7 @@ function causeCode(error: unknown) {
 }
 
 async function backgroundDatabase(config: ReturnType<typeof loadConfig>) {
-  const vault = await createVault(config.encryptionKey);
+  const vault = await createVault(config.encryptionKey, config.previousEncryptionKey);
   for (let attempt = 0; ; attempt++) {
     const connection = connect(config.databaseUrl, 3, 'worker');
     try {
@@ -74,7 +74,7 @@ export default {
       const connection = connect(config.databaseUrl, 4, 'worker');
       close = connection.close;
       step = 'encryption';
-      const vault = await createVault(config.encryptionKey);
+      const vault = await createVault(config.encryptionKey, config.previousEncryptionKey);
       step = 'database validation';
       await validateVault(connection.db, vault);
       if (path === '/api/realtime') return await connectRealtime(request, connection.db, config, vault, env.REALTIME);

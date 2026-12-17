@@ -21,6 +21,7 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "node --env-file-if-exists=.env.local --experimental-transform-types --disable-warning=ExperimentalWarning scripts/migrate.ts",
     "maintenance": "node --env-file-if-exists=.env.local --experimental-transform-types --disable-warning=ExperimentalWarning scripts/maintenance.ts",
+    "secrets:rotate": "node --env-file-if-exists=.env.local --experimental-transform-types --disable-warning=ExperimentalWarning scripts/rotate-secrets.ts",
     "setup:docker": "node scripts/setup-docker.mjs"
   },
   "dependencies": {

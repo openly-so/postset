@@ -21,7 +21,7 @@ import { deliverNotificationEmails, deliverPush, pruneNotifications, queueWeekly
 
 const config = loadConfig(process.env, 'node');
 const { db, close } = connect(config.databaseUrl);
-const vault = await createVault(config.encryptionKey);
+const vault = await createVault(config.encryptionKey, config.previousEncryptionKey);
 await validateVault(db, vault);
 const storage = config.storage ? s3Storage(config.storage) : localStorage(process.env.POSTSET_STORAGE_DIR ?? '.postset/storage');
 const social = config.bluesky ? { ...adapters, bluesky: blueskyProvider(db, vault, config.bluesky).adapter } : adapters;

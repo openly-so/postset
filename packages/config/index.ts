@@ -140,6 +140,7 @@ export function loadConfig(raw: Record<string, unknown>, runtime: Runtime) {
     tregToken: mode === 'self-hosted' ? env.TREG_TOKEN as string | undefined : undefined,
     rateLimit,
     encryptionKey: env.POSTSET_ENCRYPTION_KEY as string | undefined,
+    previousEncryptionKey: env.POSTSET_PREVIOUS_ENCRYPTION_KEY as string | undefined,
   };
 }
 

@@ -34,6 +34,8 @@ if (command === 'web') {
     await close();
   }
   await import('./migrate.ts');
+} else if (command === 'rotate-secrets') {
+  await import('./rotate-secrets.ts');
 } else if (command === 'maintenance') {
   process.argv.splice(2, 1);
   await import('./maintenance.ts');

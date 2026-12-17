@@ -128,3 +128,24 @@ Postset uses shared PostgreSQL counters for technical request limits. The same s
 Use the same positive integer settings across replicas. Authentication also applies endpoint-specific protections for operations such as sign-in and sending recovery email. Docker's bundled proxy sets the client address. In a separate Node deployment, enable `POSTSET_TRUST_PROXY=true` only when the trusted proxy replaces `X-Postset-Client-IP` on every request and the application cannot be reached directly. Workers use Cloudflare's visitor address. IPv6 requests are grouped by /64. Requests without a trusted address share a fallback bucket.
 
 Apply `npm run db:migrate` before starting this version. Docker Compose applies migrations through its `migrate` service. To roll back the request counter migration, stop processes running this version and apply [its rollback SQL](packages/database/migrations/rollback/0032_request_rate_limits.sql) while it is the latest applied migration. The counters are disposable, and the forward migration can be applied again.
+
+## Rotate the deployment encryption key
+
+When upgrading from a release that only reads the legacy encryption format, stop its web and background processes before starting this version.
+
+1. Back up PostgreSQL and retain the current encryption key separately in your secret store. Generate a fresh, random 32-byte key encoded as unpadded base64url. Store the fresh key as `POSTSET_ENCRYPTION_KEY` and the former key as `POSTSET_PREVIOUS_ENCRYPTION_KEY`. The latter is optional during regular operation.
+2. Switch every web and background process, including Workers serving queues and scheduled jobs, to the new configuration. Drain all old instances and in-flight work before continuing so that only the fresh key is used for new writes. Install this release across all processes before enabling rotation. Its encryption code reads both the legacy format and the versioned format it writes.
+3. Run the command from a private operator environment with access to PostgreSQL. For Node or Workers, inject the two keys and the direct `DATABASE_URL` into that environment and run:
+
+   ```sh
+   npm run secrets:rotate
+   ```
+
+   On Docker Compose, use the same project and protected environment file as the running services:
+
+   ```sh
+   docker compose run --rm --no-deps web rotate-secrets
+   ```
+
+   The command updates social credentials, webhook signing secrets, queued email payloads, active OAuth state including Bluesky sessions, and encrypted idempotency responses. It commits batches separately and only replaces the database key check after the scan finishes. After an interruption, rerun with the same pair of keys. Rerunning after success reports zero reciphered records.
+4. After the command succeeds, allow 15 minutes from the last use of the former write key for any outstanding signed media links to expire. Remove `POSTSET_PREVIOUS_ENCRYPTION_KEY` from all runtimes and restart or redeploy. On Workers, explicitly delete the old key binding using `npx wrangler secret delete POSTSET_PREVIOUS_ENCRYPTION_KEY --config .wrangler/postset.json`. Keep the old key in protected offline storage as long as any database backup may require it. Start a fresh publication listing if a cursor issued under the former key returns `invalid_cursor` after that key is removed. A binary rollback to a version that only supports the legacy encryption format requires restoring the corresponding database backup and key together.
