@@ -11,7 +11,8 @@ import type { BlueskyConfig } from './bluesky-config.ts';
 import { ProviderError, rejected, type Adapter } from './provider.ts';
 
 const scope = 'repo:app.bsky.feed.post?action=create';
-const oauthScopes = ['atproto', scope, ...blueskyChatScopes].join(' ');
+const publishingScopes = 'atproto ' + scope;
+const oauthScopes = [publishingScopes, ...blueskyChatScopes].join(' ');
 const callback = '/api/v1/social/callback/bluesky';
 const protectedHosts = new Set(['bsky.social', 'public.api.bsky.app', 'api.bsky.app', 'plc.directory', 'entryway.bsky.social']);
 type WorkspaceScope = { workspaceId: string; organizationId: string; userId?: string };
@@ -105,7 +106,9 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
       lt(blueskySessions.createdAt, new Date(now.getTime() - 30 * 60000))));
     const oauth = await client(crypto.randomUUID(), { workspaceId, organizationId: space.organizationId, userId: human.id });
     try {
-      const url = await oauth.authorize(handle || 'https://bsky.social', { scope: oauthScopes, signal: AbortSignal.timeout(15000) });
+      const url = await oauth.authorize(handle || 'https://bsky.social', {
+        scope: config.messagingPermissions ? oauthScopes : publishingScopes, signal: AbortSignal.timeout(15000),
+      });
       if (!hostedService(url)) throw new ProviderError(false);
       return url.href;
     } catch { throw new AppError(409, 'Bluesky could not authorize this managed account. Check the handle and try again.'); }

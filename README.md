@@ -59,16 +59,18 @@ If Workers cannot reach your SMTP server directly, set `POSTSET_MAIL_VIA_RELAY=t
 | --- | --- | --- | --- |
 | X | Text and up to four supported images | Public mentions and replies with authorized API access | `X_CLIENT_ID`, `X_CLIENT_SECRET` |
 | LinkedIn | Text to a member profile with Share on LinkedIn | Unavailable | `LINKEDIN_CLIENT_ID`, `LINKEDIN_CLIENT_SECRET` |
-| Facebook Pages | Text and an optional JPG or PNG on a selected Page | Public comments and replies on recent posts | `META_APP_ID`, `META_APP_SECRET`, optional `META_INBOX_PERMISSIONS` |
-| Instagram | One JPG and an optional caption on a professional account linked to a Page | Public comments and replies on recent posts | `META_APP_ID`, `META_APP_SECRET`, `META_INSTAGRAM_CONFIG_ID`, optional `META_INBOX_PERMISSIONS` |
+| Facebook Pages | Text and an optional JPG or PNG on a selected Page | Public comments and replies on recent posts, optional Messenger DMs | `META_APP_ID`, `META_APP_SECRET`, optional `META_INBOX_PERMISSIONS` and `META_MESSAGING_PERMISSIONS` |
+| Instagram | One JPG and an optional caption on a professional account linked to a Page | Public comments and replies on recent posts, optional Instagram DMs | `META_APP_ID`, `META_APP_SECRET`, `META_INSTAGRAM_CONFIG_ID`, optional `META_INBOX_PERMISSIONS` and `META_MESSAGING_PERMISSIONS` |
 | Threads | Text | Public mentions and replies with advanced app access | `THREADS_APP_ID`, `THREADS_APP_SECRET`, optional `THREADS_INBOX_PERMISSIONS` |
-| Bluesky | Text on Bluesky-hosted accounts | Unavailable | HTTPS `APP_URL` and an installation-specific ES256 `BLUESKY_PRIVATE_JWK` |
+| Bluesky | Text on Bluesky-hosted accounts | Optional Chat DMs | HTTPS `APP_URL`, an installation-specific ES256 `BLUESKY_PRIVATE_JWK` and optional `BLUESKY_MESSAGING_PERMISSIONS` |
 | Pinterest | One supported image on a selected board | Unavailable | `PINTEREST_APP_ID`, `PINTEREST_APP_SECRET`, optional `PINTEREST_SANDBOX` |
 | YouTube | One MP4 with title, visibility and audience | Unavailable | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, optional `YOUTUBE_PUBLIC_UPLOADS` |
 | Google Business Profile | Standard updates on a selected self-hosted location | Reviews and replies | `GOOGLE_BUSINESS_CLIENT_ID`, `GOOGLE_BUSINESS_CLIENT_SECRET` |
 | TikTok | One MP4 via Direct Post or a draft to complete in TikTok | Unavailable | `TIKTOK_CLIENT_KEY`, `TIKTOK_CLIENT_SECRET`, `TIKTOK_DIRECT_POST` or `TIKTOK_DRAFT_UPLOAD` |
 
 Register the exact OAuth redirect `<APP_URL>/api/v1/social/callback/<provider>` for each app. Connect the account in Workspace Settings. Provider scopes, account permissions, and review status determine which operations are available. For X Activity webhook delivery, register `<APP_URL>/webhooks/x` and subscribe to the authorized mention and reply events. Account-level Inbox polling can also be enabled in Settings.
+
+Direct messaging is off by default. Set `META_MESSAGING_PERMISSIONS=true` only after your Meta app is approved for the messaging permissions of the accounts you connect. Facebook Pages require `pages_messaging`, and Instagram requires `instagram_manage_messages`. Both require `pages_manage_metadata`. `META_INBOX_PERMISSIONS` controls public comments independently. Set `BLUESKY_MESSAGING_PERMISSIONS=true` to request Bluesky Chat scopes. Reconnect existing accounts to grant the new permissions and enable Inbox for the accounts you want to sync.
 
 For TikTok, verify ownership of the HTTPS origin or the `<APP_URL>/api/provider-media/` URL prefix in TikTok for Developers. Enable the operations approved for your app. Set `TIKTOK_PUBLIC_POSTS=true` once the app passes the Direct Post audit. A signed-in person confirms each video. Drafts uploaded to TikTok show as sent to the TikTok inbox until TikTok confirms publication. Google Business Profile requires the self-hosted operator’s approved Google project and a signed-in person for updates and replies.
 

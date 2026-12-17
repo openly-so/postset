@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { syncDirectHistory } from './direct-messages.ts';
-import { endpoint, ProviderError, rejected, type Adapter, type DirectMessage, type Credential, type PublishResult } from './provider.ts';
+import { endpoint, ProviderError, rejected, type Adapter, type Client, type DirectMessage, type Credential, type PublishResult } from './provider.ts';
 
 const graph = 'https://graph.facebook.com/v27.0';
 const numeric = z.string().regex(/^[0-9]{1,25}$/);
@@ -48,8 +48,8 @@ export function metaAdapter(id: 'facebook' | 'instagram', send: typeof fetch = (
     ['pages_manage_engagement', 'pages_read_engagement', 'pages_read_user_content'];
   const messagingScope = instagram ? 'instagram_manage_messages' : 'pages_messaging';
   const messagingScopes = ['pages_manage_metadata', messagingScope, instagram ? 'instagram_basic' : 'pages_read_engagement'];
-  const permitsMessaging = (scopes: string[], client: { inboxPermissions?: boolean }) =>
-    !!client.inboxPermissions && messagingScopes.every(scope => scopes.includes(scope));
+  const permitsMessaging = (scopes: string[], client: Client) =>
+    !!client.messagingPermissions && messagingScopes.every(scope => scopes.includes(scope));
   const pageId = (externalId: string, credential: Credential) => instagram
     ? get(z.object({ id: numeric }), graphUrl('/me', { fields: 'id' }), credential.accessToken).then(page => page.id)
     : Promise.resolve(numeric.parse(externalId));
@@ -70,7 +70,8 @@ export function metaAdapter(id: 'facebook' | 'instagram', send: typeof fetch = (
       return new URL('https://www.facebook.com/v27.0/dialog/oauth?' + new URLSearchParams({
         client_id: client.id, redirect_uri: redirect, state, response_type: 'code',
         scope: [...new Set(['pages_show_list', 'pages_read_engagement', publishScope,
-          ...(instagram ? ['instagram_basic'] : []), ...(client.inboxPermissions ? [...inboxScopes, ...messagingScopes] : [])])].join(','),
+          ...(instagram ? ['instagram_basic'] : []), ...(client.inboxPermissions ? inboxScopes : []),
+          ...(client.messagingPermissions ? messagingScopes : [])])].join(','),
         ...(instagram && client.configurationId ? { config_id: client.configurationId } : {}),
       }));
     },
@@ -100,7 +101,7 @@ export function metaAdapter(id: 'facebook' | 'instagram', send: typeof fetch = (
         for (const candidate of response.data) {
           const canCreate = candidate.tasks.some(task => task === 'CREATE_CONTENT' || task === 'MANAGE');
           const mayModerate = !!client.inboxPermissions && candidate.tasks.some(task => task === 'MODERATE' || task === 'MANAGE');
-          const mayMessage = !!client.inboxPermissions && candidate.tasks.includes('MESSAGING');
+          const mayMessage = !!client.messagingPermissions && candidate.tasks.includes('MESSAGING');
           if (!canCreate && !mayModerate && !mayMessage) continue;
           const account = candidate.instagram_business_account;
           if (instagram && !account) continue;
@@ -110,7 +111,7 @@ export function metaAdapter(id: 'facebook' | 'instagram', send: typeof fetch = (
               const allowed = data.granular_scopes?.find(item => item.scope === scope)?.target_ids;
               return (!allowed || allowed.some(value => value === candidate.id || value === account?.id)) &&
                 (scope !== publishScope || canCreate) && (!inboxScopes.includes(scope) || scope === 'pages_read_engagement' || mayModerate) &&
-                (scope !== messagingScope || mayMessage);
+                (!client.messagingPermissions || scope !== messagingScope || mayMessage);
             });
             const eligible = scopes.includes(publishScope) || (mayModerate && inboxScopes.every(scope => scopes.includes(scope))) || permitsMessaging(scopes, client);
             const candidateExpiry = Math.min(data.expires_at || Infinity, data.data_access_expires_at || Infinity,

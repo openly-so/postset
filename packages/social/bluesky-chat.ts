@@ -36,7 +36,7 @@ export function blueskyChat(restore: RestoreChat): DirectMessageAdapter {
 
   return {
     requiredScopes: { read, send },
-    permits: (scopes, _client, operation) => permits(scopes, operation),
+    permits: (scopes, client, operation) => !!client.messagingPermissions && permits(scopes, operation),
     validateReply(text) {
       return Array.from(new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(text)).length > 1000 ||
         new TextEncoder().encode(text).length > 10000 ? 'Bluesky direct messages support up to 1,000 characters.' : null;

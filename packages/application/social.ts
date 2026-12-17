@@ -93,11 +93,14 @@ export function directMessageProvider(account: AccountState | undefined, service
   const client = services.config.social[connected.provider];
   if (!adapter?.directMessages) throw new AppError(409, 'Direct messaging is unavailable for this provider in Postset.', 'provider_unsupported');
   if (!client) throw new AppError(409, 'This provider is unavailable on this installation.', 'provider_unavailable');
+  if (!client.messagingPermissions) {
+    throw new AppError(409, 'Direct messaging access is disabled on this installation.', 'provider_access_unavailable');
+  }
   const inbox = adapter.directMessages;
   if (!inbox.permits(connected.scopes, client, operation)) {
     const missingScope = inbox.requiredScopes[operation].some(scope => !connected.scopes.includes(scope));
     throw new AppError(409, missingScope ? 'Reconnect this account and grant direct messaging permissions.'
-      : 'Direct messaging access is disabled on this installation.', missingScope ? 'provider_permission_required' : 'provider_access_unavailable');
+      : 'This connection does not have the provider access needed for direct messaging.', missingScope ? 'provider_permission_required' : 'provider_access_unavailable');
   }
   return { adapter, inbox };
 }

@@ -98,12 +98,15 @@ export function loadConfig(raw: Record<string, unknown>, runtime: Runtime) {
       audited: parse(flag, env.TIKTOK_PUBLIC_POSTS ?? 'false', 'TIKTOK_PUBLIC_POSTS'),
     } : undefined;
     if (tiktok && (!appUrl.startsWith('https://') || (!tiktok.direct && !tiktok.upload))) return [];
+    const meta = provider === 'facebook' || provider === 'instagram';
     return [[provider, { id: parse(setting, env[id], id), secret: parse(setting, env[key], key),
       ...(tiktok ? { tiktok } : {}),
       ...(provider === 'threads' && env.THREADS_INBOX_PERMISSIONS
         ? { inboxPermissions: parse(flag, env.THREADS_INBOX_PERMISSIONS, 'THREADS_INBOX_PERMISSIONS') } : {}),
-      ...((provider === 'facebook' || provider === 'instagram') && env.META_INBOX_PERMISSIONS
+      ...(meta && env.META_INBOX_PERMISSIONS
         ? { inboxPermissions: parse(flag, env.META_INBOX_PERMISSIONS, 'META_INBOX_PERMISSIONS') } : {}),
+      ...(meta && env.META_MESSAGING_PERMISSIONS
+        ? { messagingPermissions: parse(flag, env.META_MESSAGING_PERMISSIONS, 'META_MESSAGING_PERMISSIONS') } : {}),
       ...(provider === 'instagram' ? { configurationId: parse(z.string().regex(/^\d+$/), env.META_INSTAGRAM_CONFIG_ID, 'META_INSTAGRAM_CONFIG_ID') } : {}),
       ...(provider === 'pinterest' && env.PINTEREST_SANDBOX ? { sandbox: parse(flag, env.PINTEREST_SANDBOX, 'PINTEREST_SANDBOX') } : {}),
       ...(provider === 'youtube' && env.YOUTUBE_PUBLIC_UPLOADS ? { allowPublicVideo: parse(flag, env.YOUTUBE_PUBLIC_UPLOADS, 'YOUTUBE_PUBLIC_UPLOADS') } : {}),
@@ -116,8 +119,12 @@ export function loadConfig(raw: Record<string, unknown>, runtime: Runtime) {
   } : undefined;
   const legal = env.POSTSET_TERMS_URL && env.POSTSET_PRIVACY_URL
     ? { terms: parse(url, env.POSTSET_TERMS_URL, 'POSTSET_TERMS_URL'), privacy: parse(url, env.POSTSET_PRIVACY_URL, 'POSTSET_PRIVACY_URL') } : undefined;
-  const bluesky = blueskyConfig(env.BLUESKY_PRIVATE_JWK, new URL(appUrl).origin);
-  if (bluesky) social.bluesky = { id: bluesky.origin + '/.well-known/bluesky-client.json', secret: String(env.BLUESKY_PRIVATE_JWK) };
+  const bluesky = blueskyConfig(env.BLUESKY_PRIVATE_JWK, new URL(appUrl).origin,
+    !!env.BLUESKY_PRIVATE_JWK && parse(flag, env.BLUESKY_MESSAGING_PERMISSIONS ?? 'false', 'BLUESKY_MESSAGING_PERMISSIONS'));
+  if (bluesky) social.bluesky = {
+    id: bluesky.origin + '/.well-known/bluesky-client.json', secret: String(env.BLUESKY_PRIVATE_JWK),
+    messagingPermissions: bluesky.messagingPermissions,
+  };
   const rateSetting = (name: string, fallback: number, max = 1_000_000) =>
     parse(z.coerce.number().int().min(1).max(max), env['POSTSET_RATE_LIMIT_' + name] ?? fallback, 'POSTSET_RATE_LIMIT_' + name);
   const rateLimit = {

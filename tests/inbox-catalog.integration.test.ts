@@ -10,9 +10,11 @@ import { issueMaintenanceToken } from '../packages/application/identity.ts';
 import { createVault, randomToken, tokenHash } from '../packages/auth/secrets.ts';
 import { loadConfig } from '../packages/config/index.ts';
 import { connect } from '../packages/database/index.ts';
-import { inboxMessages, inboxSync, inboxThreads, organizationMemberships, organizations, socialAccounts, workspaceMemberships } from '../packages/database/schema.ts';
+import { inboxMessages, inboxSync, inboxThreads, organizationMemberships, organizations, socialAccounts, users, workspaceMemberships } from '../packages/database/schema.ts';
 import { storeInbound } from '../packages/inbox/service.ts';
 import { deliverReply, syncInbox } from '../packages/inbox/worker.ts';
+import { blueskyChatScopes } from '../packages/social/bluesky-chat.ts';
+import { blueskyMetadata, blueskyProvider } from '../packages/social/bluesky.ts';
 import { metaAdapter } from '../packages/social/meta.ts';
 import { xAdapter } from '../packages/social/x.ts';
 
@@ -33,10 +35,10 @@ test('workspace Inbox catalog delivers private messages and enforces REST and MC
   });
   await migrate(db, { migrationsFolder: 'packages/database/migrations' });
   const vault = await createVault(randomToken());
-  const config = loadConfig({ APP_URL: origin, AUTH_SECRET: randomToken(), DATABASE_URL: url.href }, 'node');
-  const client = { id: 'fixture', secret: 'fixture', inboxPermissions: true };
-  config.social.facebook = client;
-  config.social.x = client;
+  const environment = { APP_URL: origin, AUTH_SECRET: randomToken(), DATABASE_URL: url.href,
+    META_APP_ID: 'fixture', META_APP_SECRET: 'fixture', META_INBOX_PERMISSIONS: 'true',
+    X_CLIENT_ID: 'fixture', X_CLIENT_SECRET: 'fixture' };
+  const config = loadConfig({ ...environment, META_MESSAGING_PERMISSIONS: 'true' }, 'node');
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const now = new Date(Date.now() - 60000);
   const updated_time = now.toISOString();
@@ -126,7 +128,7 @@ test('workspace Inbox catalog delivers private messages and enforces REST and MC
     workspaceId: workspace.id, role: 'viewer' });
   const path = `${api}/workspaces/${workspace.id}`;
   const conversations = path + '/conversations';
-  async function account(provider: 'facebook' | 'x', externalId: string, space = workspace, scopes?: string[]) {
+  async function account(provider: 'facebook' | 'x' | 'bluesky', externalId: string, space = workspace, scopes?: string[]) {
     const granted = scopes ?? (provider === 'facebook' ? [...new Set([
       ...facebook.directMessages!.requiredScopes.send, ...facebook.inbox!.requiredScopes!,
     ])] : ['tweet.read', 'tweet.write', 'users.read']);
@@ -214,6 +216,81 @@ test('workspace Inbox catalog delivers private messages and enforces REST and MC
     assert.match(denied.capabilities.readDirectMessages.reason, /grant direct messaging permissions/);
     assert.equal((await caps(messenger.id)).capabilities.sendDirectMessages.allowed, true);
     assert.equal((await expect(call(dmPath, restricted))).capabilities.reply.code, 'insufficient_scope');
+  });
+
+  await t.test('Meta keeps comment access and denies DMs when the installation has opted out', async () => {
+    const disabled = loadConfig(environment, 'node');
+    const withoutMessaging = makeApp(db, disabled, vault, undefined, social);
+    for (const id of [messenger.id, withoutGrant.id]) {
+      const snapshot = await expect(call(path + '/social-accounts/' + id + '/capabilities', operator, undefined, null, withoutMessaging));
+      for (const action of ['readDirectMessages', 'sendDirectMessages']) {
+        assert.deepEqual(snapshot.capabilities[action], {
+          allowed: false, code: 'provider_access_unavailable', reason: 'Direct messaging access is disabled on this installation.',
+        });
+      }
+      assert.equal(snapshot.providerCapabilities.inbox.state, 'available');
+    }
+    const rejected = await expect(call(dmPath + '/messages', operator, { text: 'Disabled' }, 'disabled', withoutMessaging), 409);
+    assert.equal(rejected.error.code, 'provider_access_unavailable');
+    assert.equal(writes, 0);
+    const previous = { public: publicCalls, direct: directPages };
+    t.mock.timers.tick(300001);
+    assert.equal(await syncInbox(db, { ...services, config: disabled }), true);
+    assert.equal(publicCalls, previous.public + 1);
+    assert.equal(directPages, previous.direct);
+  });
+
+  await t.test('Bluesky OAuth sends Chat scopes to PAR only when enabled', async () => {
+    const { privateKey } = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+    const jwk = { ...await crypto.subtle.exportKey('jwk', privateKey), alg: 'ES256', kid: 'fixture-key' };
+    const env = { ...environment, APP_URL: 'https://postset.fixture.invalid', BLUESKY_PRIVATE_JWK: JSON.stringify(jwk) };
+    const issuer = 'https://bsky.social';
+    const requested: string[] = [];
+    const send: typeof fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const endpoint = new URL(request.url);
+      assert.equal(endpoint.origin, issuer);
+      if (endpoint.pathname === '/.well-known/oauth-protected-resource') return new Response(null, { status: 404 });
+      if (endpoint.pathname === '/.well-known/oauth-authorization-server') return Response.json({
+        issuer, authorization_endpoint: issuer + '/authorize', token_endpoint: issuer + '/token',
+        pushed_authorization_request_endpoint: issuer + '/par', require_pushed_authorization_requests: true,
+        token_endpoint_auth_methods_supported: ['private_key_jwt'], token_endpoint_auth_signing_alg_values_supported: ['ES256'],
+        code_challenge_methods_supported: ['S256'], dpop_signing_alg_values_supported: ['ES256'],
+        response_types_supported: ['code'], grant_types_supported: ['authorization_code', 'refresh_token'],
+        authorization_response_iss_parameter_supported: true, client_id_metadata_document_supported: true,
+      });
+      assert.equal(endpoint.pathname, '/par');
+      assert.equal(request.method, 'POST');
+      const body = new URLSearchParams(await request.text());
+      requested.push(body.get('scope')!);
+      return Response.json({ request_uri: 'urn:ietf:params:oauth:request_uri:fixture', expires_in: 60 }, { status: 201 });
+    };
+    const [actor] = await db.select({ id: users.id, email: users.email, name: users.name, emailVerified: users.emailVerified })
+      .from(users).where(eq(users.id, owner.id));
+    const publishingScopes = ['atproto', 'repo:app.bsky.feed.post?action=create'];
+    const allScopes = [...publishingScopes, ...blueskyChatScopes];
+    const chatAccount = await account('bluesky', 'did:plc:fixture', workspace, allScopes);
+    await db.update(socialAccounts).set({ inboxEnabled: true }).where(eq(socialAccounts.id, chatAccount.id));
+    for (const setting of [undefined, 'false', 'true']) {
+      const local = loadConfig({ ...env, BLUESKY_MESSAGING_PERMISSIONS: setting }, 'node');
+      assert.ok(local.bluesky);
+      const enabled = setting === 'true';
+      assert.deepEqual(blueskyMetadata(local.bluesky).scope?.split(' '), allScopes);
+      const provider = blueskyProvider(db, vault, local.bluesky, send);
+      assert.equal(provider.adapter.directMessages?.permits(allScopes, local.social.bluesky, 'send'), enabled);
+      const redirect = new URL(await provider.begin(actor, workspace.id));
+      assert.equal(redirect.pathname, '/authorize');
+      assert.deepEqual(requested.pop()?.split(' '), enabled ? allScopes : publishingScopes);
+      const instance = makeApp(db, local, vault, undefined, social);
+      const snapshot = await expect(call(path + '/social-accounts/' + chatAccount.id + '/capabilities', operator, undefined, null, instance));
+      for (const action of ['readDirectMessages', 'sendDirectMessages']) {
+        assert.equal(snapshot.capabilities[action].allowed, enabled);
+        if (!enabled) {
+          assert.equal(snapshot.capabilities[action].code, 'provider_access_unavailable');
+          assert.match(snapshot.capabilities[action].reason, /disabled on this installation/);
+        }
+      }
+    }
   });
 
   await t.test('REST queues once, delivers once, merges a concurrent provider echo and reuses triage', async () => {
