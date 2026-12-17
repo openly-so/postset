@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { loadStripeConfig } from '../billing/config.ts';
 import { loadCreditPolicy } from '../billing/policy.ts';
 import { blueskyConfig } from '../social/bluesky-config.ts';
+import type { Client } from '../social/provider.ts';
 
 const setting = z.string().trim().min(1);
 const url = z.url({ protocol: /^https?$/ });
@@ -88,7 +89,7 @@ export function loadConfig(raw: Record<string, unknown>, runtime: Runtime) {
     privateKey: parse(vapidKey.length(43), env.POSTSET_VAPID_PRIVATE_KEY, 'POSTSET_VAPID_PRIVATE_KEY'),
   } : undefined;
   const ai = Object.keys(aiSchema.shape).some(key => env[key]) ? parse(aiSchema, env, 'AI') : undefined;
-  const social = Object.fromEntries(Object.entries(providers).flatMap(([provider, [id, key]]) => {
+  const social: Record<string, Client> = Object.fromEntries(Object.entries(providers).flatMap(([provider, [id, key]]) => {
     if (provider === 'google_business' && mode === 'cloud') return [];
     if (provider === 'instagram' && !env.META_INSTAGRAM_CONFIG_ID) return [];
     if (!env[id] && !env[key]) return [];
@@ -120,10 +121,11 @@ export function loadConfig(raw: Record<string, unknown>, runtime: Runtime) {
   const legal = env.POSTSET_TERMS_URL && env.POSTSET_PRIVACY_URL
     ? { terms: parse(url, env.POSTSET_TERMS_URL, 'POSTSET_TERMS_URL'), privacy: parse(url, env.POSTSET_PRIVACY_URL, 'POSTSET_PRIVACY_URL') } : undefined;
   const bluesky = blueskyConfig(env.BLUESKY_PRIVATE_JWK, new URL(appUrl).origin,
-    !!env.BLUESKY_PRIVATE_JWK && parse(flag, env.BLUESKY_MESSAGING_PERMISSIONS ?? 'false', 'BLUESKY_MESSAGING_PERMISSIONS'));
+    !!env.BLUESKY_PRIVATE_JWK && parse(flag, env.BLUESKY_MESSAGING_PERMISSIONS ?? 'false', 'BLUESKY_MESSAGING_PERMISSIONS'),
+    !!env.BLUESKY_PRIVATE_JWK && parse(flag, env.BLUESKY_IMAGE_PERMISSIONS ?? 'false', 'BLUESKY_IMAGE_PERMISSIONS'));
   if (bluesky) social.bluesky = {
     id: bluesky.origin + '/.well-known/bluesky-client.json', secret: String(env.BLUESKY_PRIVATE_JWK),
-    messagingPermissions: bluesky.messagingPermissions,
+    messagingPermissions: bluesky.messagingPermissions, imagePermissions: bluesky.imagePermissions,
   };
   const rateSetting = (name: string, fallback: number, max = 1_000_000) =>
     parse(z.coerce.number().int().min(1).max(max), env['POSTSET_RATE_LIMIT_' + name] ?? fallback, 'POSTSET_RATE_LIMIT_' + name);

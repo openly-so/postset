@@ -2,8 +2,8 @@ import { notifyReconnect } from '../application/notifications.ts';
 import { and, asc, eq, inArray, isNotNull, lte, sql } from 'drizzle-orm';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
 import { posts, postTargets, publishAttempts, scheduledJobs, socialAccounts, users, workspaces } from '../database/schema.ts';
-import { credentialFor, canAccessAccount, type SocialServices } from '../application/social.ts';
-import { needsReview, principalForJob, requireScope } from '../application/access.ts';
+import { credentialFor, canAccessAccount, requirePublishingFormat, type SocialServices } from '../application/social.ts';
+import { capabilityFor, needsReview, principalForJob, requireScope } from '../application/access.ts';
 import { AppError, workspaceAccess } from '../application/identity.ts';
 import { MediaRejected, mediaForDestination, type MediaEngine, type MediaSource } from '../media/normalize.ts';
 import type { Storage } from '../storage/index.ts';
@@ -12,6 +12,7 @@ import { getPostMedia } from './schedule.ts';
 import { publishEvent, syncPostState } from './state.ts';
 import { reconcileCredits, reserveCredits, settleCredits } from '../billing/usage.ts';
 import { providerMediaUrl } from '../media/provider-link.ts';
+import { attachmentFormatFor } from '../contracts/publishing-formats.ts';
 
 type Runtime = SocialServices & { storage: Storage; mediaEngine?: MediaEngine; publishingEnabled: (organizationId: string) => Promise<boolean> };
 type Job = typeof scheduledJobs.$inferSelect;
@@ -243,6 +244,21 @@ export async function deliverPublication(db: Database, jobId: string, runtime: R
     await finishClaim(db, claimed.job, { kind: 'failed', reason: 'media_unavailable' });
     return;
   }
+  const youtube = claimed.target.youtube ?? undefined;
+  const tiktok = claimed.target.tiktok ?? undefined;
+  const attachmentFormat = attachmentFormatFor(account.provider);
+  const format = capabilityFor(() => {
+    requirePublishingFormat(attachmentFormat, media.length, token.credential.scopes, client, runtime.config, !!runtime.mediaEngine);
+  });
+  if (!format.allowed) {
+    const reason = format.code === 'provider_permission_required' ? 'reauthorization_required' : 'media_unavailable';
+    await finishClaim(db, claimed.job, { kind: 'failed', reason });
+    return;
+  }
+  if (attachmentFormat && adapter.validate(claimed.target.body, media, token.credential.scopes, youtube, tiktok, client)) {
+    await finishClaim(db, claimed.job, { kind: 'failed', reason: 'media_unavailable' });
+    return;
+  }
   let sources: MediaSource[];
   try {
     sources = await mediaForDestination(db, runtime.storage, account.provider, media, runtime.mediaEngine);
@@ -255,8 +271,6 @@ export async function deliverPublication(db: Database, jobId: string, runtime: R
     await finishClaim(db, claimed.job, { kind: error instanceof MediaRejected ? 'failed' : 'retry', reason: 'media_unavailable' });
     return;
   }
-  const youtube = claimed.target.youtube ?? undefined;
-  const tiktok = claimed.target.tiktok ?? undefined;
   if ((youtube && youtube.visibility !== 'private' && !client.allowPublicVideo) ||
       adapter.validate(claimed.target.body, sources, token.credential.scopes, youtube, tiktok, client)) {
     await finishClaim(db, claimed.job, { kind: 'failed', reason: 'media_unavailable' });

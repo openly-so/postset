@@ -113,7 +113,7 @@ export function publicAccessRoutes(
       workspaceId: z.uuid(), ...pageInput.shape, limit: pageInput.shape.limit.removeDefault().optional(),
     }, async ({ workspaceId, limit, cursor }, agent) => listAccounts(db, agent, workspaceId, services, await publishing(agent),
       limit !== undefined || cursor ? pageInput.parse({ limit, cursor }) : undefined));
-    tool('postset.get_social_capabilities', 'Inspect a social account available to this agent', {
+    tool('postset.get_social_capabilities', 'Inspect account actions, publishing formats and denial reasons for an accessible social account', {
       workspaceId: z.uuid(), accountId: z.uuid(),
     }, async (args, agent) => {
       const availability = await publishing(agent);

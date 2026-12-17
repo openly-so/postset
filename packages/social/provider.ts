@@ -26,6 +26,7 @@ export type PublishResult =
 export type Delivery = { request: () => Promise<PublishResult> };
 export type Preparation = Delivery | Exclude<PublishResult, { kind: 'published' | 'outcome_unknown' }>;
 export type Client = { id: string; secret: string; inboxPermissions?: boolean; messagingPermissions?: boolean; configurationId?: string; sandbox?: boolean; allowPublicVideo?: boolean;
+  imagePermissions?: boolean;
   tiktok?: { direct: boolean; upload: boolean; audited: boolean } };
 /** `post` is the external id of the post a comment answers, when the provider reports it. */
 export type InboundMessage = { id: string; thread: string; body: string; author: string; createdAt: Date; post?: string };
@@ -81,7 +82,8 @@ export class ProviderError extends Error {
 }
 
 export function endpoint(send: typeof fetch, url: string, init?: RequestInit) {
-  return send(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(10000) });
+  const timeout = AbortSignal.timeout(10000);
+  return send(url, { ...init, redirect: 'error', signal: init?.signal ? AbortSignal.any([timeout, init.signal]) : timeout });
 }
 
 export async function exchangeToken(send: typeof fetch, url: string, body: Record<string, string>, header?: string, fallback?: Credential) {

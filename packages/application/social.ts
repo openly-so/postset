@@ -15,6 +15,8 @@ import {
 import { publishEvent } from '../publishing/state.ts';
 import { tiktokCreator } from '../social/tiktok.ts';
 import type { Capability } from '../contracts/capabilities.ts';
+import { attachmentFormatFor, attachmentFormats, type AttachmentFormat } from '../contracts/publishing-formats.ts';
+import { blueskyImageScope } from '../social/bluesky-config.ts';
 import { entitlement } from '../billing/service.ts';
 import { capabilityFor, onlyHuman, requireScope } from './access.ts';
 import { publishingAvailability, requireConnectionManagement, requireInboxAccess, schedulingCapabilities } from './workspace-capabilities.ts';
@@ -71,6 +73,21 @@ export function requirePublishingAccount<Account extends AccountState>(account: 
     throw new AppError(409, 'Publishing is unavailable for this destination in Cloud.', 'publishing_disabled');
   }
   return { account: connected, adapter, client };
+}
+
+export function requirePublishingFormat(format: AttachmentFormat | undefined, attachmentCount: number, scopes: string[],
+  client: Client, config: SocialServices['config'], canNormalize: boolean) {
+  if (!format || attachmentCount < attachmentFormats[format].minimum) return;
+  if (format === 'instagramCarousel' && !config.appUrl.startsWith('https://')) {
+    throw new AppError(409, 'Instagram carousels require an HTTPS Postset origin so Instagram can retrieve the images.', 'provider_access_unavailable');
+  }
+  if (format === 'blueskyImages') {
+    if (!client.imagePermissions) throw new AppError(409, 'Bluesky images are disabled on this installation.', 'provider_access_unavailable');
+    if (!scopes.includes(blueskyImageScope)) {
+      throw new AppError(409, 'Reconnect Bluesky and grant permission to upload images.', 'provider_permission_required');
+    }
+    if (!canNormalize) throw new AppError(409, 'Bluesky images require the Postset media engine.', 'provider_access_unavailable');
+  }
 }
 
 export function inboxProvider(account: AccountState | undefined, services: SocialServices) {
@@ -163,9 +180,19 @@ function accountView<Row extends AccountState & { inboxEnabled: boolean }>(row: 
   const adapter = services.adapters[row.provider];
   const client = services.config.social[row.provider];
   const providerPublish = capabilityFor(() => { publishingProvider(row, services); });
+  const capabilities = accountActions(row, human, workspace, services, availability, inboxEntitled);
+  const publishingFormats: Partial<Record<AttachmentFormat, Capability>> = {};
+  const format = attachmentFormatFor(row.provider);
+  if (format) {
+    publishingFormats[format] = capabilities.schedule.allowed || capabilities.publish.allowed || capabilities.requestApproval.allowed
+      ? capabilityFor(() => {
+        const { client } = requirePublishingAccount(row, human, services);
+        requirePublishingFormat(format, attachmentFormats[format].minimum, scopes, client, services.config, !!services.canNormalize);
+      }) : capabilities.schedule;
+  }
   return { ...account, canPublish: providerPublish.allowed && (!human.delegation || row.provider !== 'tiktok'),
     supportsInbox: !!client && !!(adapter?.inbox?.permits(scopes, client) || adapter?.directMessages?.permits(scopes, client, 'read')),
-    capabilities: accountActions(row, human, workspace, services, availability, inboxEntitled), usedBy,
+    capabilities, publishingFormats, usedBy,
     publicVideo: row.provider === 'youtube' && !!client?.allowPublicVideo };
 }
 
@@ -240,6 +267,7 @@ export async function socialCapabilities(db: Database, human: Human, workspaceId
     snapshot: {
       provider: account.provider, social_account_id: account.id, checked_at: new Date().toISOString(),
       capabilities: view.capabilities,
+      publishingFormats: view.publishingFormats,
       providerCapabilities: {
         publish: providerState(capabilityFor(() => { publishingProvider(account, services); }),
           adapter && !adapter.permitsPublish ? [adapter.publishScope] : []),

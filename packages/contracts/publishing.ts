@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { id } from './identity.ts';
+import { publicationMediaDescription } from './publishing-formats.ts';
 
 export const pageInput = z.object({
   limit: z.number().int().min(1).max(100).default(50),
@@ -41,7 +42,7 @@ export const tiktokOptions = z.discriminatedUnion('mode', [
   }).refine(options => !options.paidPartnership || ['PUBLIC_TO_EVERYONE', 'MUTUAL_FOLLOW_FRIENDS'].includes(options.privacy),
     'Paid partnerships need public or friends visibility'),
 ]);
-const destination = z.object({ accountId: id, body: z.string().max(20000).optional(), includeMedia: z.boolean().default(true),
+const destination = z.object({ accountId: id, body: z.string().max(20000).optional(), includeMedia: z.boolean().default(true).describe(publicationMediaDescription),
   youtube: youtubeOptions.optional(), tiktok: tiktokOptions.optional(),
 });
 const localTime = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/);

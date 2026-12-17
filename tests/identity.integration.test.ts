@@ -145,7 +145,7 @@ test('identity, tenant integrity, draft revision, password reset and restart on 
     assert.equal((await call(media.uploadUrl, undefined, outsider)).status, 404);
     const attached = await call(`/api/v1/drafts/${draft.id}`, { body: 'Media preview', revision: 2, mediaIds: [media.id] }, owner);
     assert.equal(attached.status, 200);
-    assert.deepEqual((await attached.json()).draft.media, [{ id: media.id, filename: 'pixel.png', mimeType: 'image/png' }]);
+    assert.deepEqual((await attached.json()).draft.media, [{ id: media.id, filename: 'pixel.png', mimeType: 'image/png', size: png.length }]);
     const second = await call('/api/v1/workspaces', { name: 'Another studio', timezone: 'UTC' }, owner);
     const secondWorkspace = (await second.json()).workspace.id;
     // Self-hosted has no plans: no plan details, no workspace limit and an open Inbox.

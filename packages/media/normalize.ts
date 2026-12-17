@@ -1,6 +1,7 @@
 import { and, eq } from 'drizzle-orm';
 import { detectMediaType, objectKey } from '../application/media.ts';
 import { maximumMediaBytes } from '../contracts/media.ts';
+import { attachmentFormats } from '../contracts/publishing-formats.ts';
 import type { Database } from '../database/index.ts';
 import { mediaAssets, mediaVariants } from '../database/schema.ts';
 import type { MediaInfo } from '../social/provider.ts';
@@ -9,9 +10,9 @@ import type { Storage } from '../storage/index.ts';
 type Asset = typeof mediaAssets.$inferSelect;
 export type MediaSource = MediaInfo & { read: () => Promise<ArrayBuffer>; publicUrl?: string };
 export type MediaEngine = { fetch(request: Request): Promise<Response> };
-const transform = 'jpeg-x-v1';
 const normalized = { mimeType: 'image/jpeg', size: 5_000_000 };
 const imageTypes = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const blueskyImage = { mimeType: 'image/jpeg', size: attachmentFormats.blueskyImages.size };
 
 function needsVariant(media: MediaInfo) {
   return imageTypes.has(media.mimeType) && media.size > normalized.size && media.size <= maximumMediaBytes;
@@ -44,7 +45,10 @@ export async function mediaForDestination(db: Database, storage: Storage, provid
   const sources: MediaSource[] = [];
   for (const asset of assets) {
     const source = mediaSource(storage, objectKey(asset), asset);
-    if (provider !== 'x' || !engine || !needsVariant(asset)) {
+    const bluesky = provider === 'bluesky';
+    const transform = bluesky ? 'jpeg-bluesky-v1' : 'jpeg-x-v1';
+    const output = bluesky ? blueskyImage : normalized;
+    if (!engine || (!bluesky && (provider !== 'x' || !needsVariant(asset)))) {
       sources.push(source);
       continue;
     }
@@ -56,19 +60,19 @@ export async function mediaForDestination(db: Database, storage: Storage, provid
       sources.push(mediaSource(storage, variantObjectKey(asset, key), { mimeType: prior.mimeType, size: prior.size }));
       continue;
     }
-    await db.insert(mediaVariants).values({ assetId: asset.id, specification: transform, key, mimeType: normalized.mimeType }).onConflictDoNothing();
+    await db.insert(mediaVariants).values({ assetId: asset.id, specification: transform, key, mimeType: output.mimeType }).onConflictDoNothing();
     const result = await engine.fetch(new Request('http://media-engine:8080/' + transform, {
-      method: 'POST', headers: { 'content-type': asset.mimeType }, body: await source.read(), signal: AbortSignal.timeout(42000),
+      method: 'POST', headers: { 'content-type': asset.mimeType }, body: await source.read(), signal: AbortSignal.timeout(bluesky ? 16000 : 42000),
     }));
     if (result.status === 422) throw new MediaRejected('The image could not be normalized for this destination.');
-    if (!result.ok || result.headers.get('content-type') !== normalized.mimeType) throw new Error('Media engine unavailable');
+    if (!result.ok || result.headers.get('content-type') !== output.mimeType) throw new Error('Media engine unavailable');
     const data = new Uint8Array(await result.arrayBuffer());
-    if (!data.byteLength || data.byteLength > normalized.size || detectMediaType(data) !== normalized.mimeType) {
+    if (!data.byteLength || data.byteLength > output.size || detectMediaType(data) !== output.mimeType) {
       throw new MediaRejected('The media engine produced an invalid image.');
     }
-    await storage.put(variantObjectKey(asset, key), data, normalized.mimeType);
+    await storage.put(variantObjectKey(asset, key), data, output.mimeType);
     await db.update(mediaVariants).set({ size: data.byteLength }).where(where);
-    sources.push(mediaSource(storage, variantObjectKey(asset, key), { mimeType: normalized.mimeType, size: data.byteLength }));
+    sources.push(mediaSource(storage, variantObjectKey(asset, key), { mimeType: output.mimeType, size: data.byteLength }));
   }
   return sources;
 }

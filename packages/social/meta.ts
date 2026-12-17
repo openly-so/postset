@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { attachmentIssue, attachmentFormats } from '../contracts/publishing-formats.ts';
 import { syncDirectHistory } from './direct-messages.ts';
 import { endpoint, ProviderError, rejected, type Adapter, type Client, type DirectMessage, type Credential, type PublishResult } from './provider.ts';
 
@@ -235,7 +236,8 @@ export function metaAdapter(id: 'facebook' | 'instagram', send: typeof fetch = (
       if (instagram) {
         if (!scopes.includes(instagramScope)) return 'Connect an Instagram professional account with permission to publish.';
         if (Array.from(body).length > 2200) return 'Instagram captions support up to 2,200 characters.';
-        if (media.length !== 1 || media.some(item => item.mimeType !== 'image/jpeg' || item.size > 8_000_000)) {
+        if (media.length > 1) return attachmentIssue('instagramCarousel', media);
+        if (media.length !== 1 || media.some(item => item.mimeType !== 'image/jpeg' || item.size < 1 || item.size > attachmentFormats.instagramCarousel.size)) {
           return 'Select one JPG image up to 8 MB for this Instagram account.';
         }
         return null;
@@ -251,12 +253,26 @@ export function metaAdapter(id: 'facebook' | 'instagram', send: typeof fetch = (
       const account = numeric.parse(externalId);
       const asset = media[0];
       if (instagram) {
-        if (!asset?.publicUrl) return { kind: 'failed', reason: 'media_unavailable' };
+        const urls = media.flatMap(item => item.publicUrl ? [item.publicUrl] : []);
+        if (!urls.length || urls.length !== media.length) return { kind: 'failed', reason: 'media_unavailable' };
         const headers = { authorization: 'Bearer ' + credential.accessToken };
+        const signal = AbortSignal.timeout(70000);
+        const create = (fields: Record<string, string>) => endpoint(send, graph + '/' + account + '/media', {
+          method: 'POST', headers, signal, body: new URLSearchParams(fields),
+        });
         let container: string;
         try {
-          const response = await endpoint(send, graph + '/' + account + '/media', { method: 'POST', headers,
-            body: new URLSearchParams({ image_url: asset.publicUrl, caption: body }) });
+          let fields = { image_url: urls[0], caption: body } as Record<string, string>;
+          if (urls.length > 1) {
+            const children: string[] = [];
+            for (const url of urls) {
+              const child = await create({ image_url: url, is_carousel_item: 'true' });
+              if (!child.ok) return rejected(child, false);
+              children.push(z.object({ id: numeric }).parse(await child.json()).id);
+            }
+            fields = { media_type: 'CAROUSEL', children: children.join(','), caption: body };
+          }
+          const response = await create(fields);
           if (!response.ok) return rejected(response, false);
           container = z.object({ id: numeric }).parse(await response.json()).id;
           for (let attempt = 0; attempt < 5; attempt++) {
@@ -272,7 +288,7 @@ export function metaAdapter(id: 'facebook' | 'instagram', send: typeof fetch = (
               } };
             }
             if (status.status_code === 'ERROR' || status.status_code === 'EXPIRED') return { kind: 'failed', reason: 'provider_rejected' };
-            await new Promise(resolve => setTimeout(resolve, 3000));
+            if (attempt < 4) await new Promise(resolve => setTimeout(resolve, 3000));
           }
           return { kind: 'retry', reason: 'provider_unavailable' };
         } catch { return { kind: 'retry', reason: 'provider_unavailable' }; }
