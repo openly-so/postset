@@ -65,8 +65,20 @@ function usePublications(query: string, revision: number, onError: (message: str
   useEffect(() => {
     if (!query) return;
     let current = true;
-    const load = () => request<{ posts: Publication[] }>('/api/v1/publications?' + query)
-      .then(({ posts }) => { if (current) setResult({ query, posts }); });
+    const load = async () => {
+      const params = new URLSearchParams(query);
+      params.set('limit', '100');
+      const posts: Publication[] = [];
+      while (current) {
+        const page = await request<{ posts: Publication[]; pagination: { next_cursor: string | null } }>('/api/v1/publications?' + params);
+        posts.push(...page.posts);
+        if (!page.pagination.next_cursor) {
+          if (current) setResult({ query, posts });
+          return;
+        }
+        params.set('cursor', page.pagination.next_cursor);
+      }
+    };
     load().catch(reason => { if (current) onError(reason.message); });
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') load().catch(() => undefined);

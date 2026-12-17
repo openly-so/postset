@@ -1,3 +1,5 @@
+import type { Vault } from '../auth/secrets.ts';
+import { writeOnce, type Idempotency } from './idempotency.ts';
 import { and, desc, eq, gt, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import { randomToken, tokenHash } from '../auth/secrets.ts';
@@ -48,14 +50,18 @@ export async function insertCredential(tx: DatabaseTransaction, organizationId: 
   return credential;
 }
 
-export async function makeCredential(db: Database, human: Human, input: z.infer<typeof createAccessInput>) {
+export async function makeCredential(db: Database, human: Human, input: z.infer<typeof createAccessInput>,
+  idempotency?: { request: Idempotency; vault: Vault }, verify?: () => Promise<unknown>) {
   onlyHuman(human);
-  const admin = await adminFor(db, human);
-  const key = input.kind === 'api_key' ? `psk_${randomToken()}` : null;
-  const clientId = input.kind === 'agent' ? input.clientId ?? `postset_${randomToken()}` : null;
   return db.transaction(async tx => {
-    const credential = await insertCredential(tx, admin.organizationId, human, input, key, clientId);
-    return { id: credential.id, name: credential.name, clientId, key };
+    const admin = await adminFor(tx, human);
+    return writeOnce(tx, human, admin.organizationId, 'POST /api/v1/access', idempotency?.request, async () => {
+      await verify?.();
+      const key = input.kind === 'api_key' ? `psk_${randomToken()}` : null;
+      const clientId = input.kind === 'agent' ? input.clientId ?? `postset_${randomToken()}` : null;
+      const credential = await insertCredential(tx, admin.organizationId, human, input, key, clientId);
+      return { id: credential.id, name: credential.name, clientId, key };
+    }, { vault: idempotency?.vault });
   });
 }
 

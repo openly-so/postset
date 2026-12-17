@@ -1,3 +1,4 @@
+import { pruneIdempotencyRequests } from '../../packages/application/idempotency.ts';
 import { collectMetrics } from '../../packages/publishing/metrics.ts';
 import { deliverNotificationEmails, deliverPush, pruneNotifications, queueWeeklySummaries } from '../../packages/application/notifications.ts';
 import { loadConfig } from '../../packages/config/index.ts';
@@ -123,7 +124,10 @@ export default {
       await deliverPush(connection.db, config.push, config.appUrl);
       await deliverNotificationEmails(connection.db, vault, config.appUrl, !!config.smtp || !!mail);
       await queueWeeklySummaries(connection.db, vault, config.appUrl, !!config.smtp || !!mail);
-      if (new Date().getUTCMinutes() === 0) await pruneNotifications(connection.db);
+      if (new Date().getUTCMinutes() === 0) {
+        await pruneNotifications(connection.db);
+        await pruneIdempotencyRequests(connection.db);
+      }
       for (let count = 0; count < 20; count++) {
         if (!await deliverEmail(connection.db, config.smtp, vault, mail)) break;
       }

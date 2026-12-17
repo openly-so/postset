@@ -7,12 +7,13 @@ import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import { asc, eq } from 'drizzle-orm';
 import postgres from 'postgres';
 import { makeApp } from '../apps/api/app.ts';
+import { pruneIdempotencyRequests } from '../packages/application/idempotency.ts';
 import { issueMaintenanceToken } from '../packages/application/identity.ts';
-import { createVault, randomToken, validateVault } from '../packages/auth/secrets.ts';
+import { createVault, randomToken, tokenHash, validateVault } from '../packages/auth/secrets.ts';
 import { loadConfig } from '../packages/config/index.ts';
 import { localStorage } from '../packages/storage/local.ts';
 import { connect } from '../packages/database/index.ts';
-import { emailDeliveries, organizations, posts, users, workspaceMemberships } from '../packages/database/schema.ts';
+import { emailDeliveries, idempotencyRequests, organizations, posts, users, workspaceMemberships } from '../packages/database/schema.ts';
 
 const database = process.env.POSTSET_TEST_DATABASE_URL;
 const origin = 'http://localhost:3000';
@@ -44,6 +45,7 @@ test('identity, tenant integrity, draft revision, password reset and restart on 
       if (body !== undefined) {
         headers.set('origin', requestOrigin);
         headers.set('content-type', 'application/json');
+        headers.set('Idempotency-Key', crypto.randomUUID());
       }
       if (cookie) headers.set('cookie', cookie);
       return server.request(new Request(origin + path, { method: body === undefined ? 'GET' : 'POST',
@@ -69,18 +71,43 @@ test('identity, tenant integrity, draft revision, password reset and restart on 
     const created = await call('/api/v1/drafts', { workspaceId: workspace.id, body: 'Weekend post' }, owner);
     assert.equal(created.status, 201);
     const { draft } = await created.json();
-    const repeated = (body: string) => app.request(origin + '/api/v1/drafts', {
-      method: 'POST', headers: { origin, cookie: owner, 'content-type': 'application/json', 'Idempotency-Key': 'fixture-key' },
+    const repeated = (body: string, key = 'fixture-key') => app.request(origin + '/api/v1/drafts', {
+      method: 'POST', headers: { origin, cookie: owner, 'content-type': 'application/json', 'Idempotency-Key': key },
       body: JSON.stringify({ workspaceId: workspace.id, body }),
     });
     const copies = await Promise.all([repeated('Same draft'), repeated('Same draft')]);
     assert.deepEqual(copies.map(response => response.status), [201, 201]);
     const [copy1, copy2] = await Promise.all(copies.map(response => response.json()));
     assert.deepEqual(copy1, copy2);
-    assert.equal((await repeated('Changed draft')).status, 409);
+    const conflict = await repeated('Changed draft');
+    assert.equal(conflict.status, 409);
+    assert.equal((await conflict.json()).error.code, 'idempotency_key_conflict');
+    const [existing] = await first.db.select().from(posts).where(eq(posts.id, copy1.draft.id));
+    const legacy = { workspaceId: workspace.id, body: existing.body, mediaIds: [] };
+    await first.db.insert(idempotencyRequests).values({
+      operation: 'draft.create', organizationId: existing.organizationId, userId: existing.createdBy, key: 'legacy',
+      fingerprint: await tokenHash(JSON.stringify(legacy)), response: copy1.draft,
+    });
+    const legacyReplay = await repeated(existing.body, 'legacy');
+    assert.equal(legacyReplay.status, 201);
+    assert.deepEqual(await legacyReplay.json(), copy1);
+
+    await first.db.update(idempotencyRequests).set({ createdAt: new Date(0) }).where(eq(idempotencyRequests.key, 'fixture-key'));
+    const expired = await repeated('New draft after expiry');
+    assert.equal(expired.status, 201);
+    assert.notEqual((await expired.json()).draft.id, existing.id);
+    await first.db.update(idempotencyRequests).set({ createdAt: new Date(0) }).where(eq(idempotencyRequests.key, 'legacy'));
+    await pruneIdempotencyRequests(first.db);
+    assert.equal((await first.db.select().from(idempotencyRequests).where(eq(idempotencyRequests.key, 'legacy'))).length, 0);
     const api = await call('/api/v1/openapi.json');
     assert.equal(api.status, 200);
-    assert.ok((await api.json()).paths['/api/v1/drafts/{id}']);
+    const paths = (await api.json()).paths;
+    assert.ok(paths['/api/v1/drafts/{id}']);
+    const header = (path: string) => paths[path].post.parameters.find((parameter: { name: string }) => parameter.name === 'Idempotency-Key');
+    assert.equal(header('/api/v1/drafts')?.required, true);
+    assert.equal(header('/api/v1/publications/{id}/schedule')?.required, true);
+    assert.equal(header('/api/v1/publications/{id}/reschedule')?.required, false);
+    assert.ok(paths['/api/v1/publications'].get.parameters.some((parameter: { name: string }) => parameter.name === 'cursor'));
     assert.equal((await call(`/api/v1/drafts/${draft.id}`, { body: 'Updated', revision: 1 }, owner)).status, 200);
     assert.equal((await call(`/api/v1/drafts/${draft.id}`, { body: 'Old tab', revision: 1 }, owner)).status, 409);
     assert.equal((await first.db.select().from(posts).where(eq(posts.id, draft.id)))[0].body, 'Updated');

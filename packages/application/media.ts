@@ -1,7 +1,9 @@
+import type { Vault } from '../auth/secrets.ts';
+import { writeOnce, type Idempotency } from './idempotency.ts';
 import { and, eq, gt } from 'drizzle-orm';
 import type { z } from 'zod';
 import { mediaIntent, maximumMediaBytes } from '../contracts/media.ts';
-import type { Database } from '../database/index.ts';
+import type { Database, DatabaseTransaction } from '../database/index.ts';
 import { mediaAssets } from '../database/schema.ts';
 import type { Storage } from '../storage/index.ts';
 import { AppError, mutableWorkspace, workspaceAccess, type Human } from './identity.ts';
@@ -19,17 +21,19 @@ export function detectMediaType(bytes: Uint8Array) {
   return null;
 }
 
-export async function beginUpload(db: Database, human: Human, input: z.infer<typeof mediaIntent>) {
+export async function beginUpload<T extends { id: string } = { id: string }>(db: Database, human: Human, input: z.infer<typeof mediaIntent>, idempotency?: Idempotency, response?: (id: string) => Promise<T>, vault?: Vault) {
   return db.transaction(async tx => {
     const workspace = await mutableWorkspace(tx, human, input.workspaceId, 'compose');
-    const [item] = await tx.insert(mediaAssets).values({
-      ...input, organizationId: workspace.organizationId, createdBy: human.id, expiresAt: new Date(Date.now() + 30 * 60_000),
-    }).returning({ id: mediaAssets.id });
-    return item;
+    return writeOnce(tx, human, workspace.organizationId, 'POST /api/v1/media/intents', idempotency, async () => {
+      const [item] = await tx.insert(mediaAssets).values({
+        ...input, organizationId: workspace.organizationId, createdBy: human.id, expiresAt: new Date(Date.now() + 30 * 60_000),
+      }).returning({ id: mediaAssets.id });
+      return response ? response(item.id) : item;
+    }, { vault });
   });
 }
 
-async function ownedAsset(db: Database, human: Human, id: string, write: boolean) {
+async function ownedAsset(db: Database | DatabaseTransaction, human: Human, id: string, write: boolean) {
   const [item] = await db.select().from(mediaAssets).where(eq(mediaAssets.id, id));
   if (!item || (write && item.createdBy !== human.id) || (!write && item.status !== 'ready')) {
     throw new AppError(404, 'Media not found');
@@ -77,11 +81,15 @@ export async function uploadMedia(db: Database, storage: Storage, human: Human, 
   ));
 }
 
-export async function completeMedia(db: Database, human: Human, id: string) {
-  const item = await ownedAsset(db, human, id, true);
-  if (item.status === 'pending') throw new AppError(409, 'Upload the file before completing the intent');
-  await db.update(mediaAssets).set({ status: 'ready' }).where(and(eq(mediaAssets.id, id), eq(mediaAssets.status, 'uploaded')));
-  return { id: item.id, mimeType: item.mimeType, size: item.size };
+export async function completeMedia(db: Database, human: Human, id: string, idempotency?: Idempotency) {
+  return db.transaction(async tx => {
+    const item = await ownedAsset(tx, human, id, true);
+    return writeOnce(tx, human, item.organizationId, `POST /api/v1/media/${id.toLowerCase()}/complete`, idempotency, async () => {
+      if (item.status === 'pending') throw new AppError(409, 'Upload the file before completing the intent');
+      await tx.update(mediaAssets).set({ status: 'ready' }).where(and(eq(mediaAssets.id, id), eq(mediaAssets.status, 'uploaded')));
+      return { id: item.id, mimeType: item.mimeType, size: item.size };
+    });
+  });
 }
 
 export async function getMedia(db: Database, storage: Storage, human: Human, id: string) {

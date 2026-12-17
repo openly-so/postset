@@ -1,3 +1,4 @@
+import { writeOnce, type Idempotency } from '../application/idempotency.ts';
 import { and, asc, desc, eq, inArray, isNull, lte, or } from 'drizzle-orm';
 import type { z } from 'zod';
 import { randomToken, type Vault } from '../auth/secrets.ts';
@@ -17,19 +18,23 @@ function publicResponse(endpoint: typeof webhookEndpoints.$inferSelect) {
   return { id, url, workspaceId, events, disabledAt, createdAt };
 }
 
-export async function registerWebhook(db: Database, human: Human, input: z.infer<typeof webhookInput>, vault: Vault, egress: Egress) {
-  const organization = await adminFor(db, human);
-  if (input.workspaceId) await workspaceAccess(db, human, input.workspaceId, 'manage');
-  let url: string;
-  try { url = endpointUrl(input.url).href; await egress.validate(url); }
-  catch { throw new AppError(400, 'Enter a publicly reachable HTTPS webhook URL.', 'invalid_webhook_url'); }
-  const secret = 'whsec_' + randomToken();
-  const id = crypto.randomUUID();
-  const [endpoint] = await db.insert(webhookEndpoints).values({
-    id, organizationId: organization.organizationId, workspaceId: input.workspaceId, events: input.events,
-    url, encryptedSecret: await vault.seal(secret, `webhook:${id}`),
-  }).returning();
-  return { ...publicResponse(endpoint), secret };
+export async function registerWebhook(db: Database, human: Human, input: z.infer<typeof webhookInput>, vault: Vault, egress: Egress, idempotency?: Idempotency) {
+  return db.transaction(async tx => {
+    const organization = await adminFor(tx, human);
+    if (input.workspaceId) await workspaceAccess(tx, human, input.workspaceId, 'manage');
+    return writeOnce(tx, human, organization.organizationId, 'POST /api/v1/webhooks', idempotency, async () => {
+      let url: string;
+      try { url = endpointUrl(input.url).href; await egress.validate(url); }
+      catch { throw new AppError(400, 'Enter a publicly reachable HTTPS webhook URL.', 'invalid_webhook_url'); }
+      const secret = 'whsec_' + randomToken();
+      const id = crypto.randomUUID();
+      const [endpoint] = await tx.insert(webhookEndpoints).values({
+        id, organizationId: organization.organizationId, workspaceId: input.workspaceId, events: input.events,
+        url, encryptedSecret: await vault.seal(secret, `webhook:${id}`),
+      }).returning();
+      return { ...publicResponse(endpoint), secret };
+    }, { vault });
+  });
 }
 
 export async function listWebhooks(db: Database, human: Human) {
@@ -50,12 +55,16 @@ export async function webhookHistory(db: Database, human: Human, endpointId: str
     .where(eq(webhookDeliveries.endpointId, endpoint.id)).orderBy(desc(webhookDeliveries.createdAt)).limit(50);
 }
 
-export async function disableWebhook(db: Database, human: Human, endpointId: string) {
-  const organization = await adminFor(db, human);
-  const [disabled] = await db.update(webhookEndpoints).set({ disabledAt: new Date() })
-    .where(and(eq(webhookEndpoints.id, endpointId), eq(webhookEndpoints.organizationId, organization.organizationId)))
-    .returning({ id: webhookEndpoints.id });
-  if (!disabled) throw new AppError(404, 'Webhook endpoint not found.');
+export async function disableWebhook(db: Database, human: Human, endpointId: string, idempotency?: Idempotency) {
+  return db.transaction(async tx => {
+    const organization = await adminFor(tx, human);
+    return writeOnce(tx, human, organization.organizationId, `POST /api/v1/webhooks/${endpointId.toLowerCase()}/disable`, idempotency, async () => {
+      const [disabled] = await tx.update(webhookEndpoints).set({ disabledAt: new Date() })
+        .where(and(eq(webhookEndpoints.id, endpointId), eq(webhookEndpoints.organizationId, organization.organizationId)))
+        .returning({ id: webhookEndpoints.id });
+      if (!disabled) throw new AppError(404, 'Webhook endpoint not found.');
+    });
+  });
 }
 
 export async function rotateWebhookSecret(db: Database, human: Human, endpointId: string, vault: Vault) {
@@ -74,17 +83,21 @@ export async function rotateWebhookSecret(db: Database, human: Human, endpointId
   });
 }
 
-export async function retryWebhook(db: Database, human: Human, deliveryId: string) {
-  const organization = await adminFor(db, human);
-  const [row] = await db.select({ delivery: webhookDeliveries }).from(webhookDeliveries)
-    .innerJoin(webhookEndpoints, eq(webhookDeliveries.endpointId, webhookEndpoints.id))
-    .where(and(eq(webhookDeliveries.id, deliveryId), eq(webhookEndpoints.organizationId, organization.organizationId),
-      isNull(webhookEndpoints.disabledAt)));
-  if (!row) throw new AppError(404, 'Webhook delivery not found.');
-  if (Date.now() - row.delivery.createdAt.getTime() >= maxAge) throw new AppError(409, 'The delivery retry window ended.');
-  const [changed] = await db.update(webhookDeliveries).set({ status: 'pending', dueAt: new Date() })
-    .where(and(eq(webhookDeliveries.id, deliveryId), eq(webhookDeliveries.status, 'failed'))).returning({ id: webhookDeliveries.id });
-  if (!changed) throw new AppError(409, 'This delivery cannot be retried now.');
+export async function retryWebhook(db: Database, human: Human, deliveryId: string, idempotency?: Idempotency) {
+  return db.transaction(async tx => {
+    const organization = await adminFor(tx, human);
+    return writeOnce(tx, human, organization.organizationId, `POST /api/v1/webhooks/deliveries/${deliveryId.toLowerCase()}/retry`, idempotency, async () => {
+      const [row] = await tx.select({ delivery: webhookDeliveries }).from(webhookDeliveries)
+        .innerJoin(webhookEndpoints, eq(webhookDeliveries.endpointId, webhookEndpoints.id))
+        .where(and(eq(webhookDeliveries.id, deliveryId), eq(webhookEndpoints.organizationId, organization.organizationId),
+          isNull(webhookEndpoints.disabledAt)));
+      if (!row) throw new AppError(404, 'Webhook delivery not found.');
+      if (Date.now() - row.delivery.createdAt.getTime() >= maxAge) throw new AppError(409, 'The delivery retry window ended.');
+      const [changed] = await tx.update(webhookDeliveries).set({ status: 'pending', dueAt: new Date() })
+        .where(and(eq(webhookDeliveries.id, deliveryId), eq(webhookDeliveries.status, 'failed'))).returning({ id: webhookDeliveries.id });
+      if (!changed) throw new AppError(409, 'This delivery cannot be retried now.');
+    });
+  });
 }
 
 export async function fanoutEvents(db: Database) {

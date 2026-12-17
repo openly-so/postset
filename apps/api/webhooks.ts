@@ -1,3 +1,4 @@
+import { restIdempotency } from './idempotency.ts';
 import { OpenAPIHono } from '@hono/zod-openapi';
 import { z } from 'zod';
 import type { Context } from 'hono';
@@ -19,19 +20,19 @@ export function webhookRoutes(app: OpenAPIHono<{ Variables: { human: Human } }>,
 ) {
   app.get('/api/v1/webhooks', async context => context.json({ endpoints: await listWebhooks(db, context.get('human')) }));
   app.post('/api/v1/webhooks', async context => context.json(
-    await registerWebhook(db, context.get('human'), await input(context, webhookInput), vault, egress), 201));
+    await registerWebhook(db, context.get('human'), await input(context, webhookInput), vault, egress, await restIdempotency(context, true)), 201));
   app.get('/api/v1/webhooks/:id/deliveries', async context => context.json({
     deliveries: await webhookHistory(db, context.get('human'), id(context.req.param('id'))),
   }));
   app.post('/api/v1/webhooks/:id/disable', async context => {
-    await disableWebhook(db, context.get('human'), id(context.req.param('id')));
+    await disableWebhook(db, context.get('human'), id(context.req.param('id')), await restIdempotency(context));
     return context.body(null, 204);
   });
   app.post('/api/v1/webhooks/:id/rotate-secret', async context => context.json(
     await rotateWebhookSecret(db, context.get('human'), id(context.req.param('id')), vault),
   ));
   app.post('/api/v1/webhooks/deliveries/:id/retry', async context => {
-    await retryWebhook(db, context.get('human'), id(context.req.param('id')));
+    await retryWebhook(db, context.get('human'), id(context.req.param('id')), await restIdempotency(context));
     return context.body(null, 204);
   });
 }

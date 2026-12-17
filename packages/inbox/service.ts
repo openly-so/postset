@@ -1,3 +1,4 @@
+import { writeOnce, type Idempotency } from '../application/idempotency.ts';
 import { and, asc, desc, eq, ilike, inArray, isNull, isNotNull, lte, or, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import { onlyHuman, requireScope } from '../application/access.ts';
@@ -204,54 +205,58 @@ export async function storeInbound(tx: DatabaseTransaction, account: Account, in
   return true;
 }
 
-export async function queueReply(db: Database, human: Human, threadId: string, input: z.infer<typeof replyInput>, mode: Mode, services: SocialServices) {
+export async function queueReply(db: Database, human: Human, threadId: string, input: z.infer<typeof replyInput>, mode: Mode, services: SocialServices, idempotency?: Idempotency) {
   requireScope(human, 'inbox:reply');
   return db.transaction(async tx => {
     const { thread, workspace } = await threadAccess(tx, human, threadId, mode, true);
     await mutableWorkspace(tx, human, workspace.id, 'compose');
-    const [locked] = await tx.select().from(inboxThreads).where(eq(inboxThreads.id, thread.id)).for('update');
-    if (!locked || locked.resolvedAt) throw new AppError(409, 'Reopen this conversation before replying.');
-    const [source] = await tx.select().from(inboxMessages).where(and(eq(inboxMessages.id, input.replyTo),
-      eq(inboxMessages.threadId, threadId), eq(inboxMessages.direction, 'inbound')));
-    const [account] = await tx.select().from(socialAccounts).where(eq(socialAccounts.id, thread.accountId));
-    const adapter = account && services.adapters[account.provider];
-    const client = account && services.config.social[account.provider];
-    if (!source?.externalId || !account?.inboxEnabled || account.status !== 'connected' || !client || !adapter?.inbox?.permits(account.scopes, client)) {
-      throw new AppError(409, 'This account cannot reply to the selected message.');
-    }
-    if (mode === 'cloud' && services.config.policy?.costs[account.provider]?.reply === undefined) {
-      throw new AppError(409, 'Cloud reply execution is unavailable for this account.', 'reply_unavailable');
-    }
-    const issue = adapter.inbox.validateReply ? adapter.inbox.validateReply(input.text) : adapter.validate(input.text, [], account.scopes);
-    if (issue) throw new AppError(400, issue);
-    const [prior] = await tx.select().from(inboxMessages).where(and(eq(inboxMessages.threadId, thread.id), eq(inboxMessages.requestId, input.requestId)));
-    if (prior) {
-      if (prior.createdBy !== human.id || prior.credentialId !== (human.delegation?.id ?? null) || prior.text !== input.text || prior.replyExternalId !== source.externalId) {
-        throw new AppError(409, 'This request identifier was used for another reply.');
+    return writeOnce(tx, human, workspace.organizationId, `POST /api/v1/inbox/${threadId.toLowerCase()}/reply`, idempotency, async () => {
+      const [locked] = await tx.select().from(inboxThreads).where(eq(inboxThreads.id, thread.id)).for('update');
+      if (!locked || locked.resolvedAt) throw new AppError(409, 'Reopen this conversation before replying.');
+      const [source] = await tx.select().from(inboxMessages).where(and(eq(inboxMessages.id, input.replyTo),
+        eq(inboxMessages.threadId, threadId), eq(inboxMessages.direction, 'inbound')));
+      const [account] = await tx.select().from(socialAccounts).where(eq(socialAccounts.id, thread.accountId));
+      const adapter = account && services.adapters[account.provider];
+      const client = account && services.config.social[account.provider];
+      if (!source?.externalId || !account?.inboxEnabled || account.status !== 'connected' || !client || !adapter?.inbox?.permits(account.scopes, client)) {
+        throw new AppError(409, 'This account cannot reply to the selected message.');
       }
-      return { id: prior.id, status: prior.status };
-    }
-    const [reply] = await tx.insert(inboxMessages).values({
-      threadId, accountId: account.id, workspaceId: workspace.id, organizationId: workspace.organizationId,
-      replyExternalId: source.externalId, direction: 'outbound', text: input.text, author: human.name, createdBy: human.id,
-      generation: account.generation, requestId: input.requestId, status: 'pending',
-      credentialId: human.delegation?.id, familyId: human.delegation?.familyId,
-    }).returning();
-    return { id: reply.id, status: reply.status };
+      if (mode === 'cloud' && services.config.policy?.costs[account.provider]?.reply === undefined) {
+        throw new AppError(409, 'Cloud reply execution is unavailable for this account.', 'reply_unavailable');
+      }
+      const issue = adapter.inbox.validateReply ? adapter.inbox.validateReply(input.text) : adapter.validate(input.text, [], account.scopes);
+      if (issue) throw new AppError(400, issue);
+      const [prior] = await tx.select().from(inboxMessages).where(and(eq(inboxMessages.threadId, thread.id), eq(inboxMessages.requestId, input.requestId)));
+      if (prior) {
+        if (prior.createdBy !== human.id || prior.credentialId !== (human.delegation?.id ?? null) || prior.text !== input.text || prior.replyExternalId !== source.externalId) {
+          throw new AppError(409, 'This request identifier was used for another reply.');
+        }
+        return { id: prior.id, status: prior.status };
+      }
+      const [reply] = await tx.insert(inboxMessages).values({
+        threadId, accountId: account.id, workspaceId: workspace.id, organizationId: workspace.organizationId,
+        replyExternalId: source.externalId, direction: 'outbound', text: input.text, author: human.name, createdBy: human.id,
+        generation: account.generation, requestId: input.requestId, status: 'pending',
+        credentialId: human.delegation?.id, familyId: human.delegation?.familyId,
+      }).returning();
+      return { id: reply.id, status: reply.status };
+    });
   });
 }
 
-export async function resolveThread(db: Database, human: Human, threadId: string, resolved: boolean, mode: Mode) {
+export async function resolveThread(db: Database, human: Human, threadId: string, resolved: boolean, mode: Mode, idempotency?: Idempotency) {
   requireScope(human, 'inbox:resolve');
   return db.transaction(async tx => {
-    const { thread } = await threadAccess(tx, human, threadId, mode, false);
+    const { thread, workspace } = await threadAccess(tx, human, threadId, mode, false);
     await mutableWorkspace(tx, human, thread.workspaceId, 'compose');
-    await tx.update(inboxThreads).set({ resolvedAt: resolved ? new Date() : null }).where(eq(inboxThreads.id, thread.id));
-    await publishEvent(tx, thread, resolved ? 'inbox.conversation.resolved' : 'inbox.conversation.reopened', { accountId: thread.accountId });
+    return writeOnce(tx, human, workspace.organizationId, `POST /api/v1/inbox/${threadId.toLowerCase()}/resolve`, idempotency, async () => {
+      await tx.update(inboxThreads).set({ resolvedAt: resolved ? new Date() : null }).where(eq(inboxThreads.id, thread.id));
+      await publishEvent(tx, thread, resolved ? 'inbox.conversation.resolved' : 'inbox.conversation.reopened', { accountId: thread.accountId });
+    });
   });
 }
 
-export async function inboxAssignees(db: Database, human: Human, threadId: string, mode: Mode) {
+export async function inboxAssignees(db: Store, human: Human, threadId: string, mode: Mode) {
   requireScope(human, 'inbox:assign');
   const { thread, workspace } = await threadAccess(db, human, threadId, mode, false);
   if (workspace.role === 'editor') throw new AppError(403, 'Only reviewers can assign conversations.');
@@ -269,14 +274,19 @@ export async function inboxAssignees(db: Database, human: Human, threadId: strin
   return result;
 }
 
-export async function assignThread(db: Database, human: Human, threadId: string, userId: string | null, mode: Mode) {
-  const eligible = await inboxAssignees(db, human, threadId, mode);
-  if (userId && !eligible.some(user => user.id === userId)) throw new AppError(409, 'That member cannot access this conversation.');
+export async function assignThread(db: Database, human: Human, threadId: string, userId: string | null, mode: Mode, idempotency?: Idempotency) {
   await db.transaction(async tx => {
-    const { thread } = await threadAccess(tx, human, threadId, mode, false);
+    const { thread, workspace } = await threadAccess(tx, human, threadId, mode, false);
+    if (workspace.role === 'editor') throw new AppError(403, 'Only reviewers can assign conversations.');
     await mutableWorkspace(tx, human, thread.workspaceId, 'compose');
-    await tx.update(inboxThreads).set({ assignedTo: userId }).where(eq(inboxThreads.id, thread.id));
-    await publishEvent(tx, thread, 'inbox.conversation.assigned', { accountId: thread.accountId });
+    return writeOnce(tx, human, workspace.organizationId, `POST /api/v1/inbox/${threadId.toLowerCase()}/assign`, idempotency, async () => {
+      if (userId) {
+        const eligible = await inboxAssignees(tx, human, threadId, mode);
+        if (!eligible.some(user => user.id === userId)) throw new AppError(409, 'That member cannot access this conversation.');
+      }
+      await tx.update(inboxThreads).set({ assignedTo: userId }).where(eq(inboxThreads.id, thread.id));
+      await publishEvent(tx, thread, 'inbox.conversation.assigned', { accountId: thread.accountId });
+    });
   });
 }
 

@@ -22,9 +22,11 @@ export class RequestError extends Error {
 }
 
 export async function request<T>(path: string, body?: unknown): Promise<T> {
-  const response = await fetch(path, body === undefined ? undefined : {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-  });
+  const headers = body === undefined ? undefined : {
+    'Content-Type': 'application/json',
+    'Idempotency-Key': Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join(''),
+  };
+  const response = await fetch(path, headers ? { method: 'POST', headers, body: JSON.stringify(body) } : undefined);
   const result = response.status === 204 ? undefined : await response.json().catch(() => undefined);
   if (!response.ok) {
     throw new RequestError(response.status, result?.error?.message ?? result?.message ?? 'Could not complete the request.');
