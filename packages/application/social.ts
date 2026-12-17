@@ -17,7 +17,7 @@ import { tiktokCreator } from '../social/tiktok.ts';
 import type { Capability } from '../contracts/capabilities.ts';
 import { entitlement } from '../billing/service.ts';
 import { capabilityFor, onlyHuman, requireScope } from './access.ts';
-import { publishingAvailability, requireConnectionManagement, schedulingCapabilities } from './workspace-capabilities.ts';
+import { publishingAvailability, requireConnectionManagement, requireInboxAccess, schedulingCapabilities } from './workspace-capabilities.ts';
 import { AppError, mutableWorkspace, requireWorkspaceOperation, workspaceAccess, type Access, type Human, type WorkspaceAccess } from './identity.ts';
 
 export const canAccessAccount = (access: Access, accountId: string) => access.accountScope === null || access.accountScope.includes(accountId);
@@ -87,12 +87,34 @@ export function inboxProvider(account: AccountState | undefined, services: Socia
   return { adapter, inbox: adapter.inbox };
 }
 
+export function directMessageProvider(account: AccountState | undefined, services: SocialServices, operation: 'read' | 'send') {
+  const connected = requireConnected(account);
+  const adapter = services.adapters[connected.provider];
+  const client = services.config.social[connected.provider];
+  if (!adapter?.directMessages) throw new AppError(409, 'Direct messaging is unavailable for this provider in Postset.', 'provider_unsupported');
+  if (!client) throw new AppError(409, 'This provider is unavailable on this installation.', 'provider_unavailable');
+  const inbox = adapter.directMessages;
+  if (!inbox.permits(connected.scopes, client, operation)) {
+    const missingScope = inbox.requiredScopes[operation].some(scope => !connected.scopes.includes(scope));
+    throw new AppError(409, missingScope ? 'Reconnect this account and grant direct messaging permissions.'
+      : 'Direct messaging access is disabled on this installation.', missingScope ? 'provider_permission_required' : 'provider_access_unavailable');
+  }
+  return { adapter, inbox };
+}
+
+export function requireInboxProvider(account: AccountState | undefined, services: SocialServices) {
+  if (capabilityFor(() => { directMessageProvider(account, services, 'read'); }).allowed) return;
+  if (account && !services.adapters[account.provider]?.inbox && services.adapters[account.provider]?.directMessages) {
+    directMessageProvider(account, services, 'read');
+  } else inboxProvider(account, services);
+}
+
 export function requireInboxSync(workspace: WorkspaceAccess, entitled: boolean) {
   requireConnectionManagement(workspace);
   if (!entitled) throw new AppError(409, 'Your Cloud plan does not include Inbox synchronization.', 'inbox_unavailable');
 }
 
-function accountActions(account: AccountState, human: Human, workspace: WorkspaceAccess,
+function accountActions(account: AccountState & { inboxEnabled: boolean }, human: Human, workspace: WorkspaceAccess,
   services: SocialServices, availability: Capability, inboxEntitled: boolean) {
   const scheduling = schedulingCapabilities(human, workspace, availability);
   function forAccount(action: Capability) {
@@ -105,8 +127,23 @@ function accountActions(account: AccountState, human: Human, workspace: Workspac
     requestApproval: forAccount(scheduling.requestApproval),
     reconnect: capabilityFor(() => { requireConnectionManagement(workspace); getAdapter(services, account.provider); }),
     disconnect: capabilityFor(() => requireWorkspaceOperation(workspace, 'manage')),
-    enableInbox: capabilityFor(() => { onlyHuman(human); requireInboxSync(workspace, inboxEntitled); inboxProvider(account, services); }),
+    enableInbox: capabilityFor(() => { onlyHuman(human); requireInboxSync(workspace, inboxEntitled); requireInboxProvider(account, services); }),
     disableInbox: capabilityFor(() => { onlyHuman(human); requireWorkspaceOperation(workspace, 'manage'); }),
+    readDirectMessages: capabilityFor(() => {
+      requireScope(human, 'inbox:read');
+      requireInboxAccess(workspace, inboxEntitled);
+      directMessageProvider(account, services, 'read');
+    }),
+    sendDirectMessages: capabilityFor(() => {
+      requireScope(human, 'inbox:reply');
+      requireWorkspaceOperation(workspace, 'compose');
+      requireInboxAccess(workspace, inboxEntitled);
+      directMessageProvider(account, services, 'send');
+      if (!account.inboxEnabled) throw new AppError(409, 'Enable Inbox for this account before replying.', 'inbox_disabled');
+      if (services.config.mode === 'cloud' && services.config.policy?.costs[account.provider]?.reply === undefined) {
+        throw new AppError(409, 'Cloud reply execution is unavailable for this account.', 'reply_unavailable');
+      }
+    }),
   };
 }
 
@@ -117,14 +154,14 @@ function providerState(decision: Capability, required_scopes: string[]) {
   return { state, reason: decision.reason, required_scopes };
 }
 
-function accountView<Row extends AccountState>(row: Row, human: Human, workspace: WorkspaceAccess,
+function accountView<Row extends AccountState & { inboxEnabled: boolean }>(row: Row, human: Human, workspace: WorkspaceAccess,
   services: SocialServices, availability: Capability, inboxEntitled: boolean, usedBy: { members: number; agents: number } | null) {
   const { scopes, ...account } = row;
   const adapter = services.adapters[row.provider];
   const client = services.config.social[row.provider];
   const providerPublish = capabilityFor(() => { publishingProvider(row, services); });
   return { ...account, canPublish: providerPublish.allowed && (!human.delegation || row.provider !== 'tiktok'),
-    supportsInbox: !!client && !!adapter?.inbox?.permits(scopes, client),
+    supportsInbox: !!client && !!(adapter?.inbox?.permits(scopes, client) || adapter?.directMessages?.permits(scopes, client, 'read')),
     capabilities: accountActions(row, human, workspace, services, availability, inboxEntitled), usedBy,
     publicVideo: row.provider === 'youtube' && !!client?.allowPublicVideo };
 }
@@ -203,7 +240,12 @@ export async function socialCapabilities(db: Database, human: Human, workspaceId
       providerCapabilities: {
         publish: providerState(capabilityFor(() => { publishingProvider(account, services); }),
           adapter && !adapter.permitsPublish ? [adapter.publishScope] : []),
-        inbox: providerState(capabilityFor(() => { inboxProvider(account, services); }), adapter?.inbox?.requiredScopes ?? []),
+        inbox: providerState(capabilityFor(() => { requireInboxProvider(account, services); }),
+          adapter?.inbox?.requiredScopes ?? adapter?.directMessages?.requiredScopes.read ?? []),
+        readDirectMessages: providerState(capabilityFor(() => { directMessageProvider(account, services, 'read'); }),
+          adapter?.directMessages?.requiredScopes.read ?? []),
+        sendDirectMessages: providerState(capabilityFor(() => { directMessageProvider(account, services, 'send'); }),
+          adapter?.directMessages?.requiredScopes.send ?? []),
       },
     },
   };
@@ -382,7 +424,8 @@ export async function credentialFor(db: Database, account: SocialAccount, adapte
   if (account.status !== 'connected' || !account.credentials) return { kind: 'reauthorize' };
   const context = accountContext(account.workspaceId, account.provider, account.externalId);
   const credential = credentialSchema.parse(JSON.parse(await vault.open(account.credentials, context)));
-  const canUse = (scopes: string[]) => supportsPublishing(adapter, client, scopes) || adapter.inbox?.permits(scopes, client);
+  const canUse = (scopes: string[]) => supportsPublishing(adapter, client, scopes) || adapter.inbox?.permits(scopes, client) ||
+    adapter.directMessages?.permits(scopes, client, 'read') || adapter.directMessages?.permits(scopes, client, 'send');
   if (!canUse(credential.scopes)) return { kind: 'reauthorize' };
   if (credential.expiresAt > Date.now() + 120000) return { kind: 'ready', credential };
 

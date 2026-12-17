@@ -29,14 +29,26 @@ export type Client = { id: string; secret: string; inboxPermissions?: boolean; c
   tiktok?: { direct: boolean; upload: boolean; audited: boolean } };
 /** `post` is the external id of the post a comment answers, when the provider reports it. */
 export type InboundMessage = { id: string; thread: string; body: string; author: string; createdAt: Date; post?: string };
+export type InboxSyncInput = { externalId: string; credential: Credential; newest?: string; page?: string };
+type InboxPage<Message> = { messages: Message[]; next?: string; newest?: string };
 export type InboxAdapter = {
   requiredScopes?: string[];
   permits(scopes: string[], client?: Client): boolean;
   validateReply?(body: string): string | null;
-  sync(input: { externalId: string; credential: Credential; newest?: string; page?: string }): Promise<{
-    messages: InboundMessage[]; next?: string; newest?: string;
-  }>;
+  sync(input: InboxSyncInput): Promise<InboxPage<InboundMessage>>;
   reply(input: { externalId: string; text: string; replyTo: string; credential: Credential }): Promise<PublishResult>;
+};
+
+export type DirectMessage = Omit<InboundMessage, 'post'> & {
+  direction: 'inbound' | 'outbound'; participant?: string;
+};
+export type DirectMessageAdapter = {
+  requiredScopes: { read: string[]; send: string[] };
+  permits(scopes: string[], client: Client, operation: 'read' | 'send'): boolean;
+  validateReply(body: string): string | null;
+  windowMs?: number;
+  sync(input: InboxSyncInput): Promise<InboxPage<DirectMessage>>;
+  send(input: { externalId: string; thread: string; text: string; credential: Credential }): Promise<PublishResult>;
 };
 export type Adapter = {
   id: 'x' | 'linkedin' | 'threads' | 'bluesky' | 'facebook' | 'instagram' | 'pinterest' | 'youtube' | 'google_business' | 'tiktok';
@@ -45,6 +57,7 @@ export type Adapter = {
   providerDownloads?: boolean;
   discoveryMaximum?: number;
   inbox?: InboxAdapter;
+  directMessages?: DirectMessageAdapter;
   permitsPublish?(scopes: string[], client: Client): boolean;
   status?(credential: Credential, reference: string): Promise<PublishResult>;
   authorize(client: Client, input: { redirect: string; state: string; challenge: string }): URL;

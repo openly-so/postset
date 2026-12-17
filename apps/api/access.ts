@@ -14,8 +14,9 @@ import { mediaIntent } from '../../packages/contracts/media.ts';
 import { beginUpload, completeMedia, getMedia } from '../../packages/application/media.ts';
 import type { requestLimiter } from './rate-limit.ts';
 import { mediaTransfer } from './media-transfer.ts';
-import { inboxFilters, replyInput } from '../../packages/contracts/inbox.ts';
-import { assignThread, listInbox, readThread, queueReply, resolveThread } from '../../packages/inbox/service.ts';
+import { assignConversationInput, commentReplyInput, conversationPageInput, directMessageInput, inboxFilters, replyInput,
+  resolveConversationInput } from '../../packages/contracts/inbox.ts';
+import { assignThread, getConversation, listConversations, listInbox, listMessages, readThread, queueReply, resolveThread } from '../../packages/inbox/service.ts';
 import { pageInput, publicationPageInput, publishPostInput, rescheduleInput, scheduleInput } from '../../packages/contracts/publishing.ts';
 import { AppError, listWorkspaces, type Human } from '../../packages/application/identity.ts';
 import { listCredentials, makeCredential, principalForAgentToken, recordCredentialUse, requireScope, revokeCredential } from '../../packages/application/access.ts';
@@ -177,22 +178,67 @@ export function publicAccessRoutes(
         return mediaTransfer(services.vault, agent, appUrl, args.mediaId, 'read');
       });
     }
+    const conversation = { workspaceId: z.uuid(), conversationId: z.uuid() };
+    async function limitInbox(agent: Human, workspaceId = '') {
+      const limited = await limiter.principal(context, agent, workspaceId);
+      if (limited) throw new AppError(429, 'Too many Inbox writes. Try again later.', 'rate_limited');
+    }
+    tool('postset.list_conversations', 'List a page of accessible Inbox conversations in a workspace', {
+      workspaceId: z.uuid(), ...conversationPageInput.shape,
+    }, ({ workspaceId, ...args }, agent) => listConversations(db, agent, workspaceId, args, mode, services));
+    tool('postset.get_conversation', 'Read an Inbox conversation and its available actions', conversation,
+      ({ workspaceId, conversationId }, agent) => getConversation(db, agent, workspaceId, conversationId, mode, services));
+    tool('postset.list_messages', 'List a page of messages in an Inbox conversation, newest first', { ...conversation, ...pageInput.shape },
+      ({ workspaceId, conversationId, ...args }, agent) => listMessages(db, agent, workspaceId, conversationId, args, mode, services));
+    tool('postset.reply_to_comment', 'Queue a reply to a public comment or reply', {
+      ...conversation, ...commentReplyInput.shape, idempotencyKey,
+    }, async ({ workspaceId, conversationId, idempotencyKey: key, ...args }, agent) => {
+      await limitInbox(agent, workspaceId);
+      return queueReply(db, agent, conversationId, { ...args, requestId: crypto.randomUUID() }, mode, services,
+        await fingerprintRequest(key, args), { workspaceId, kind: 'public' });
+    });
+    tool('postset.send_message', 'Queue a direct message in an existing private conversation', {
+      ...conversation, ...directMessageInput.shape, idempotencyKey,
+    }, async ({ workspaceId, conversationId, idempotencyKey: key, ...args }, agent) => {
+      await limitInbox(agent, workspaceId);
+      return queueReply(db, agent, conversationId, { ...args, requestId: crypto.randomUUID() }, mode, services,
+        await fingerprintRequest(key, args), { workspaceId, kind: 'direct' });
+    });
+    tool('postset.assign_conversation', 'Assign an Inbox conversation to a workspace member', {
+      ...conversation, ...assignConversationInput.shape, idempotencyKey,
+    }, async ({ workspaceId, conversationId, userId, idempotencyKey: key }, agent) => {
+      await limitInbox(agent, workspaceId);
+      await assignThread(db, agent, conversationId, userId, mode, await fingerprintRequest(key, { userId }), workspaceId);
+      return { assigned: true };
+    });
+    tool('postset.resolve_conversation', 'Resolve or reopen an Inbox conversation', {
+      ...conversation, ...resolveConversationInput.shape, idempotencyKey,
+    }, async ({ workspaceId, conversationId, resolved, idempotencyKey: key }, agent) => {
+      await limitInbox(agent, workspaceId);
+      await resolveThread(db, agent, conversationId, resolved, mode, await fingerprintRequest(key, { resolved }), workspaceId);
+      return { resolved };
+    });
     tool('postset.list_inbox_threads', 'List Inbox conversations available to this agent', inboxFilters.shape,
       (args, agent) => listInbox(db, agent, args, mode));
     tool('postset.read_inbox_thread', 'Read visible messages in one Inbox conversation',
       { threadId: z.uuid() }, (args, agent) => readThread(db, agent, args.threadId, mode, services));
     tool('postset.reply_to_inbox_thread', 'Queue a reply to an incoming Inbox message', {
       threadId: z.uuid(), ...replyInput.shape, idempotencyKey,
-    }, async ({ threadId, idempotencyKey: key, ...args }, agent) => queueReply(db, agent, threadId, args, mode, services, await fingerprintRequest(key, args)));
+    }, async ({ threadId, idempotencyKey: key, ...args }, agent) => {
+      await limitInbox(agent);
+      return queueReply(db, agent, threadId, args, mode, services, await fingerprintRequest(key, args));
+    });
     tool('postset.assign_inbox_thread', 'Assign a conversation to a workspace member', {
       threadId: z.uuid(), userId: z.string().max(200).nullable(), idempotencyKey: optionalKey,
     }, async ({ threadId, userId, idempotencyKey: key }, agent) => {
+      await limitInbox(agent);
       await assignThread(db, agent, threadId, userId, mode, await mutation(key, { userId }));
       return { assigned: true };
     });
     tool('postset.resolve_inbox_thread', 'Mark a conversation done or reopen it', {
       threadId: z.uuid(), resolved: z.boolean(), idempotencyKey: optionalKey,
     }, async ({ threadId, resolved, idempotencyKey: key }, agent) => {
+      await limitInbox(agent);
       await resolveThread(db, agent, threadId, resolved, mode, await mutation(key, { resolved }));
       return { resolved };
     });

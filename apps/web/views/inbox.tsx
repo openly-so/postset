@@ -91,7 +91,9 @@ export function InboxView({ workspace, identity, openPost }: { workspace: Worksp
   const inbound = [...(shown?.messages ?? [])].reverse().find(message => message.direction === 'inbound');
   const last = shown?.messages.at(-1);
   const provider = shown?.conversation.provider ?? active?.provider ?? 'x';
-  const external = shown && postUrl(provider, shown.post?.externalId ?? shown.conversation.externalId);
+  const direct = shown?.conversation.kind === 'message';
+  const replyTo = inbound?.author ?? shown?.conversation.author;
+  const external = shown && !direct && postUrl(provider, shown.post?.externalId ?? shown.conversation.externalId);
 
   useEffect(() => {
     const refresh = () => setRevision(value => value + 1);
@@ -189,8 +191,8 @@ export function InboxView({ workspace, identity, openPost }: { workspace: Worksp
 
   function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!inbound || !reply.trim()) return;
-    void act('reply', { replyTo: inbound.id, text: reply, requestId: requestId.current }, true);
+    if ((!inbound && !direct) || !reply.trim()) return;
+    void act('reply', { ...(!direct && inbound ? { replyTo: inbound.id } : {}), text: reply, requestId: requestId.current }, true);
   }
 
   const toggleAccount = (id: string) => setHidden(previous => { const next = new Set(previous); if (next.has(id)) next.delete(id); else next.add(id); return next; });
@@ -261,10 +263,10 @@ export function InboxView({ workspace, identity, openPost }: { workspace: Worksp
             {shown.capabilities.reconcile.allowed && message.status === 'outcome_unknown' && <ReconcileForm busy={busy} save={value => void act(`replies/${message.id}/reconcile`, value)} />}
           </div>)}</div>
         </div>
-        {shown.capabilities.reply.allowed && inbound ? <form className="ib-reply" onSubmit={send}>
+        {shown.capabilities.reply.allowed && (inbound || direct) ? <form className="ib-reply" onSubmit={send}>
           {(suggested || thinking) && <span className="ib-suggested"><Sparkles size={13} />{thinking ? 'Drafting a reply…' : <><b>Suggested reply</b> in your brand voice</>}</span>}
           <div className="ib-box">
-            <textarea ref={box} maxLength={2000} rows={3} value={reply} disabled={thinking} aria-label={`Reply to ${inbound.author}`} placeholder={`Reply to ${inbound.author}…`}
+            <textarea ref={box} maxLength={2000} rows={3} value={reply} disabled={thinking} aria-label={`Reply to ${replyTo}`} placeholder={`Reply to ${replyTo}…`}
               onChange={event => { setReply(event.target.value); if (!event.target.value) setSuggested(false); }} />
             {linking && <div className="ib-inline"><input className="input" type="url" value={link} autoFocus placeholder="https://" aria-label="Link to insert"
               onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); if (link) { insert(link); setLink(''); setLinking(false); } } if (event.key === 'Escape') setLinking(false); }}
@@ -295,7 +297,7 @@ export function InboxView({ workspace, identity, openPost }: { workspace: Worksp
               <button type="button" className="chip" aria-expanded={linking} onClick={() => { setLinking(!linking); setLibrary(false); }}><Link2 size={13} />Add link</button>
               <button type="button" className="chip" aria-expanded={library} onClick={() => { setLibrary(!library); setLinking(false); setNaming(null); }}>Saved replies</button>
               <span className="page-spacer" />
-              <button className="btn btn-accent tall" disabled={busy || thinking || !reply.trim()}>{busy ? 'Sending…' : 'Send reply'}</button>
+              <button className="btn btn-accent tall" disabled={busy || thinking || !reply.trim()}>{busy ? 'Sending…' : direct ? 'Send message' : 'Send reply'}</button>
             </div>
           </div>
         </form> : shown.conversation.resolvedAt ? <p className="ib-closed">Marked done. Reopen it to reply.</p>

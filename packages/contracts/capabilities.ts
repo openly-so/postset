@@ -24,7 +24,7 @@ export const destinationCapabilities = z.object({ retry: capability, reconcile: 
 
 export const accountCapabilities = z.object({
   schedule: capability, publish: capability, requestApproval: capability, reconnect: capability, disconnect: capability,
-  enableInbox: capability, disableInbox: capability,
+  enableInbox: capability, disableInbox: capability, readDirectMessages: capability, sendDirectMessages: capability,
 });
 
 const providerCapability = z.object({
@@ -36,7 +36,9 @@ const providerCapability = z.object({
 export const socialCapabilityResponse = z.object({
   provider: z.string(), social_account_id: z.uuid(), checked_at: z.iso.datetime(),
   capabilities: accountCapabilities,
-  providerCapabilities: z.object({ publish: providerCapability, inbox: providerCapability }),
+  providerCapabilities: z.object({
+    publish: providerCapability, inbox: providerCapability, readDirectMessages: providerCapability, sendDirectMessages: providerCapability,
+  }),
 });
 
 export const inboxCapabilities = z.object({

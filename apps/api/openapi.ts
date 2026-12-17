@@ -6,7 +6,8 @@ import { idempotencyKey } from '../../packages/contracts/idempotency.ts';
 import { accountCapabilities, capability, destinationCapabilities, inboxCapabilities, publicationCapabilities, socialCapabilityResponse, workspaceCapabilities } from '../../packages/contracts/capabilities.ts';
 import { draft, draftRead, draftUpdate, workspaceDraftCreate } from '../../packages/contracts/posts.ts';
 import { id } from '../../packages/contracts/identity.ts';
-import { inboxFilters, replyInput } from '../../packages/contracts/inbox.ts';
+import { assignConversationInput, conversationMessageInput, conversationPageQuery, conversationTypes, inboxFilters, replyInput,
+  resolveConversationInput } from '../../packages/contracts/inbox.ts';
 import { mediaIntent, workspaceMediaIntent } from '../../packages/contracts/media.ts';
 import { approvalInput, pageQuery, pagination, postStates, publicationQuery, publishPostInput, rescheduleInput, scheduleInput, schedulePostInput, targetStates, workspacePostQuery } from '../../packages/contracts/publishing.ts';
 import { publicEvents, webhookInput } from '../../packages/contracts/webhooks.ts';
@@ -196,6 +197,31 @@ export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], opti
   add('post', '/api/v1/access', 'createCredential', 'Issue a credential for API or agent access', 201,
     z.object({ id, name: z.string(), clientId: z.string().nullable(), key: z.string().nullable() }),
     { body: createAccessInput, idempotency: 'required' }, human);
+  const conversations = '/api/v1/workspaces/{id}/conversations';
+  const byConversation = byId.extend({ conversationId: id });
+  const conversation = thread.extend({ type: z.enum(conversationTypes), provider: z.string(), account: z.string() });
+  const message = z.object({ id, text: z.string(), status: z.string(), failure: z.string().nullable(),
+    author: z.string(), direction: z.enum(['inbound', 'outbound']), createdAt: z.iso.datetime({ offset: true }) });
+  add('get', conversations, 'listConversations', 'List workspace Inbox conversations', 200,
+    z.object({ conversations: z.array(conversation), pagination }), { params: byId, query: conversationPageQuery },
+    scopedSecurity, 'inbox:read', ['postset.list_conversations']);
+  add('get', conversations + '/{conversationId}', 'getConversation', 'Read a workspace Inbox conversation', 200,
+    z.object({ conversation, capabilities: inboxCapabilities }), { params: byConversation },
+    scopedSecurity, 'inbox:read', ['postset.get_conversation']);
+  add('get', conversations + '/{conversationId}/messages', 'listMessages', 'List conversation messages, newest first', 200,
+    z.object({ messages: z.array(message), pagination }), { params: byConversation, query: pageQuery },
+    scopedSecurity, 'inbox:read', ['postset.list_messages']);
+  add('post', conversations + '/{conversationId}/messages', 'sendConversationMessage', 'Queue a direct message or reply to an incoming item', 202,
+    z.object({ id, status: z.string() }), { params: byConversation, body: conversationMessageInput.extend({
+      replyTo: conversationMessageInput.shape.replyTo.describe('Incoming message ID. Required for public comments, replies and reviews.'),
+    }), idempotency: 'required' },
+    scopedSecurity, 'inbox:reply', ['postset.reply_to_comment', 'postset.send_message']);
+  add('post', conversations + '/{conversationId}/assign', 'assignConversation', 'Assign a conversation to a workspace member', 204,
+    undefined, { params: byConversation, body: assignConversationInput, idempotency: 'required' },
+    scopedSecurity, 'inbox:assign', ['postset.assign_conversation']);
+  add('post', conversations + '/{conversationId}/resolve', 'resolveConversation', 'Resolve or reopen a workspace Inbox conversation', 204,
+    undefined, { params: byConversation, body: resolveConversationInput, idempotency: 'required' },
+    scopedSecurity, 'inbox:resolve', ['postset.resolve_conversation']);
   add('get', '/api/v1/inbox', 'listInbox', 'List accessible Inbox conversations', 200,
     z.object({ threads: z.array(thread) }), { query: inboxFilters });
   add('get', '/api/v1/inbox/{id}', 'readInbox', 'Read an Inbox conversation', 200,
