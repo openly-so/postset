@@ -53,7 +53,6 @@ async function removeAccess(tx: DatabaseTransaction, workspace: Workspace) {
   await tx.delete(schema.blueskySessions).where(eq(schema.blueskySessions.workspaceId, workspace.id));
   await tx.delete(accessWorkspaceGrants).where(eq(accessWorkspaceGrants.workspaceId, workspace.id));
   await tx.delete(invitations).where(eq(invitations.workspaceId, workspace.id));
-  await tx.delete(workspaceMemberships).where(eq(workspaceMemberships.workspaceId, workspace.id));
   await tx.delete(webhookEndpoints).where(eq(webhookEndpoints.workspaceId, workspace.id));
   await tx.delete(schema.inboxReadMarks).where(inArray(schema.inboxReadMarks.threadId,
     tx.select({ id: inboxThreads.id }).from(inboxThreads).where(eq(inboxThreads.workspaceId, workspace.id))));
@@ -189,6 +188,7 @@ export async function decideTransfer(db: Database, human: Human, transferId: str
       if (unsettled[0]?.busy) throw new AppError(409, 'Wait for ongoing deliveries and reconcile uncertain results before transferring.');
       await endQueuedWork(tx, workspace, true);
       await removeAccess(tx, workspace);
+      await tx.delete(workspaceMemberships).where(eq(workspaceMemberships.workspaceId, workspace.id));
       await tx.execute(sql`set constraints all deferred`);
       const scope = workspace.id;
       const destination = transfer.toOrganizationId;
