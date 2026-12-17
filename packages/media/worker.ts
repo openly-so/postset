@@ -1,5 +1,7 @@
 import type { MediaEngine } from './normalize.ts';
 
+const allowedPaths = new Set(['/health', '/jpeg-x-v1', '/jpeg-bluesky-v1']);
+
 interface Container {
   running: boolean;
   images: { base: string };
@@ -17,7 +19,7 @@ export class MediaContainer {
   async fetch(request: Request) {
     const container = this.state.container;
     const url = new URL(request.url);
-    if (!container || (url.pathname !== '/jpeg-x-v1' && url.pathname !== '/health')) return new Response(null, { status: 404 });
+    if (!container || !allowedPaths.has(url.pathname)) return new Response(null, { status: 404 });
     this.starting ??= this.ready(container).finally(() => { this.starting = undefined; });
     try { await this.starting; }
     catch { return new Response(null, { status: 503 }); }
