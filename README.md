@@ -63,7 +63,7 @@ If Workers cannot reach your SMTP server directly, set `POSTSET_MAIL_VIA_RELAY=t
 | Instagram | One JPG or a carousel of 2–10 JPGs with an optional caption on a professional account linked to a Page | Public comments and replies on recent posts, optional Instagram DMs | `META_APP_ID`, `META_APP_SECRET`, `META_INSTAGRAM_CONFIG_ID`, optional `META_INBOX_PERMISSIONS` and `META_MESSAGING_PERMISSIONS` |
 | Threads | Text | Public mentions and replies with advanced app access | `THREADS_APP_ID`, `THREADS_APP_SECRET`, optional `THREADS_INBOX_PERMISSIONS` |
 | Bluesky | Text and optionally up to four images on Bluesky-hosted accounts | Optional Chat DMs | HTTPS `APP_URL`, an installation-specific ES256 `BLUESKY_PRIVATE_JWK`, optional `BLUESKY_IMAGE_PERMISSIONS` and `BLUESKY_MESSAGING_PERMISSIONS` |
-| Pinterest | One supported image on a selected board | Unavailable | `PINTEREST_APP_ID`, `PINTEREST_APP_SECRET`, optional `PINTEREST_SANDBOX` |
+| Pinterest | One JPG or PNG, or an optional MP4 video Pin, on a selected board | Unavailable | `PINTEREST_APP_ID`, `PINTEREST_APP_SECRET`, optional `PINTEREST_SANDBOX` and `PINTEREST_VIDEO_PINS` |
 | YouTube | One MP4 with title, visibility and audience | Unavailable | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, optional `YOUTUBE_PUBLIC_UPLOADS` |
 | Google Business Profile | Standard updates on a selected self-hosted location | Reviews and replies | `GOOGLE_BUSINESS_CLIENT_ID`, `GOOGLE_BUSINESS_CLIENT_SECRET` |
 | TikTok | One MP4 via Direct Post or a draft to complete in TikTok | Unavailable | `TIKTOK_CLIENT_KEY`, `TIKTOK_CLIENT_SECRET`, `TIKTOK_DIRECT_POST` or `TIKTOK_DRAFT_UPLOAD` |
@@ -76,13 +76,17 @@ Set `BLUESKY_IMAGE_PERMISSIONS=true` to request `blob:image/*`, then reconnect B
 
 Instagram carousels use the existing publishing permission and the HTTPS Postset origin for media delivery. Attach 2–10 JPGs up to 8 MB each. Postset sends them in attachment order, with the caption on the carousel.
 
+Set `PINTEREST_VIDEO_PINS=true` to request `pins:read` alongside the existing publishing scopes, then reconnect Pinterest. This setting defaults to false. Attach one MP4 up to 25 MiB. Pinterest uses its first frame as the cover. Postset waits for Pinterest to finish processing the upload before creating the Pin. If processing exceeds the retry window, the destination fails before the worker calls Create Pin. A Pin is published once Pinterest returns its ID. If the create request has an uncertain outcome, verify the board before resolving the destination in Postset. Pinterest Trial access restricts Pin visibility to the creator. Public production Pins require Standard access.
+
+Run `npm run db:migrate` before updating the Worker or Node services to this release. The new nullable column lets the worker resume checking an uploaded video after a retry. Docker Compose applies the migration through its `migrate` service. [Migration 0033](packages/database/migrations/0033_provider_media_upload.sql)
+
 For TikTok, verify ownership of the HTTPS origin or the `<APP_URL>/api/provider-media/` URL prefix in TikTok for Developers. Enable the operations approved for your app. Set `TIKTOK_PUBLIC_POSTS=true` once the app passes the Direct Post audit. A signed-in person confirms each video. Drafts uploaded to TikTok show as sent to the TikTok inbox until TikTok confirms publication. Google Business Profile requires the self-hosted operator’s approved Google project and a signed-in person for updates and replies.
 
 ## API, agents, and webhooks
 
 Health and OpenAPI are available at `/api/v1/health` and `/api/v1/openapi.json`. An organization administrator creates a scoped API key under Settings. Send it as a bearer token.
 
-To publish these formats through REST or MCP, attach uploaded media IDs to the draft in display order, then schedule or publish with `includeMedia` enabled for the destination. The account capabilities endpoint and `postset.get_social_capabilities` return `publishingFormats` with availability and denial reasons for Bluesky images and Instagram carousels.
+To publish these formats through REST or MCP, attach uploaded media IDs to the draft in display order, then schedule or publish with `includeMedia` enabled for the destination. The account capabilities endpoint and `postset.get_social_capabilities` return `publishingFormats` with availability and denial reasons for Bluesky images, Instagram carousels and Pinterest video Pins.
 
 Send a fresh `Idempotency-Key` when you create a draft, schedule or publish a post, retry a failed destination, queue an Inbox reply, start a media upload, register a webhook, or issue a credential. For other writes that accept the header, OpenAPI marks it as optional. Resend the same key with the same JSON when retrying a request. Postset replays the original successful result and returns `409 idempotency_key_conflict` if you change the payload. This implementation keeps replay records for 24 hours and removes expired records through the existing background worker. Temporary authorizations in replayed responses keep their original expiry.
 

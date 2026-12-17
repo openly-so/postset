@@ -17,16 +17,17 @@ export const candidateSchema = z.object({
 });
 export type Candidate = z.infer<typeof candidateSchema>;
 export type MediaInfo = { mimeType: string; size: number };
-export type PublicationError = 'reauthorization_required' | 'provider_rejected' | 'provider_rate_limited' | 'provider_unavailable' | 'media_unavailable';
+export type PublicationError = 'reauthorization_required' | 'provider_rejected' | 'provider_rate_limited' | 'provider_unavailable' | 'media_unavailable'
+  | 'provider_media_processing' | 'provider_media_timeout';
 export type PublishResult =
   | { kind: 'published'; externalId: string }
-  | { kind: 'retry'; reason: PublicationError; after?: number }
+  | { kind: 'retry'; reason: PublicationError; after?: number; providerMediaId?: string }
   | { kind: 'failed'; reason: PublicationError }
   | { kind: 'outcome_unknown'; externalId?: string; reason?: 'provider_processing' | 'provider_inbox_delivered' };
 export type Delivery = { request: () => Promise<PublishResult> };
 export type Preparation = Delivery | Exclude<PublishResult, { kind: 'published' | 'outcome_unknown' }>;
 export type Client = { id: string; secret: string; inboxPermissions?: boolean; messagingPermissions?: boolean; configurationId?: string; sandbox?: boolean; allowPublicVideo?: boolean;
-  imagePermissions?: boolean;
+  imagePermissions?: boolean; pinterestVideo?: boolean;
   tiktok?: { direct: boolean; upload: boolean; audited: boolean } };
 /** `post` is the external id of the post a comment answers, when the provider reports it. */
 export type InboundMessage = { id: string; thread: string; body: string; author: string; createdAt: Date; post?: string };
@@ -69,7 +70,7 @@ export type Adapter = {
   validate(body: string, media: MediaInfo[], scopes: string[], youtube?: YoutubeOptions, tiktok?: TiktokOptions, client?: Client): string | null;
   prepare(input: {
     body: string; externalId: string; credential: Credential; media: (MediaInfo & { read: () => Promise<ArrayBuffer>; publicUrl?: string })[];
-    youtube?: YoutubeOptions; tiktok?: TiktokOptions; client?: Client;
+    youtube?: YoutubeOptions; tiktok?: TiktokOptions; client?: Client; providerMediaId?: string;
   }): Promise<Preparation>;
 };
 export type SocialAdapters = Partial<Record<string, Adapter>>;

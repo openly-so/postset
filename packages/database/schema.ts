@@ -451,6 +451,7 @@ export const scheduledJobs = pgTable('scheduled_jobs', {
   leaseUntil: time('lease_until'),
   attempts: integer('attempts').default(0).notNull(),
   retryCount: integer('retry_count').default(0).notNull(),
+  providerMediaId: text('provider_media_id'),
   createdAt: created(),
 }, t => [
   foreignKey({ name: 'publish_job_target_org_fk', columns: [t.targetId, t.workspaceId, t.organizationId], foreignColumns: [postTargets.id, postTargets.workspaceId, postTargets.organizationId] }).onDelete('cascade'),

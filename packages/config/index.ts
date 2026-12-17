@@ -110,6 +110,7 @@ export function loadConfig(raw: Record<string, unknown>, runtime: Runtime) {
         ? { messagingPermissions: parse(flag, env.META_MESSAGING_PERMISSIONS, 'META_MESSAGING_PERMISSIONS') } : {}),
       ...(provider === 'instagram' ? { configurationId: parse(z.string().regex(/^\d+$/), env.META_INSTAGRAM_CONFIG_ID, 'META_INSTAGRAM_CONFIG_ID') } : {}),
       ...(provider === 'pinterest' && env.PINTEREST_SANDBOX ? { sandbox: parse(flag, env.PINTEREST_SANDBOX, 'PINTEREST_SANDBOX') } : {}),
+      ...(provider === 'pinterest' && env.PINTEREST_VIDEO_PINS ? { pinterestVideo: parse(flag, env.PINTEREST_VIDEO_PINS, 'PINTEREST_VIDEO_PINS') } : {}),
       ...(provider === 'youtube' && env.YOUTUBE_PUBLIC_UPLOADS ? { allowPublicVideo: parse(flag, env.YOUTUBE_PUBLIC_UPLOADS, 'YOUTUBE_PUBLIC_UPLOADS') } : {}),
     }]];
   }));

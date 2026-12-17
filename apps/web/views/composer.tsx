@@ -122,12 +122,12 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
   const available = load?.result?.accounts.filter(account => account.canPublish) ?? [];
   const active = available.filter(account => destinations[account.id]);
   const focus = active.find(account => account.id === focusId) ?? active[0];
-  const focusedFormat = focus && attachmentFormatFor(focus.provider);
+  const focusedFormat = focus && attachmentFormatFor(focus.provider, media);
   const focusBody = (focus ? destinations[focus.id]?.body : undefined) ?? body;
   const previewMedia = !focus || destinations[focus.id].includeMedia ? media : [];
   const mediaProblems = active.flatMap(account => {
     if (!destinations[account.id].includeMedia) return [];
-    const format = attachmentFormatFor(account.provider);
+    const format = attachmentFormatFor(account.provider, media);
     if (!format || media.length < attachmentFormats[format].minimum) return [];
     const reason = attachmentIssue(format, media) ?? account.publishingFormats?.[format]?.reason;
     return reason ? [{ id: account.id, label: account.label, reason }] : [];

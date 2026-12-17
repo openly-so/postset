@@ -21,6 +21,8 @@ const failureLabels: Record<string, string> = {
   provider_rate_limited: 'The provider rate limit was reached',
   provider_unavailable: 'The provider was unavailable',
   provider_processing: 'TikTok is processing this video.',
+  provider_media_processing: 'Pinterest is processing this video.',
+  provider_media_timeout: 'Pinterest did not finish processing in time. No Pin was created.',
   provider_inbox_delivered: 'Open the TikTok inbox notification to edit and publish the draft.',
   provider_verified_absent: 'An administrator verified that the provider did not publish this post',
   media_unavailable: 'The provider could not prepare the media',
@@ -32,7 +34,7 @@ const failureLabels: Record<string, string> = {
 const stateLabels: Record<string, string> = { pending_approval: 'Awaiting approval', outcome_unknown: 'Check the provider', partially_published: 'Partly published' };
 
 function stateForTarget(target: Publication['targets'][number]) {
-  if (target.failure === 'provider_processing') return 'Processing';
+  if (target.failure === 'provider_processing' || target.failure === 'provider_media_processing') return 'Processing';
   if (target.failure === 'provider_inbox_delivered') return 'Draft sent';
   return stateLabel(target.status);
 }

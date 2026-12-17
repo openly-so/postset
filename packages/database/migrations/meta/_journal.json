@@ -232,6 +232,13 @@
       "when": 1797531312577,
       "tag": "0032_request_rate_limits",
       "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1797542971811,
+      "tag": "0033_provider_media_upload",
+      "breakpoints": true
     }
   ]
 }
