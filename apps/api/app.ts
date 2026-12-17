@@ -1,3 +1,4 @@
+import { accessCatalogRoutes } from './admin-catalog.ts';
 import { restIdempotency } from './idempotency.ts';
 import { idempotencyKey } from '../../packages/contracts/idempotency.ts';
 import { latestPushed, listNotifications, markRead, readInput, removePushSubscriptions, savePushSubscription, subscriptionInput } from '../../packages/application/notifications.ts';
@@ -256,6 +257,7 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
     }));
     return context.json({ url: await accessManager(db, context.get('human')).decide(nonce, approved, registration) });
   });
+  accessCatalogRoutes(app, db, vault, input, egress?.readDocument);
   app.post('/api/v1/onboarding', async context => {
     onlyHuman(context.get('human'));
     const workspace = await createOrganization(db, context.get('human'), await input(context, onboardingInput), config.mode);

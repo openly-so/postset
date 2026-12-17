@@ -206,12 +206,12 @@ export function publicAccessRoutes(
 export function accessManager(db: Database, human: Human, readDocument?: ClientDocumentReader) {
   return {
     list: () => listCredentials(db, human),
-    create(input: z.infer<typeof createAccessInput>, idempotency: Idempotency | undefined, vault: Vault) {
+    create(input: z.infer<typeof createAccessInput>, idempotency: Idempotency | undefined, vault: Vault, route?: string) {
       const clientId = input.kind === 'agent' ? input.clientId : undefined;
       const verify = input.kind === 'agent' && clientId
         ? () => verifyClientDocument(clientId, input.redirectUri, readDocument)
         : undefined;
-      return makeCredential(db, human, input, idempotency ? { request: idempotency, vault } : undefined, verify);
+      return makeCredential(db, human, input, idempotency ? { request: idempotency, vault, route } : undefined, verify);
     },
     revoke: (id: string) => revokeCredential(db, human, id),
     requestConsent: (input: z.infer<typeof authorizationQuery>, resource: string) => authorizationConsent(db, human, input, resource, readDocument),

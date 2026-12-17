@@ -4,6 +4,8 @@ import { randomToken, tokenHash } from '../auth/secrets.ts';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
 import { accessCredentials, accessWorkspaceGrants, auditLogs, oauthCodes, oauthFamilies, oauthInteractions, oauthTokens, socialAccounts, workspaces } from '../database/schema.ts';
 import { AppError, adminFor, type Human } from './identity.ts';
+import type { Vault } from '../auth/secrets.ts';
+import { writeOnce, type Idempotency } from './idempotency.ts';
 import { insertCredential } from './access.ts';
 import { grantWorkspace, scopes as allScopes } from '../contracts/access.ts';
 import { users } from '../database/schema.ts';
@@ -75,7 +77,8 @@ export async function authorizationConsent(db: Database, human: Human, input: z.
     const accounts = spaces.length ? await db.select({ id: socialAccounts.id, label: socialAccounts.label, provider: socialAccounts.provider,
       username: socialAccounts.username, workspaceId: socialAccounts.workspaceId }).from(socialAccounts)
       .where(and(inArray(socialAccounts.workspaceId, spaces.map(space => space.id)), ne(socialAccounts.status, 'disconnected'))) : [];
-    const nonce = await interaction(db, human, input, resource, scopes, null, { id: input.client_id, name: document.client_name });
+    const nonce = await db.transaction(tx =>
+      interaction(tx, human, input, resource, scopes, null, { id: input.client_id, name: document.client_name }));
     return {
       registration: true as const, nonce, name: document.client_name, clientId: input.client_id, redirectUri: input.redirect_uri, scopes, authorizer,
       available: spaces.map(space => ({ ...space, accounts: accounts.filter(account => account.workspaceId === space.id).map(account => ({ id: account.id, label: account.label, provider: account.provider, username: account.username })) })),
@@ -84,83 +87,95 @@ export async function authorizationConsent(db: Database, human: Human, input: z.
   }
   if (client.redirectUri !== input.redirect_uri) throw new AppError(400, 'This OAuth client and callback must be authorized in Settings.', 'invalid_client');
   if (input.client_id.startsWith('https://')) await verifyClientDocument(input.client_id, input.redirect_uri, read);
-  const scopes = requested ?? client.scopes;
-  if (!scopes.length || scopes.some(scope => !client.scopes.includes(scope))) throw new AppError(400, 'This agent cannot receive the requested scopes.', 'invalid_scope');
-  const grants = await db.select({
-    workspaceId: workspaces.id, workspace: workspaces.name, image: workspaces.image, status: workspaces.status, role: accessWorkspaceGrants.role,
-    accountScope: accessWorkspaceGrants.accountScope, canSelfApprove: accessWorkspaceGrants.canSelfApprove,
-  }).from(accessWorkspaceGrants).innerJoin(workspaces, eq(accessWorkspaceGrants.workspaceId, workspaces.id))
-    .where(eq(accessWorkspaceGrants.credentialId, client.id));
-  const scopedIds = [...new Set(grants.flatMap(grant => grant.accountScope ?? []))];
-  const accounts = scopedIds.length ? await db.select({ id: socialAccounts.id, label: socialAccounts.label })
-    .from(socialAccounts).where(and(eq(socialAccounts.organizationId, admin.organizationId), inArray(socialAccounts.id, scopedIds))) : [];
-  const view = grants.map(({ accountScope, ...grant }) => ({
-    ...grant, accounts: accountScope ? accountScope.map(id => accounts.find(account => account.id === id)?.label ?? 'Unavailable account') : null,
-  }));
-  const nonce = await interaction(db, human, input, resource, scopes, client.id, null);
-  return { registration: false as const, nonce, name: client.name, clientId: client.clientId, redirectUri: client.redirectUri, scopes, authorizer, workspaces: view };
+  return db.transaction(async tx => {
+    const [current] = await tx.select().from(accessCredentials).where(and(eq(accessCredentials.id, client.id),
+      eq(accessCredentials.organizationId, admin.organizationId), isNull(accessCredentials.revokedAt))).for('update');
+    if (!current || current.redirectUri !== input.redirect_uri) {
+      throw new AppError(400, 'The agent grant changed. Start authorization again.', 'invalid_client');
+    }
+    const scopes = requested ?? current.scopes;
+    if (!scopes.length || scopes.some(scope => !current.scopes.includes(scope))) throw new AppError(400, 'This agent cannot receive the requested scopes.', 'invalid_scope');
+    const grants = await tx.select({
+      workspaceId: workspaces.id, workspace: workspaces.name, image: workspaces.image, status: workspaces.status, role: accessWorkspaceGrants.role,
+      accountScope: accessWorkspaceGrants.accountScope, canSelfApprove: accessWorkspaceGrants.canSelfApprove,
+    }).from(accessWorkspaceGrants).innerJoin(workspaces, eq(accessWorkspaceGrants.workspaceId, workspaces.id))
+      .where(eq(accessWorkspaceGrants.credentialId, current.id));
+    const scopedIds = [...new Set(grants.flatMap(grant => grant.accountScope ?? []))];
+    const accounts = scopedIds.length ? await tx.select({ id: socialAccounts.id, label: socialAccounts.label })
+      .from(socialAccounts).where(and(eq(socialAccounts.organizationId, admin.organizationId), inArray(socialAccounts.id, scopedIds))) : [];
+    const view = grants.map(({ accountScope, ...grant }) => ({
+      ...grant, accounts: accountScope ? accountScope.map(id => accounts.find(account => account.id === id)?.label ?? 'Unavailable account') : null,
+    }));
+    const nonce = await interaction(tx, human, input, resource, scopes, current.id, null);
+    return { registration: false as const, nonce, name: current.name, clientId: current.clientId, redirectUri: current.redirectUri, scopes, authorizer, workspaces: view };
+  });
 }
 
-async function interaction(db: Database, human: Human, input: z.infer<typeof authorizationQuery>, resource: string, scopes: string[],
+async function interaction(tx: DatabaseTransaction, human: Human, input: z.infer<typeof authorizationQuery>, resource: string, scopes: string[],
   credentialId: string | null, pending: { id: string; name: string } | null) {
   const nonce = randomToken();
-  await db.transaction(async tx => {
-    await tx.delete(oauthInteractions).where(and(eq(oauthInteractions.userId, human.id), lt(oauthInteractions.expiresAt, new Date())));
-    await tx.insert(oauthInteractions).values({
-      credentialId, clientId: pending?.id ?? null, clientName: pending?.name ?? null, userId: human.id, digest: await tokenHash(nonce),
-      redirectUri: input.redirect_uri, challenge: input.code_challenge, resource, scopes, state: input.state, expiresAt: new Date(Date.now() + 300000),
-    });
+  await tx.delete(oauthInteractions).where(and(eq(oauthInteractions.userId, human.id), lt(oauthInteractions.expiresAt, new Date())));
+  await tx.insert(oauthInteractions).values({
+    credentialId, clientId: pending?.id ?? null, clientName: pending?.name ?? null, userId: human.id, digest: await tokenHash(nonce),
+    redirectUri: input.redirect_uri, challenge: input.code_challenge, resource, scopes, state: input.state, expiresAt: new Date(Date.now() + 300000),
   });
   return nonce;
 }
 
-export async function oauthAuthorize(db: Database, human: Human, nonce: string, approved: boolean, registration?: z.infer<typeof agentRegistration>) {
-  const admin = await adminFor(db, human);
+export async function oauthAuthorize(db: Database, human: Human, nonce: string, approved: boolean,
+  registration?: z.infer<typeof agentRegistration>, request?: { agentId: string; idempotency: Idempotency; vault: Vault }) {
   const digest = await tokenHash(nonce);
   const code = approved ? 'poc_' + randomToken() : null;
-  const redirect = await db.transaction(async tx => {
-    const [consent] = await tx.delete(oauthInteractions).where(and(eq(oauthInteractions.digest, digest),
-      eq(oauthInteractions.userId, human.id), gt(oauthInteractions.expiresAt, new Date()))).returning();
-    if (!consent) throw new AppError(400, 'This consent request expired. Start authorization again.', 'invalid_request');
-    let credentialId = consent.credentialId;
-    if (!credentialId && approved) {
-      if (!registration || !consent.clientId) throw new AppError(400, 'Choose at least one workspace for this agent.', 'invalid_request');
-      credentialId = (await insertCredential(tx, admin.organizationId, human, {
-        kind: 'agent', name: registration.name, scopes: consent.scopes as (typeof allScopes)[number][], workspaces: registration.workspaces,
-        redirectUri: consent.redirectUri, clientId: consent.clientId,
-      }, null, consent.clientId)).id;
-    }
-    const [client] = credentialId ? await tx.select().from(accessCredentials).where(and(
-      eq(accessCredentials.id, credentialId), eq(accessCredentials.organizationId, admin.organizationId),
-      isNull(accessCredentials.revokedAt),
-    )).for('update') : [];
-    if (!credentialId && !approved) {
+  return db.transaction(async tx => {
+    const admin = await adminFor(tx, human);
+    const operation = request ? `POST /api/v1/agents/${request.agentId.toLowerCase()}/authorize` : 'POST /api/v1/agents/consent/decision';
+    return writeOnce(tx, human, admin.organizationId, operation, request?.idempotency, async () => {
+      const activeConsent = and(eq(oauthInteractions.digest, digest), eq(oauthInteractions.userId, human.id),
+        gt(oauthInteractions.expiresAt, new Date()), request ? eq(oauthInteractions.credentialId, request.agentId) : undefined);
+      const [pending] = await tx.select({ credentialId: oauthInteractions.credentialId }).from(oauthInteractions).where(activeConsent);
+      if (!pending) throw new AppError(400, 'This consent request expired. Start authorization again.', 'invalid_request');
+      // Match permission updates and token exchange by locking the agent before consuming consent.
+      const [locked] = pending.credentialId ? await tx.select().from(accessCredentials).where(and(
+        eq(accessCredentials.id, pending.credentialId), eq(accessCredentials.organizationId, admin.organizationId),
+        eq(accessCredentials.kind, 'agent'), isNull(accessCredentials.revokedAt),
+      )).for('update') : [];
+      const [consent] = await tx.delete(oauthInteractions).where(activeConsent).returning();
+      if (!consent) throw new AppError(400, 'This consent request expired. Start authorization again.', 'invalid_request');
+      let client = locked;
+      if (!consent.credentialId && approved) {
+        if (!registration || !consent.clientId) throw new AppError(400, 'Choose at least one workspace for this agent.', 'invalid_request');
+        client = await insertCredential(tx, admin.organizationId, human, {
+          kind: 'agent', name: registration.name, scopes: consent.scopes as (typeof allScopes)[number][], workspaces: registration.workspaces,
+          redirectUri: consent.redirectUri, clientId: consent.clientId,
+        }, null, consent.clientId);
+      }
+      if (!consent.credentialId && !approved) {
+        const callback = new URL(consent.redirectUri);
+        if (consent.state !== null) callback.searchParams.set('state', consent.state);
+        callback.searchParams.set('error', 'access_denied');
+        return callback.href;
+      }
+      if (!client || consent.scopes.some(scope => !client.scopes.includes(scope))) {
+        throw new AppError(400, 'The agent grant changed. Start authorization again.', 'invalid_client');
+      }
       const callback = new URL(consent.redirectUri);
       if (consent.state !== null) callback.searchParams.set('state', consent.state);
-      callback.searchParams.set('error', 'access_denied');
+      if (!code) {
+        callback.searchParams.set('error', 'access_denied');
+        return callback.href;
+      }
+      await tx.insert(oauthCodes).values({
+        digest: await tokenHash(code), credentialId: client.id, authorizerId: human.id, scopes: consent.scopes,
+        redirectUri: consent.redirectUri, resource: consent.resource, challenge: consent.challenge,
+        expiresAt: new Date(Date.now() + 90000),
+      });
+      await tx.insert(auditLogs).values({
+        organizationId: admin.organizationId, actorId: human.id, credentialId: client.id, action: 'agent.authorized', subjectId: client.id,
+      });
+      callback.searchParams.set('code', code);
       return callback.href;
-    }
-    if (!client || consent.scopes.some(scope => !client.scopes.includes(scope))) {
-      throw new AppError(400, 'The agent grant changed. Start authorization again.', 'invalid_client');
-    }
-    const callback = new URL(consent.redirectUri);
-    if (consent.state !== null) callback.searchParams.set('state', consent.state);
-    if (!code) {
-      callback.searchParams.set('error', 'access_denied');
-      return callback.href;
-    }
-    await tx.insert(oauthCodes).values({
-      digest: await tokenHash(code), credentialId: client.id, authorizerId: human.id, scopes: consent.scopes,
-      redirectUri: consent.redirectUri, resource: consent.resource, challenge: consent.challenge,
-      expiresAt: new Date(Date.now() + 90000),
-    });
-    await tx.insert(auditLogs).values({
-      organizationId: admin.organizationId, actorId: human.id, credentialId: client.id, action: 'agent.authorized', subjectId: client.id,
-    });
-    callback.searchParams.set('code', code);
-    return callback.href;
+    }, { vault: request?.vault });
   });
-  return redirect;
 }
 
 async function pair(tx: DatabaseTransaction, family: typeof oauthFamilies.$inferSelect) {

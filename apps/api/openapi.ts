@@ -1,14 +1,15 @@
 import { type OpenAPIHono, z } from '@hono/zod-openapi';
-import { createAccessInput } from '../../packages/contracts/access.ts';
+import { authorizationQuery, tokenInput } from '../../packages/application/oauth.ts';
+import { createAccessInput, scopes, type Scope } from '../../packages/contracts/access.ts';
+import { agentAuthorization, agentInput, agentUpdate, apiKeyInput, webhookDeliveryQuery, webhookUpdate } from '../../packages/contracts/admin-catalog.ts';
 import { idempotencyKey } from '../../packages/contracts/idempotency.ts';
-import { accountCapabilities, destinationCapabilities, inboxCapabilities, publicationCapabilities, socialCapabilityResponse, workspaceCapabilities } from '../../packages/contracts/capabilities.ts';
-import type { Scope } from '../../packages/contracts/access.ts';
+import { accountCapabilities, capability, destinationCapabilities, inboxCapabilities, publicationCapabilities, socialCapabilityResponse, workspaceCapabilities } from '../../packages/contracts/capabilities.ts';
 import { draft, draftRead, draftUpdate, workspaceDraftCreate } from '../../packages/contracts/posts.ts';
 import { id } from '../../packages/contracts/identity.ts';
 import { inboxFilters, replyInput } from '../../packages/contracts/inbox.ts';
 import { mediaIntent, workspaceMediaIntent } from '../../packages/contracts/media.ts';
 import { approvalInput, pageQuery, pagination, postStates, publicationQuery, publishPostInput, rescheduleInput, scheduleInput, schedulePostInput, targetStates, workspacePostQuery } from '../../packages/contracts/publishing.ts';
-import { webhookInput } from '../../packages/contracts/webhooks.ts';
+import { publicEvents, webhookInput } from '../../packages/contracts/webhooks.ts';
 
 export const scopedSecurity: Record<string, string[]>[] = [{ apiKey: [] }, { session: [] }];
 const human: Record<string, string[]>[] = [{ session: [] }];
@@ -35,10 +36,31 @@ const mutation = z.object({ post: z.object({ id, status: z.enum(postStates) }) }
 const queuedPost = z.object({ post: mutation.shape.post.extend({ scheduledAt: z.iso.datetime({ offset: true }) }) });
 const thread = z.object({ id, accountId: id, workspaceId: id, author: z.string(), snippet: z.string(),
   updatedAt: z.iso.datetime({ offset: true }), resolvedAt: nullableTime, assignedTo: z.string().nullable() });
-const endpoint = z.object({ id, url: z.string().url(), workspaceId: id.nullable(), events: z.array(z.string()),
+const endpoint = z.object({ id, url: z.string().url(), workspaceId: id.nullable(), events: z.array(z.enum(publicEvents)),
   createdAt: z.iso.datetime({ offset: true }), disabledAt: nullableTime });
 const delivery = z.object({ id, eventId: id, type: z.string(), status: z.enum(['pending', 'sending', 'delivered', 'failed']),
   attempts: z.number().int(), statusCode: z.number().int().nullable(), createdAt: z.iso.datetime({ offset: true }) });
+const catalogDelivery = delivery.extend({ endpointId: id, capabilities: z.object({ retry: capability }) });
+const webhookAttempt = z.object({ id, statusCode: z.number().int().nullable(), latency: z.number().int().nullable(),
+  startedAt: z.iso.datetime({ offset: true }), finishedAt: nullableTime });
+const credential = z.object({
+  id, kind: z.enum(['agent', 'api_key']), name: z.string(), scopes: z.array(z.enum(scopes)),
+  clientId: z.string().nullable(), redirectUri: z.string().nullable(), hint: z.string().nullable(), createdBy: z.string().nullable(),
+  createdAt: z.iso.datetime({ offset: true }), revokedAt: nullableTime, lastUsedAt: nullableTime,
+});
+const workspaceGrant = z.object({
+  workspaceId: id, role: z.enum(['viewer', 'editor', 'supervisor']), accountScope: z.array(id).nullable(), canSelfApprove: z.boolean(),
+});
+const catalogCredential = credential.extend({ workspaces: z.array(workspaceGrant) });
+const agentGrant = z.object({ id, scopes: z.array(z.enum(scopes)), expiresAt: z.iso.datetime({ offset: true }), revokedAt: nullableTime });
+const workspaceMemberList = z.object({
+  members: z.array(z.object({ id: z.string(), name: z.string(), email: z.email(), image: z.string().nullable(), lastActive: nullableTime,
+    role: z.enum(['admin', 'supervisor', 'editor', 'viewer']), accountScope: z.array(id).nullable(), canSelfApprove: z.boolean() })),
+  invitations: z.array(z.object({ id, email: z.email(), name: z.string(), role: z.enum(['supervisor', 'editor', 'viewer']),
+    expiresAt: z.iso.datetime({ offset: true }), createdAt: z.iso.datetime({ offset: true }), invitedBy: z.string().nullable(),
+    accountScope: z.array(id).nullable() })),
+  accounts: z.array(z.object({ id, label: z.string(), provider: z.string(), username: z.string().nullable() })),
+});
 const createdMedia = z.object({ id, uploadUrl: z.string() });
 const finalMedia = z.object({ id, mimeType: z.string(), size: z.number().int() });
 
@@ -129,6 +151,48 @@ export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], opti
     mutation, { params: byId, body: approvalInput, idempotency: 'optional' }, human);
   add('post', '/api/v1/publications/{id}/targets/{targetId}/retry', 'retryTarget', 'Retry a failed publication destination', 202,
     mutation, { params: byId.extend({ targetId: id }), idempotency: 'required' }, human);
+  add('get', '/api/v1/workspaces/{id}/members', 'listWorkspaceMembers', 'Read workspace members and pending invitations as an administrator',
+    200, workspaceMemberList, { params: byId }, human);
+  add('get', '/api/v1/agents', 'listAgents', 'List agents as an organization administrator', 200,
+    z.object({ agents: z.array(catalogCredential), pagination }), { query: pageQuery }, human);
+  add('post', '/api/v1/agents', 'createAgent', 'Register an OAuth agent with explicit workspace grants', 201,
+    z.object({ id, name: z.string(), clientId: z.string() }), { body: agentInput, idempotency: 'required' }, human);
+  add('get', '/api/v1/agents/{id}', 'getAgent', 'Read an agent and page through its OAuth authorizations', 200,
+    z.object({ agent: catalogCredential, authorizations: z.array(agentGrant), pagination }),
+    { params: byId, query: pageQuery }, human);
+  add('patch', '/api/v1/agents/{id}', 'updateAgent', 'Replace agent scopes or workspace grants and require fresh OAuth consent', 204,
+    undefined, { params: byId, body: agentUpdate, idempotency: 'required' }, human);
+  add('post', '/api/v1/agents/consent', 'startAgentConsent', 'Start OAuth consent using the client PKCE request', 200,
+    z.object({ registration: z.boolean(), nonce: z.string(), name: z.string(), clientId: z.string(), redirectUri: z.string(),
+      scopes: z.array(z.enum(scopes)), workspaces: z.array(z.object({ workspaceId: id, workspace: z.string(),
+        role: z.enum(['viewer', 'editor', 'supervisor']), accounts: z.array(z.string()).nullable(), canSelfApprove: z.boolean() })) }),
+    { body: authorizationQuery }, human);
+  add('post', '/api/v1/agents/{id}/authorize', 'authorizeAgent', 'Approve an existing OAuth consent nonce for this agent', 200,
+    z.object({ url: z.url() }), { params: byId, body: agentAuthorization.describe('Use the nonce from the OAuth consent request.'),
+      idempotency: 'required' }, human);
+  const oauthError = { 'application/json': { schema: z.object({ error: z.string(), error_description: z.string().optional() }) } };
+  registry.registerPath({
+    method: 'post', path: '/oauth/token', operationId: 'exchangeAgentToken', security: [],
+    summary: 'Exchange an authorization code with PKCE or rotate an OAuth refresh token',
+    description: 'Issues credentials for the MCP resource. Scoped REST keys are issued through the API keys catalog.',
+    request: { body: { required: true, content: { 'application/x-www-form-urlencoded': { schema: tokenInput } } } },
+    responses: {
+      200: { description: 'MCP OAuth tokens', content: { 'application/json': { schema: z.object({
+        access_token: z.string(), refresh_token: z.string(), token_type: z.literal('Bearer'), expires_in: z.number().int(), scope: z.string(),
+      }) } } },
+      400: { description: 'Invalid OAuth request or grant', content: oauthError },
+      429: { ...rateLimited, content: oauthError },
+    },
+  });
+  add('post', '/api/v1/agents/{id}/revoke', 'revokeAgent', 'Revoke an agent and its OAuth authorizations', 204,
+    undefined, { params: byId, idempotency: 'required' }, human);
+  add('delete', '/api/v1/agents/{id}/credentials/{credentialId}', 'revokeAgentAuthorization', 'Revoke one OAuth authorization of an agent', 204,
+    undefined, { params: byId.extend({ credentialId: id }), idempotency: 'required' }, human);
+  add('get', '/api/v1/api-keys', 'listApiKeys', 'List API key metadata as an organization administrator', 200,
+    z.object({ keys: z.array(catalogCredential), pagination }), { query: pageQuery }, human);
+  add('post', '/api/v1/api-keys', 'createApiKey', 'Issue a scoped API key', 201,
+    z.object({ id, name: z.string(), key: z.string() }), { body: apiKeyInput, idempotency: 'required' }, human);
+  add('delete', '/api/v1/api-keys/{id}', 'revokeApiKey', 'Revoke an API key', 204, undefined, { params: byId, idempotency: 'required' }, human);
   add('post', '/api/v1/access', 'createCredential', 'Issue a credential for API or agent access', 201,
     z.object({ id, name: z.string(), clientId: z.string().nullable(), key: z.string().nullable() }),
     { body: createAccessInput, idempotency: 'required' }, human);
@@ -162,6 +226,22 @@ export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], opti
     });
   }
   if (options.webhooks) {
+    add('get', '/api/v1/webhook-endpoints', 'listWebhookEndpoints', 'Page through webhook endpoints as an administrator', 200,
+      z.object({ endpoints: z.array(endpoint), pagination }), { query: pageQuery }, human);
+    add('post', '/api/v1/webhook-endpoints', 'createWebhookEndpoint', 'Register a signed webhook endpoint', 201,
+      endpoint.extend({ secret: z.string() }), { body: webhookInput, idempotency: 'required' }, human);
+    add('get', '/api/v1/webhook-endpoints/{id}', 'getWebhookEndpoint', 'Read webhook endpoint metadata', 200,
+      endpoint, { params: byId }, human);
+    add('patch', '/api/v1/webhook-endpoints/{id}', 'updateWebhookEndpoint', 'Change the URL, events or enabled status of a webhook', 200,
+      endpoint, { params: byId, body: webhookUpdate, idempotency: 'required' }, human);
+    add('delete', '/api/v1/webhook-endpoints/{id}', 'disableWebhookEndpoint', 'Disable a webhook endpoint while preserving its delivery history', 204,
+      undefined, { params: byId, idempotency: 'required' }, human);
+    add('get', '/api/v1/webhook-deliveries', 'listWebhookDeliveries', 'Page through webhook delivery results', 200,
+      z.object({ deliveries: z.array(catalogDelivery), pagination }), { query: webhookDeliveryQuery }, human);
+    add('get', '/api/v1/webhook-deliveries/{id}', 'getWebhookDelivery', 'Read the delivery result and page through its sanitized attempts', 200,
+      z.object({ delivery: catalogDelivery, attempts: z.array(webhookAttempt), pagination }), { params: byId, query: pageQuery }, human);
+    add('post', '/api/v1/webhook-deliveries/{id}/retry', 'retryWebhookDelivery', 'Request another attempt for an eligible failed delivery', 204,
+      undefined, { params: byId, idempotency: 'required' }, human);
     add('get', '/api/v1/webhooks', 'listWebhooks', 'List webhook endpoints', 200, z.object({ endpoints: z.array(endpoint) }), undefined, human);
     add('post', '/api/v1/webhooks', 'registerWebhook', 'Register a signed webhook endpoint', 201,
       endpoint.extend({ secret: z.string() }), { body: webhookInput, idempotency: 'required' }, human);
