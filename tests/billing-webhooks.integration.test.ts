@@ -39,8 +39,8 @@ test('Stripe sandbox fixture grants a trial exactly once and outbox delivery is 
       name: 'Billing studio', slug: 'billing-studio', timezone: 'UTC', organizationId: organization.id, createdBy: human.id,
     }).returning();
 
-    assert.deepEqual(await entitlement(db, organization.id, 'self-hosted'), { publishing: true, inbox: true, workspaceLimit: null });
-    assert.deepEqual(await entitlement(db, organization.id, 'cloud'), { publishing: false, inbox: false, workspaceLimit: 1 });
+    assert.deepEqual(await entitlement(db, organization.id, 'self-hosted'), { publishing: true, inbox: true, workspaceLimit: null, plan: null, interval: null });
+    assert.deepEqual(await entitlement(db, organization.id, 'cloud'), { publishing: false, inbox: false, workspaceLimit: 1, plan: null, interval: null });
     const now = Math.floor(Date.now() / 1000);
     let status = 'trialing';
     let price = 'price_pm';
@@ -89,7 +89,7 @@ test('Stripe sandbox fixture grants a trial exactly once and outbox delivery is 
     assert.equal(await verifyStripeSignature(new TextEncoder().encode(signed + ' '), `t=${now},v1=${checksum}`, config.signingSecret, now * 1000), false);
     await Promise.all([applyStripeEvent(db, event, billing), applyStripeEvent(db, event, billing)]);
     assert.equal((await billingState(db, human)).credits, 30);
-    assert.deepEqual(await entitlement(db, organization.id, 'cloud'), { publishing: false, inbox: true, workspaceLimit: 10 });
+    assert.deepEqual(await entitlement(db, organization.id, 'cloud'), { publishing: false, inbox: true, workspaceLimit: 10, plan: 'pro', interval: 'month' });
     assert.equal((await entitlement(db, organization.id, 'cloud', true)).publishing, true);
 
     // Billing shows usage against the plan, the card on file and past invoices.
