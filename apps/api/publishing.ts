@@ -4,12 +4,14 @@ import { z } from 'zod';
 import type { Context } from 'hono';
 import type { Capability } from '../../packages/contracts/capabilities.ts';
 import { requireCapability } from '../../packages/application/access.ts';
-import { getPost } from '../../packages/application/posts.ts';
+import { createDraft, updateDraft } from '../../packages/application/drafts.ts';
+import { draftUpdate, workspaceDraftCreate } from '../../packages/contracts/posts.ts';
+import { getPost, listPosts } from '../../packages/application/posts.ts';
 import type { Database } from '../../packages/database/index.ts';
 import { AppError, type Human } from '../../packages/application/identity.ts';
-import { beginConnection, connectDiscovered, disconnectAccount, finishConnection, listAccounts, listDiscovered, socialCapabilities, videoCreator, type SocialServices } from '../../packages/application/social.ts';
-import { approvalInput, publicationQuery, reconcileInput, rescheduleInput, scheduleInput, socialProviderInput } from '../../packages/contracts/publishing.ts';
-import { cancelScheduledPost, publicationList, reconcileTarget, reschedulePost, retryTarget, reviewPost, schedulePost } from '../../packages/publishing/schedule.ts';
+import { beginConnection, connectDiscovered, disconnectAccount, finishConnection, listAccounts, listDiscovered, listSocialProviders, socialCapabilities, videoCreator, type SocialServices } from '../../packages/application/social.ts';
+import { approvalInput, pageQuery, publicationQuery, publishPostInput, reconcileInput, rescheduleInput, scheduleInput, schedulePostInput, socialProviderInput, workspacePostQuery } from '../../packages/contracts/publishing.ts';
+import { cancelScheduledPost, publicationList, publishPost, reconcileTarget, reschedulePost, retryTarget, reviewPost, schedulePost } from '../../packages/publishing/schedule.ts';
 
 function validId(value: unknown) {
   const result = z.uuid().safeParse(value);
@@ -17,11 +19,75 @@ function validId(value: unknown) {
   return result.data;
 }
 
+function query<T>(context: Context, schema: z.ZodType<T>) {
+  const page = schema.safeParse(context.req.query());
+  if (!page.success) throw new AppError(400, 'Invalid filters or page size.', 'invalid_input');
+  return page.data;
+}
+
 export function publicationRoutes(
   app: OpenAPIHono<{ Variables: { human: Human } }>, db: Database,
   services: SocialServices, publishing: (human: Human) => Promise<Capability>,
   input: <T>(context: Context, schema: z.ZodType<T>) => Promise<T>,
 ) {
+  app.get('/api/v1/social-providers', async context => context.json(
+    await listSocialProviders(context.get('human'), services, query(context, pageQuery)),
+  ));
+  app.get('/api/v1/workspaces/:id/social-accounts', async context => {
+    const human = context.get('human');
+    return context.json(await listAccounts(db, human, validId(context.req.param('id')), services, await publishing(human),
+      query(context, pageQuery)));
+  });
+  app.get('/api/v1/workspaces/:id/social-accounts/:accountId', async context => {
+    const human = context.get('human');
+    const { account } = await socialCapabilities(db, human, validId(context.req.param('id')),
+      validId(context.req.param('accountId')), services, await publishing(human));
+    return context.json({ account });
+  });
+  app.delete('/api/v1/workspaces/:id/social-accounts/:accountId', async context => {
+    await disconnectAccount(db, context.get('human'), validId(context.req.param('id')),
+      validId(context.req.param('accountId')), await restIdempotency(context, true));
+    return context.body(null, 204);
+  });
+  app.get('/api/v1/workspaces/:id/posts', async context => {
+    const human = context.get('human');
+    return context.json(await listPosts(db, human, validId(context.req.param('id')), query(context, workspacePostQuery),
+      await publishing(human), services, 'shared'));
+  });
+  app.post('/api/v1/workspaces/:id/posts', async context => {
+    const workspaceId = validId(context.req.param('id'));
+    const draft = await createDraft(db, context.get('human'), { ...await input(context, workspaceDraftCreate), workspaceId },
+      await restIdempotency(context, true, workspaceId));
+    return context.json({ draft }, 201);
+  });
+  app.patch('/api/v1/workspaces/:id/posts/:postId', async context => {
+    const draft = await updateDraft(db, context.get('human'), validId(context.req.param('postId')), await input(context, draftUpdate),
+      await restIdempotency(context, true), validId(context.req.param('id')));
+    return context.json({ draft });
+  });
+  app.post('/api/v1/workspaces/:id/posts/:postId/schedule', async context => {
+    const human = context.get('human');
+    const post = await schedulePost(db, human, validId(context.req.param('postId')), await input(context, schedulePostInput), services,
+      await restIdempotency(context, true), { workspaceId: validId(context.req.param('id')), availability: await publishing(human) });
+    return context.json({ post }, 202);
+  });
+  app.post('/api/v1/workspaces/:id/posts/:postId/publish', async context => {
+    const human = context.get('human');
+    const post = await publishPost(db, human, validId(context.req.param('postId')), await input(context, publishPostInput), services,
+      await restIdempotency(context, true), { workspaceId: validId(context.req.param('id')), availability: await publishing(human) });
+    return context.json({ post }, 202);
+  });
+  app.post('/api/v1/workspaces/:id/posts/:postId/cancel', async context => {
+    const post = await cancelScheduledPost(db, context.get('human'), validId(context.req.param('postId')),
+      await restIdempotency(context, true), validId(context.req.param('id')));
+    return context.json({ post });
+  });
+  app.post('/api/v1/workspaces/:id/posts/:postId/targets/:targetId/retry', async context => {
+    const human = context.get('human');
+    const post = await retryTarget(db, human, validId(context.req.param('postId')), validId(context.req.param('targetId')), services,
+      await restIdempotency(context, true), { workspaceId: validId(context.req.param('id')), availability: await publishing(human) });
+    return context.json({ post }, 202);
+  });
   app.get('/api/v1/workspaces/:id/accounts', async context => {
     const human = context.get('human');
     const availability = await publishing(human);
@@ -85,8 +151,8 @@ export function publicationRoutes(
   });
   app.post('/api/v1/publications/:id/schedule', async context => {
     const human = context.get('human');
-    requireCapability(await publishing(human));
-    const post = await schedulePost(db, human, validId(context.req.param('id')), await input(context, scheduleInput), services, await restIdempotency(context, true));
+    const post = await schedulePost(db, human, validId(context.req.param('id')), await input(context, scheduleInput), services,
+      await restIdempotency(context, true), { availability: await publishing(human) });
     return context.json({ post }, 202);
   });
   app.post('/api/v1/publications/:id/review', async context => {
@@ -104,9 +170,9 @@ export function publicationRoutes(
   });
   app.post('/api/v1/publications/:id/targets/:targetId/retry', async context => {
     const human = context.get('human');
-    requireCapability(await publishing(human));
     return context.json({
-      post: await retryTarget(db, human, validId(context.req.param('id')), validId(context.req.param('targetId')), services, await restIdempotency(context, true)),
+      post: await retryTarget(db, human, validId(context.req.param('id')), validId(context.req.param('targetId')), services,
+        await restIdempotency(context, true), { availability: await publishing(human) }),
     }, 202);
   });
   app.post('/api/v1/publications/:id/targets/:targetId/reconcile', async context => context.json({

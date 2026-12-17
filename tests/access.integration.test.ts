@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import postgres from 'postgres';
 import { makeApp } from '../apps/api/app.ts';
@@ -10,7 +10,7 @@ import { issueMaintenanceToken } from '../packages/application/identity.ts';
 import { createVault, randomToken, tokenHash } from '../packages/auth/secrets.ts';
 import { loadConfig } from '../packages/config/index.ts';
 import { connect } from '../packages/database/index.ts';
-import { idempotencyRequests, organizationMemberships, posts, postTargets, scheduledJobs, socialAccounts, workspaceMemberships, workspaces } from '../packages/database/schema.ts';
+import { accessCredentials, accessWorkspaceGrants, auditLogs, idempotencyRequests, organizationMemberships, posts, postTargets, scheduledJobs, socialAccounts, workspaceMemberships, workspaces } from '../packages/database/schema.ts';
 import type { Storage } from '../packages/storage/index.ts';
 
 const fixtureUrl = process.env.POSTSET_TEST_DATABASE_URL;
@@ -62,7 +62,8 @@ test('external MCP client uses scoped OAuth with PKCE and immediate revocation',
     const hiddenResponse = await call('/api/v1/workspaces', { name: 'Restricted studio', timezone: 'UTC' }, cookie);
     assert.equal(hiddenResponse.status, 201);
     const hidden = (await hiddenResponse.json()).workspace;
-    const requestedScopes = ['workspaces:read', 'posts:read', 'posts:write', 'posts:schedule', 'media:read', 'media:write'];
+    const requestedScopes = ['workspaces:read', 'social_accounts:read', 'posts:read', 'posts:write', 'posts:schedule',
+      'posts:publish', 'media:read', 'media:write'] as const;
     const grant = { name: 'Automation', scopes: requestedScopes, workspaces: [{
       workspaceId: workspace.id, role: 'editor', accountScope: null, canSelfApprove: false,
     }] };
@@ -343,6 +344,235 @@ test('external MCP client uses scoped OAuth with PKCE and immediate revocation',
       } finally {
         await db.update(organizationMemberships).set({ role: 'admin' }).where(eq(organizationMemberships.userId, userId));
       }
+    });
+
+    await t.test('workspace publication catalog shares draft, media, scheduling and account policies', async () => {
+      const { db } = connection;
+      const base = `/api/v1/workspaces/${workspace.id}`;
+      const elsewhere = `/api/v1/workspaces/${hidden.id}`;
+      const postPath = base + '/posts';
+      const [space] = await db.select().from(workspaces).where(eq(workspaces.id, workspace.id));
+      const scope = { workspaceId: space.id, organizationId: space.organizationId };
+      const [account] = await db.insert(socialAccounts).values({
+        ...scope, provider: 'x', label: 'Catalog account', externalId: 'catalog', status: 'connected',
+        scopes: ['tweet.write', 'offline.access', 'media.write'], credentials: 'unused-fixture',
+      }).returning();
+      const names = (await external.listTools()).tools.map(tool => tool.name);
+      for (const name of ['create_post', 'update_post', 'publish_post_now', 'get_publish_status']) {
+        assert.ok(names.includes(`postset.${name}`));
+      }
+      const rest = (method: string, path: string, value?: unknown, key?: string | null, human = false) => {
+        const headers = new Headers(human ? { cookie, origin } : { authorization: 'Bearer ' + apiKey });
+        if (value !== undefined) headers.set('content-type', 'application/json');
+        if (key !== null) headers.set('idempotency-key', key ?? crypto.randomUUID());
+        return app.request(path, { method, headers, body: value === undefined ? undefined : JSON.stringify(value) });
+      };
+      const read = async (response: Response | Promise<Response>, status = 200) => {
+        const result = await response;
+        assert.equal(result.status, status);
+        return result.json();
+      };
+      const tool = async (name: string, args: Record<string, unknown>, error?: string) => {
+        const result = await external.callTool({ name: `postset.${name}`, arguments: args });
+        assert.equal(!!result.isError, !!error);
+        const value = resultBody(result);
+        if (error) assert.equal(value.error, error);
+        return value;
+      };
+      const { providers, pagination: providerPage } = await read(rest('GET', '/api/v1/social-providers?limit=1'));
+      assert.equal(providers.length, 1);
+      const nextProviders = await read(rest('GET', '/api/v1/social-providers?cursor=' + providerPage.next_cursor));
+      assert.ok(nextProviders.providers.some((provider: { id: string; configured: boolean }) => provider.id === 'x' && provider.configured));
+      assert.ok(nextProviders.providers.some((provider: { id: string; configured: boolean }) => provider.id === 'linkedin' && !provider.configured));
+
+      const accountPath = base + '/social-accounts';
+      const { accounts, pagination } = await read(rest('GET', accountPath + '?limit=1'));
+      assert.equal(accounts.length, 1);
+      const next = await read(rest('GET', accountPath + '?limit=1&cursor=' + pagination.next_cursor));
+      assert.notEqual(next.accounts[0].id, accounts[0].id);
+      await read(rest('GET', accountPath + '/' + account.id + '/capabilities'));
+      await read(rest('GET', elsewhere + '/social-accounts/' + account.id), 404);
+      const { account: detail } = await read(rest('GET', accountPath + '/' + account.id));
+      assert.equal(detail.capabilities.publish.allowed, true);
+      assert.equal(Object.hasOwn(detail, 'credentials'), false);
+      const firstAccounts = await tool('list_social_accounts', { workspaceId: space.id, limit: 1 });
+      const secondAccounts = await tool('list_social_accounts', { workspaceId: space.id, limit: 1, cursor: firstAccounts.pagination.next_cursor });
+      assert.notEqual(secondAccounts.accounts[0].id, firstAccounts.accounts[0].id);
+      await tool('list_social_accounts', { workspaceId: space.id, cursor: pagination.next_cursor }, 'invalid_cursor');
+
+      const mediaPath = base + '/media';
+      const mediaInput = { filename: 'catalog.jpg', mimeType: 'image/jpeg', size: bytes.byteLength, sha256 };
+      await read(rest('POST', mediaPath + '/uploads', mediaInput, null), 400);
+      await read(rest('POST', elsewhere + '/media/uploads', mediaInput), 404);
+      const intent = await read(rest('POST', mediaPath + '/uploads', mediaInput, 'catalog-upload'), 201);
+      assert.deepEqual(await read(rest('POST', mediaPath + '/uploads', mediaInput, 'catalog-upload'), 201), intent);
+      await read(rest('GET', mediaPath + '/' + intent.id), 404);
+      assert.equal((await app.request(intent.uploadUrl, { method: 'PUT', headers: { authorization: 'Bearer ' + apiKey }, body: bytes })).status, 204);
+      const completePath = mediaPath + '/uploads/' + intent.id + '/complete';
+      await read(rest('POST', completePath, undefined, null), 400);
+      await read(rest('POST', elsewhere + '/media/uploads/' + intent.id + '/complete'), 404);
+      const completed = await read(rest('POST', completePath, undefined, 'catalog-complete'));
+      assert.deepEqual(await read(rest('POST', completePath, undefined, 'catalog-complete')), completed);
+      assert.deepEqual(await read(rest('GET', mediaPath + '/' + intent.id)), { ...completed, filename: 'catalog.jpg' });
+      await read(rest('GET', elsewhere + '/media/' + intent.id), 404);
+      const mcpUpload = { workspaceId: space.id, ...mediaInput, idempotencyKey: 'catalog-agent-upload' };
+      const agentUpload = await tool('create_media_upload', mcpUpload);
+      assert.deepEqual(await tool('create_media_upload', mcpUpload), agentUpload);
+      assert.equal((await app.request(agentUpload.url, { method: 'PUT', headers: { authorization: agentUpload.authorization }, body: bytes })).status, 204);
+      const mcpComplete = { workspaceId: space.id, mediaId: agentUpload.id, idempotencyKey: 'catalog-agent-complete' };
+      await tool('complete_media_upload', { ...mcpComplete, workspaceId: hidden.id }, 'not_found');
+      const agentCompleted = await tool('complete_media_upload', mcpComplete);
+      assert.deepEqual(await tool('complete_media_upload', mcpComplete), agentCompleted);
+
+      const create = { body: 'Catalog REST draft', mediaIds: [intent.id] };
+      await read(rest('POST', postPath, create, null), 400);
+      await read(rest('POST', elsewhere + '/posts', create), 404);
+      const first = await read(rest('POST', postPath, create, 'catalog-draft'), 201);
+      assert.deepEqual(await read(rest('POST', postPath, create, 'catalog-draft'), 201), first);
+      assert.equal((await read(rest('POST', postPath, { ...create, body: 'Changed' }, 'catalog-draft'), 409)).error.code, 'idempotency_key_conflict');
+      const patch = { body: 'Updated REST draft', revision: first.draft.revision };
+      const draftPath = postPath + '/' + first.draft.id;
+      const otherDraftPath = elsewhere + '/posts/' + first.draft.id;
+      await read(rest('PATCH', draftPath, patch, null), 400);
+      await read(rest('PATCH', otherDraftPath, patch), 404);
+      const updated = await read(rest('PATCH', draftPath, patch, 'catalog-update'));
+      assert.deepEqual(await read(rest('PATCH', draftPath, patch, 'catalog-update')), updated);
+      const agentCreate = { workspaceId: space.id, body: 'Catalog MCP draft', idempotencyKey: 'catalog-draft' };
+      const agentDraft = await tool('create_post', agentCreate);
+      assert.deepEqual(await tool('create_post', agentCreate), agentDraft);
+      await tool('create_post', { ...agentCreate, body: 'Changed' }, 'idempotency_key_conflict');
+      await tool('create_post', { ...agentCreate, workspaceId: hidden.id }, 'not_found');
+      const agentPatch = { workspaceId: space.id, postId: agentDraft.id, body: 'Updated MCP draft',
+        revision: agentDraft.revision, idempotencyKey: 'catalog-update' };
+      await tool('update_post', { ...agentPatch, workspaceId: hidden.id }, 'not_found');
+      const agentUpdated = await tool('update_post', agentPatch);
+      assert.deepEqual(await tool('update_post', agentPatch), agentUpdated);
+      await tool('update_post', { ...agentPatch, body: 'Changed' }, 'idempotency_key_conflict');
+
+      const page = await read(rest('GET', postPath + '?limit=1'));
+      assert.equal(page.posts.length + page.drafts.length, 1);
+      const nextPage = await read(rest('GET', postPath + '?limit=1&cursor=' + page.pagination.next_cursor));
+      assert.notEqual((page.posts[0] ?? page.drafts[0]).id, (nextPage.posts[0] ?? nextPage.drafts[0]).id);
+      await read(rest('GET', elsewhere + '/posts'), 404);
+      const mcpPage = await tool('list_posts', { workspaceId: space.id, limit: 1 });
+      assert.equal(mcpPage.posts.length, 1);
+      assert.ok(mcpPage.drafts.some((draft: { id: string }) => draft.id === agentDraft.id));
+      await tool('list_posts', { workspaceId: hidden.id, cursor: mcpPage.pagination.next_cursor }, 'not_found');
+      // Both drafts appear in an unfiltered cursor page alongside persisted publications.
+      const drafts = new Set<string>();
+      let cursor: string | undefined;
+      do {
+        const result = await read(rest('GET', postPath + '?limit=100' + (cursor ? '&cursor=' + cursor : '')));
+        for (const draft of result.drafts) drafts.add(draft.id);
+        cursor = result.pagination.next_cursor ?? undefined;
+      } while (cursor && (!drafts.has(first.draft.id) || !drafts.has(agentDraft.id)));
+      assert.ok(drafts.has(first.draft.id));
+      assert.ok(drafts.has(agentDraft.id));
+
+      const destinations = [{ accountId: account.id }];
+      const request = { revision: updated.draft.revision, destinations };
+      const scheduledInput = { ...request, when: { type: 'scheduled', local: '2099-01-02T10:00' } };
+      const publishArgs = { workspaceId: space.id, postId: agentDraft.id, revision: agentUpdated.revision,
+        destinations, idempotencyKey: 'catalog-publish' };
+      // Drop the publish scope on both live grants without losing read access.
+      const narrower = requestedScopes.filter(scope => scope !== 'posts:publish' && scope !== 'media:read');
+      const credentials = inArray(accessCredentials.id, [keyId, agent.id]);
+      await db.update(accessCredentials).set({ scopes: narrower }).where(credentials);
+      assert.equal((await read(rest('POST', draftPath + '/publish', request), 403)).error.code, 'insufficient_scope');
+      assert.equal((await read(rest('GET', mediaPath + '/' + intent.id), 403)).error.code, 'insufficient_scope');
+      await tool('publish_post_now', publishArgs, 'insufficient_scope');
+      await db.update(accessCredentials).set({ scopes: [...requestedScopes] }).where(credentials);
+      await db.update(workspaces).set({ requiresApproval: true }).where(eq(workspaces.id, space.id));
+      assert.equal((await read(rest('POST', draftPath + '/publish', request), 403)).error.code, 'approval_required');
+      await tool('publish_post_now', publishArgs, 'approval_required');
+      await db.update(workspaces).set({ requiresApproval: false }).where(eq(workspaces.id, space.id));
+
+      await read(rest('POST', otherDraftPath + '/schedule', scheduledInput), 404);
+      await read(rest('POST', draftPath + '/schedule', scheduledInput, null), 400);
+      const scheduled = await read(rest('POST', draftPath + '/schedule', scheduledInput, 'catalog-schedule'), 202);
+      assert.deepEqual(await read(rest('POST', draftPath + '/schedule', scheduledInput, 'catalog-schedule'), 202), scheduled);
+      await read(rest('POST', otherDraftPath + '/cancel'), 404);
+      await read(rest('POST', draftPath + '/cancel', undefined, null), 400);
+      const canceled = await read(rest('POST', draftPath + '/cancel', undefined, 'catalog-cancel'));
+      assert.equal(canceled.post.status, 'canceled');
+      assert.deepEqual(await read(rest('POST', draftPath + '/cancel', undefined, 'catalog-cancel')), canceled);
+
+      const restImmediate = await read(rest('POST', postPath, { body: 'Publish from REST' }), 201);
+      const immediatePath = postPath + '/' + restImmediate.draft.id;
+      const immediateInput = { revision: restImmediate.draft.revision, destinations };
+      await read(rest('POST', immediatePath + '/publish', immediateInput, null), 400);
+      await read(rest('POST', elsewhere + '/posts/' + restImmediate.draft.id + '/publish', immediateInput), 404);
+      const queued = await read(rest('POST', immediatePath + '/publish', immediateInput, 'catalog-publish'), 202);
+      assert.equal(queued.post.status, 'scheduled');
+      assert.deepEqual(await read(rest('POST', immediatePath + '/publish', immediateInput, 'catalog-publish'), 202), queued);
+      await tool('publish_post_now', { ...publishArgs, workspaceId: hidden.id }, 'not_found');
+      const agentQueued = await tool('publish_post_now', publishArgs);
+      assert.equal(agentQueued.status, 'scheduled');
+      assert.deepEqual(await tool('publish_post_now', publishArgs), agentQueued);
+      await tool('publish_post_now', { ...publishArgs, revision: publishArgs.revision + 1 }, 'idempotency_key_conflict');
+      const statusArgs = { workspaceId: space.id, postId: agentDraft.id };
+      const agentStatus = await tool('get_publish_status', statusArgs);
+      assert.equal(agentStatus.post.targets.length, 1);
+      const [agentTarget] = agentStatus.post.targets;
+      assert.equal(agentTarget.accountId, account.id);
+      assert.equal(agentTarget.status, 'scheduled');
+      assert.doesNotMatch(JSON.stringify(agentStatus.post.capabilities), /subscription|credits|cloud plan/i);
+      await tool('get_publish_status', { ...statusArgs, workspaceId: hidden.id }, 'not_found');
+      assert.equal(await db.$count(scheduledJobs, eq(scheduledJobs.targetId, agentTarget.id)), 1);
+
+      const retryPath = immediatePath + '/targets/' + (await read(rest('GET', immediatePath))).post.targets[0].id + '/retry';
+      assert.equal((await rest('POST', retryPath)).status, 403);
+      await read(rest('POST', retryPath, undefined, null, true), 400);
+      await read(rest('POST', retryPath, undefined, 'retry-catalog', true), 409);
+      const [retryTarget] = await db.select().from(postTargets).where(eq(postTargets.postId, restImmediate.draft.id));
+      await db.update(scheduledJobs).set({ status: 'complete' }).where(eq(scheduledJobs.targetId, retryTarget.id));
+      await db.update(postTargets).set({ status: 'failed' }).where(eq(postTargets.id, retryTarget.id));
+      const retry = await read(rest('POST', retryPath, undefined, 'retry-catalog', true), 202);
+      assert.deepEqual(await read(rest('POST', retryPath, undefined, 'retry-catalog', true), 202), retry);
+      assert.equal(await db.$count(scheduledJobs, eq(scheduledJobs.targetId, retryTarget.id)), 1);
+
+      const accountGrant = eq(accessWorkspaceGrants.credentialId, agent.id);
+      await db.update(accessWorkspaceGrants).set({ accountScope: [] }).where(accountGrant);
+      assert.deepEqual((await tool('list_social_accounts', { workspaceId: space.id })).accounts, []);
+      await tool('get_publish_status', statusArgs, 'not_found');
+      await db.update(accessWorkspaceGrants).set({ accountScope: null }).where(accountGrant);
+      const disconnect = accountPath + '/' + account.id;
+      assert.equal((await rest('DELETE', disconnect)).status, 403);
+      assert.equal((await rest('DELETE', disconnect, undefined, null, true)).status, 400);
+      assert.equal((await rest('DELETE', disconnect, undefined, 'disconnect-catalog', true)).status, 204);
+      assert.equal((await rest('DELETE', disconnect, undefined, 'disconnect-catalog', true)).status, 204);
+      assert.equal((await read(rest('GET', disconnect))).account.status, 'disconnected');
+      assert.equal(await db.$count(auditLogs, and(eq(auditLogs.subjectId, account.id), eq(auditLogs.action, 'social.disconnected'))), 1);
+
+      const { paths } = await read(rest('GET', '/api/v1/openapi.json'));
+      for (const operation of [
+        paths['/api/v1/workspaces/{id}/posts'].post,
+        paths['/api/v1/workspaces/{id}/posts/{postId}'].patch,
+        paths['/api/v1/workspaces/{id}/posts/{postId}/schedule'].post,
+        paths['/api/v1/workspaces/{id}/posts/{postId}/publish'].post,
+        paths['/api/v1/workspaces/{id}/posts/{postId}/cancel'].post,
+        paths['/api/v1/workspaces/{id}/posts/{postId}/targets/{targetId}/retry'].post,
+        paths['/api/v1/workspaces/{id}/media/uploads'].post,
+        paths['/api/v1/workspaces/{id}/media/uploads/{mediaId}/complete'].post,
+        paths['/api/v1/workspaces/{id}/social-accounts/{accountId}'].delete,
+      ]) {
+        assert.ok(operation.parameters.some((parameter: { name: string; required: boolean }) =>
+          parameter.name.toLowerCase() === 'idempotency-key' && parameter.required));
+        assert.ok(operation.responses[409]);
+        assert.ok(operation.responses[429].headers['Retry-After']);
+      }
+
+      const restricted = makeApp(db, { ...config, rateLimit: { ...config.rateLimit, publish: 1, mcp: 1 } },
+        await createVault(randomToken()), storage);
+      const throttled = await restricted.request(immediatePath + '/publish', { method: 'POST', headers: { authorization: 'Bearer ' + apiKey } });
+      assert.equal(throttled.status, 429);
+      assert.ok(throttled.headers.get('Retry-After'));
+      const throttledTool = await restricted.request(resource, {
+        method: 'POST', headers: { authorization: 'Bearer ' + authorization, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'postset.publish_post_now', arguments: publishArgs } }),
+      });
+      assert.equal(throttledTool.status, 429);
+      assert.ok(throttledTool.headers.get('Retry-After'));
     });
 
     const refresh = { client_id: agent.clientId, resource, grant_type: 'refresh_token', refresh_token: pair.refresh_token };

@@ -33,8 +33,8 @@ import type { Vault } from '../../packages/auth/secrets.ts';
 import type { Config } from '../../packages/config/index.ts';
 import type { Database } from '../../packages/database/index.ts';
 import { sessions } from '../../packages/database/schema.ts';
-import { mediaIntent } from '../../packages/contracts/media.ts';
-import { beginUpload, completeMedia, getMedia, uploadMedia } from '../../packages/application/media.ts';
+import { mediaIntent, workspaceMediaIntent } from '../../packages/contracts/media.ts';
+import { beginUpload, completeMedia, getMedia, mediaMetadata, uploadMedia } from '../../packages/application/media.ts';
 import type { Storage } from '../../packages/storage/index.ts';
 import { draft, draftCreate, draftRead, draftUpdate } from '../../packages/contracts/posts.ts';
 import { createDraft, deleteDraft, listDrafts, updateDraft } from '../../packages/application/drafts.ts';
@@ -45,6 +45,12 @@ import {
   acceptInvitation, addWorkspace, invitationPreview, AppError, createOrganization, inviteMember,
   listWorkspaceMembers, listWorkspaces, organizationFor, resetFromMaintenance, revokeInvitation, setWorkspaceArchived, workspaceAccess, type Human,
 } from '../../packages/application/identity.ts';
+
+function mediaId(value: string) {
+  const parsed = id.safeParse(value);
+  if (!parsed.success) throw new AppError(404, 'Media or workspace not found.');
+  return parsed.data;
+}
 
 async function input<T>(context: Context, schema: z.ZodType<T>) {
   if (!context.req.header('content-type')?.toLowerCase().startsWith('application/json')) {
@@ -160,7 +166,11 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
       const { method, path } = context.req;
       const allowed = /^\/api\/v1\/(drafts(?:\/[0-9a-f-]+)?|publications(?:\/[0-9a-f-]+\/(?:schedule|cancel|reschedule))?|inbox(?:\/[0-9a-f-]+(?:\/(?:assignees|resolve|reply|assign))?)?|workspaces(?:\/[0-9a-f-]+\/accounts)?|media(?:\/intents|\/[0-9a-f-]+\/(?:content|complete)))$/i.test(path);
       const resourceRead = /^\/api\/v1\/workspaces\/[0-9a-f-]+(?:\/posts\/[0-9a-f-]+|\/social-accounts\/[0-9a-f-]+\/capabilities)?$/i.test(path);
-      if (!(allowed || (method === 'GET' && resourceRead)) || (method !== 'GET' && /\/(?:workspaces|accounts)$/.test(path))) {
+      const catalogRead = /^(?:\/api\/v1\/social-providers|\/api\/v1\/workspaces\/[0-9a-f-]+\/(?:posts|social-accounts(?:\/[0-9a-f-]+)?|media\/[0-9a-f-]+))$/i.test(path);
+      const catalogWrite = /^\/api\/v1\/workspaces\/[0-9a-f-]+\/(?:posts(?:\/[0-9a-f-]+\/(?:schedule|publish|cancel))?|media\/uploads(?:\/[0-9a-f-]+\/complete)?)$/i.test(path);
+      const catalogUpdate = /^\/api\/v1\/workspaces\/[0-9a-f-]+\/posts\/[0-9a-f-]+$/i.test(path);
+      const catalog = (method === 'GET' && catalogRead) || (method === 'POST' && catalogWrite) || (method === 'PATCH' && catalogUpdate);
+      if (!(allowed || catalog || (method === 'GET' && resourceRead)) || (method !== 'GET' && /\/(?:workspaces|accounts)$/.test(path))) {
         throw new AppError(403, 'This endpoint requires a human session.');
       }
       context.set('human', principal);
@@ -388,8 +398,20 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
     return context.body(null, 204);
   });
   if (storage) {
+    app.post('/api/v1/workspaces/:id/media/uploads', async context => {
+      const workspaceId = mediaId(context.req.param('id'));
+      const item = await beginUpload(db, context.get('human'), { ...await input(context, workspaceMediaIntent), workspaceId },
+        await restIdempotency(context, true, workspaceId));
+      return context.json({ id: item.id, uploadUrl: `/api/v1/media/${item.id}/content` }, 201);
+    });
+    app.post('/api/v1/workspaces/:id/media/uploads/:mediaId/complete', async context => context.json(
+      await completeMedia(db, context.get('human'), mediaId(context.req.param('mediaId')), await restIdempotency(context, true),
+        mediaId(context.req.param('id'))),
+    ));
+    app.get('/api/v1/workspaces/:id/media/:mediaId', async context => context.json(
+      await mediaMetadata(db, context.get('human'), mediaId(context.req.param('id')), mediaId(context.req.param('mediaId'))),
+    ));
     app.post('/api/v1/media/intents', async context => {
-      requireScope(context.get('human'), 'media:write');
       const item = await beginUpload(db, context.get('human'), await input(context, mediaIntent), await restIdempotency(context, true));
       return context.json({ id: item.id, uploadUrl: `/api/v1/media/${item.id}/content` }, 201);
     });
@@ -401,7 +423,6 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
       return context.body(null, 204);
     });
     app.post('/api/v1/media/:id/complete', async context => {
-      requireScope(context.get('human'), 'media:write');
       const asset = id.safeParse(context.req.param('id'));
       if (!asset.success) throw new AppError(404, 'Media not found');
       return context.json(await completeMedia(db, context.get('human'), asset.data, await restIdempotency(context)));

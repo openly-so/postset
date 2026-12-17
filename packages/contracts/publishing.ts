@@ -1,17 +1,21 @@
 import { z } from 'zod';
 import { id } from './identity.ts';
 
-export const publicationPageInput = z.object({
+export const pageInput = z.object({
   limit: z.number().int().min(1).max(100).default(50),
   cursor: z.string().min(1).max(2048).optional(),
+});
+
+export const publicationPageInput = pageInput.extend({
   from: z.iso.datetime({ offset: true }).optional(),
   to: z.iso.datetime({ offset: true }).optional(),
 });
 
-export const publicationQuery = publicationPageInput.extend({
-  workspace: id.optional(),
-  limit: z.preprocess(value => typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value, publicationPageInput.shape.limit),
+export const pageQuery = pageInput.extend({
+  limit: z.preprocess(value => typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value, pageInput.shape.limit),
 });
+export const workspacePostQuery = publicationPageInput.extend({ limit: pageQuery.shape.limit });
+export const publicationQuery = workspacePostQuery.extend({ workspace: id.optional() });
 
 export const pagination = z.object({ next_cursor: z.string().nullable(), has_more: z.boolean() });
 
@@ -42,15 +46,19 @@ const destination = z.object({ accountId: id, body: z.string().max(20000).option
 });
 const localTime = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/);
 export const rescheduleInput = z.object({ local: localTime });
+const scheduledTime = z.object({ type: z.literal('scheduled'), local: localTime });
 export const scheduleInput = z.object({
   revision: z.number().int().positive(),
   when: z.discriminatedUnion('type', [
     z.object({ type: z.literal('now') }),
-    z.object({ type: z.literal('scheduled'), local: localTime }),
+    scheduledTime,
   ]),
   destinations: z.array(destination).min(1).max(15)
     .refine(items => new Set(items.map(item => item.accountId)).size === items.length, 'Choose each destination once'),
 });
+
+export const schedulePostInput = scheduleInput.extend({ when: scheduledTime });
+export const publishPostInput = scheduleInput.omit({ when: true });
 
 export const approvalInput = z.object({
   decision: z.enum(['approve', 'reject', 'request_changes']),

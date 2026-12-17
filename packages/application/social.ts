@@ -1,6 +1,9 @@
 import { notifyReconnect } from './notifications.ts';
-import { and, eq, gt, or, lt, isNull, ne, sql } from 'drizzle-orm';
+import { and, eq, gt, inArray, or, lt, isNull, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
+import { networkBrands } from '../contracts/networks.ts';
+import type { pageInput } from '../contracts/publishing.ts';
+import { writeOnce, type Idempotency } from './idempotency.ts';
 import type { Vault } from '../auth/secrets.ts';
 import { randomToken, tokenHash } from '../auth/secrets.ts';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
@@ -126,18 +129,54 @@ function accountView<Row extends AccountState>(row: Row, human: Human, workspace
     publicVideo: row.provider === 'youtube' && !!client?.allowPublicVideo };
 }
 
+type Page = z.infer<typeof pageInput>;
+
+async function readAnchor(vault: Vault, domain: string, cursor: string | undefined, schema: z.ZodType<string>) {
+  if (!cursor) return;
+  try { return schema.parse(await vault.open(cursor, domain)); }
+  catch { throw new AppError(400, 'Use a cursor from the same listing.', 'invalid_cursor'); }
+}
+
+async function socialPage(vault: Vault, domain: string, rows: { id: string }[], limit: number) {
+  const hasMore = rows.length > limit;
+  return { has_more: hasMore, next_cursor: hasMore ? await vault.seal(rows[limit - 1].id, domain) : null };
+}
+
+export async function listSocialProviders(human: Human, services: SocialServices, page: Page) {
+  const domain = JSON.stringify(['social-providers', human.id, human.delegation?.id]);
+  const anchor = await readAnchor(services.vault, domain, page.cursor, z.string());
+  const providers = Object.keys(networkBrands).sort()
+    .filter(id => (!human.delegation || id !== 'google_business') && (!anchor || id > anchor))
+    .slice(0, page.limit + 1)
+    .map(id => ({
+      id, label: services.adapters[id]?.label ?? networkBrands[id].name,
+      configured: !!services.adapters[id] && !!services.config.social[id],
+    }));
+  const pagination = await socialPage(services.vault, domain, providers, page.limit);
+  return { providers: providers.slice(0, page.limit), pagination };
+}
+
 export async function listAccounts(db: Database, human: Human, workspaceId: string, services: SocialServices,
-  availability = publishingAvailability(true, true)) {
+  availability = publishingAvailability(true, true), page?: Page) {
   requireScope(human, 'social_accounts:read');
   const workspace = await workspaceAccess(db, human, workspaceId);
-  const rows = await db.select(publicAccount).from(socialAccounts)
-    .where(and(eq(socialAccounts.workspaceId, workspaceId), eq(socialAccounts.organizationId, workspace.organizationId)))
-    .orderBy(socialAccounts.createdAt);
+  const domain = JSON.stringify(['social-accounts', human.id, human.delegation?.id, workspace.organizationId,
+    workspace.id, workspace.accountScope?.toSorted()]);
+  const anchor = page && await readAnchor(services.vault, domain, page.cursor, z.uuid());
+  const query = db.select(publicAccount).from(socialAccounts)
+    .where(and(eq(socialAccounts.workspaceId, workspaceId), eq(socialAccounts.organizationId, workspace.organizationId),
+      workspace.accountScope === null ? undefined : inArray(socialAccounts.id, workspace.accountScope),
+      human.delegation ? ne(socialAccounts.provider, 'google_business') : undefined,
+      anchor ? gt(socialAccounts.id, anchor) : undefined))
+    .orderBy(page ? socialAccounts.id : socialAccounts.createdAt);
+  const rows = await (page ? query.limit(page.limit + 1) : query);
+  const pagination = page && await socialPage(services.vault, domain, rows, page.limit);
   const usage = human.delegation ? null : await accountUsage(db, workspace.organizationId, workspaceId);
   const inbox = (await entitlement(db, workspace.organizationId, services.config.mode ?? 'self-hosted')).inbox;
   return {
-    accounts: rows.filter(account => accountVisible(workspace, human, account.id, account.provider))
+    accounts: (page ? rows.slice(0, page.limit) : rows)
       .map(row => accountView(row, human, workspace, services, availability, inbox, usage?.(row.id) ?? null)),
+    ...(pagination ? { pagination } : {}),
     providers: Object.values(services.adapters).flatMap(adapter => adapter && services.config.social[adapter.id] &&
       (!human.delegation || adapter.id !== 'google_business')
       ? [{ id: adapter.id, label: adapter.label }] : []),
@@ -315,22 +354,25 @@ export async function connectDiscovered(db: Database, human: Human, workspaceId:
   });
 }
 
-export async function disconnectAccount(db: Database, human: Human, workspaceId: string, accountId: string) {
+export async function disconnectAccount(db: Database, human: Human, workspaceId: string, accountId: string, idempotency?: Idempotency) {
   await db.transaction(async tx => {
     const workspace = await mutableWorkspace(tx, human, workspaceId, 'manage');
-    const [removed] = await tx.update(socialAccounts).set({
-      status: 'disconnected', credentials: null, scopes: [], updatedAt: new Date(),
-      generation: sql`${socialAccounts.generation} + 1`, refreshClaim: null, refreshUntil: null,
-    }).where(and(
-      eq(socialAccounts.id, accountId), eq(socialAccounts.workspaceId, workspace.id),
-      eq(socialAccounts.organizationId, workspace.organizationId),
-    )).returning({ id: socialAccounts.id, externalId: socialAccounts.externalId, provider: socialAccounts.provider });
-    if (!removed) throw new AppError(404, 'Social account not found');
-    if (removed.provider === 'bluesky') await tx.delete(blueskySessions).where(and(
-      eq(blueskySessions.workspaceId, workspaceId), eq(blueskySessions.did, removed.externalId),
-    ));
-    await tx.insert(auditLogs).values({ organizationId: workspace.organizationId, actorId: human.id, action: 'social.disconnected', subjectId: accountId });
-    await publishEvent(tx, { id: accountId, workspaceId: workspace.id, organizationId: workspace.organizationId }, 'account.disconnected', { accountId });
+    return writeOnce(tx, human, workspace.organizationId, `DELETE /api/v1/workspaces/${workspace.id}/social-accounts/${accountId.toLowerCase()}`,
+      idempotency, async () => {
+      const [removed] = await tx.update(socialAccounts).set({
+        status: 'disconnected', credentials: null, scopes: [], updatedAt: new Date(),
+        generation: sql`${socialAccounts.generation} + 1`, refreshClaim: null, refreshUntil: null,
+      }).where(and(
+        eq(socialAccounts.id, accountId), eq(socialAccounts.workspaceId, workspace.id),
+        eq(socialAccounts.organizationId, workspace.organizationId),
+      )).returning({ id: socialAccounts.id, externalId: socialAccounts.externalId, provider: socialAccounts.provider });
+      if (!removed) throw new AppError(404, 'Social account not found');
+      if (removed.provider === 'bluesky') await tx.delete(blueskySessions).where(and(
+        eq(blueskySessions.workspaceId, workspaceId), eq(blueskySessions.did, removed.externalId),
+      ));
+      await tx.insert(auditLogs).values({ organizationId: workspace.organizationId, actorId: human.id, action: 'social.disconnected', subjectId: accountId });
+      await publishEvent(tx, { id: accountId, workspaceId: workspace.id, organizationId: workspace.organizationId }, 'account.disconnected', { accountId });
+    });
   });
 }
 
