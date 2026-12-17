@@ -82,12 +82,14 @@ async function claim(db: Database, jobId: string, now: Date) {
 async function finish(tx: DatabaseTransaction, locked: Locked, result: Result, now: Date) {
   const { job, post, target } = locked;
   const retry = result.kind === 'retry' && job.retryCount < maximumRetries;
-  const failure = 'reason' in result ? result.reason ?? null : null;
+  const failure = result.kind === 'retry' && !retry && result.reason === 'provider_media_processing'
+    ? 'provider_media_timeout' : 'reason' in result ? result.reason ?? null : null;
   const status = retry ? 'retrying' : (result.kind === 'retry' ? 'failed' : result.kind);
   const retryCount = job.retryCount + (retry ? 1 : 0);
   const delay = result.kind === 'retry' ? Math.max(result.after ?? 0, Math.min(300000, 5000 * 2 ** job.retryCount)) : 0;
   await tx.update(scheduledJobs).set({
     status: retry ? 'pending' : 'complete', lease: null, leaseUntil: null, retryCount,
+    providerMediaId: retry ? result.providerMediaId ?? job.providerMediaId : null,
     ...(retry ? { dueAt: new Date(now.getTime() + delay), dispatchAfter: now } : {}),
     ...(result.kind === 'outcome_unknown' && result.externalId ? { dispatchAfter: new Date(now.getTime() + 30000) } : {}),
   }).where(eq(scheduledJobs.id, job.id));
@@ -246,7 +248,7 @@ export async function deliverPublication(db: Database, jobId: string, runtime: R
   }
   const youtube = claimed.target.youtube ?? undefined;
   const tiktok = claimed.target.tiktok ?? undefined;
-  const attachmentFormat = attachmentFormatFor(account.provider);
+  const attachmentFormat = attachmentFormatFor(account.provider, media);
   const format = capabilityFor(() => {
     requirePublishingFormat(attachmentFormat, media.length, token.credential.scopes, client, runtime.config, !!runtime.mediaEngine);
   });
@@ -278,7 +280,7 @@ export async function deliverPublication(db: Database, jobId: string, runtime: R
   }
   const prepared = await adapter.prepare({
     externalId: account.externalId, credential: token.credential, body: claimed.target.body,
-    media: sources, youtube, tiktok, client,
+    media: sources, youtube, tiktok, client, providerMediaId: claimed.job.providerMediaId ?? undefined,
   });
   if (!('request' in prepared)) {
     await finishClaim(db, claimed.job, prepared);

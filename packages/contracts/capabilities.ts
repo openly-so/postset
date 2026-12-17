@@ -36,6 +36,7 @@ const providerCapability = z.object({
 export const publishingFormats = z.object({
   blueskyImages: capability.optional(),
   instagramCarousel: capability.optional(),
+  pinterestVideo: capability.optional(),
 });
 
 export const socialCapabilityResponse = z.object({

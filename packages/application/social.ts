@@ -17,6 +17,7 @@ import { tiktokCreator } from '../social/tiktok.ts';
 import type { Capability } from '../contracts/capabilities.ts';
 import { attachmentFormatFor, attachmentFormats, type AttachmentFormat } from '../contracts/publishing-formats.ts';
 import { blueskyImageScope } from '../social/bluesky-config.ts';
+import { pinterestVideoScope } from '../social/pinterest.ts';
 import { entitlement } from '../billing/service.ts';
 import { capabilityFor, onlyHuman, requireScope } from './access.ts';
 import { publishingAvailability, requireConnectionManagement, requireInboxAccess, schedulingCapabilities } from './workspace-capabilities.ts';
@@ -87,6 +88,12 @@ export function requirePublishingFormat(format: AttachmentFormat | undefined, at
       throw new AppError(409, 'Reconnect Bluesky and grant permission to upload images.', 'provider_permission_required');
     }
     if (!canNormalize) throw new AppError(409, 'Bluesky images require the Postset media engine.', 'provider_access_unavailable');
+  }
+  if (format === 'pinterestVideo') {
+    if (!client.pinterestVideo) throw new AppError(409, 'Pinterest video Pins are disabled on this installation.', 'provider_access_unavailable');
+    if (!scopes.includes(pinterestVideoScope)) {
+      throw new AppError(409, 'Reconnect Pinterest and grant permission to check video processing.', 'provider_permission_required');
+    }
   }
 }
 

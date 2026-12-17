@@ -88,7 +88,7 @@ export async function schedulePost(db: Database, human: Human, postId: string, r
         const { account, adapter, client } = requirePublishingAccount(accounts.find(row => row.id === target.accountId), human, services);
         const body = (target.body ?? post.body).trim();
         const attachments = target.includeMedia ? media : [];
-        requirePublishingFormat(attachmentFormatFor(account.provider), attachments.length, account.scopes, client, services.config, !!services.canNormalize);
+        requirePublishingFormat(attachmentFormatFor(account.provider, attachments), attachments.length, account.scopes, client, services.config, !!services.canNormalize);
         if (target.tiktok && account.provider !== 'tiktok') throw new AppError(400, 'TikTok settings apply only to TikTok.');
         if (target.includeMedia && media.length && adapter.providerDownloads && !services.config.appUrl.startsWith('https://')) {
           throw new AppError(409, 'This destination needs an HTTPS Postset origin to retrieve media.');
@@ -212,7 +212,7 @@ export async function reviewPost(db: Database, human: Human, postId: string, inp
             .where(and(eq(socialAccounts.workspaceId, workspace.id), inArray(socialAccounts.id, accountIds)));
           const media = await getPostMedia(tx, post.id);
           for (const row of accounts) {
-            const format = attachmentFormatFor(row.provider);
+            const format = attachmentFormatFor(row.provider, media);
             if (!format || media.length < attachmentFormats[format].minimum) continue;
             const { account, client } = requirePublishingAccount(row, human, services);
             requirePublishingFormat(format, media.length, account.scopes, client, services.config, !!services.canNormalize);
@@ -308,11 +308,11 @@ export async function retryTarget(db: Database, human: Human, postId: string, ta
       const { account, adapter, client } = requirePublishingAccount(connection, human, services);
       const media = target.includeMedia ? await getPostMedia(tx, postId) : [];
       requireRetryConnection(target, account);
-      requirePublishingFormat(attachmentFormatFor(account.provider), media.length, account.scopes, client, services.config, !!services.canNormalize);
+      requirePublishingFormat(attachmentFormatFor(account.provider, media), media.length, account.scopes, client, services.config, !!services.canNormalize);
       const reason = adapter.validate(target.body, expectedMedia(account.provider, media, !!services.canNormalize), account.scopes,
         target.youtube ?? undefined, target.tiktok ?? undefined, client);
       if (reason) throw new AppError(400, reason);
-      const [job] = await tx.update(scheduledJobs).set({ status: 'pending', dueAt: new Date(), dispatchAfter: new Date(), retryCount: 0 })
+      const [job] = await tx.update(scheduledJobs).set({ status: 'pending', dueAt: new Date(), dispatchAfter: new Date(), retryCount: 0, providerMediaId: null })
         .where(and(eq(scheduledJobs.targetId, target.id), eq(scheduledJobs.status, 'complete'))).returning({ id: scheduledJobs.id });
       if (!job) throw new AppError(409, 'This destination cannot be retried yet.');
       await tx.update(postTargets).set({
