@@ -1,5 +1,5 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import { Info, Trash2, UserX, X } from 'lucide-react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { Trash2, UserX, X } from 'lucide-react';
 import { request, RequestError } from '../client.ts';
 import { Modal } from './dashboard.tsx';
 
@@ -28,6 +28,9 @@ function DeleteAccountDialog({ email, cloud, close, openMembers }: { email: stri
   const [typed, setTyped] = useState('');
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<Failure>();
+  const field = useRef<HTMLInputElement>(null);
+  // Runs after the dialog opens, which would otherwise focus its close button.
+  useEffect(() => { field.current?.focus(); }, []);
   useEffect(() => {
     let current = true;
     request<Preview>('/api/v1/me/deletion').then(value => {
@@ -71,10 +74,9 @@ function DeleteAccountDialog({ email, cloud, close, openMembers }: { email: stri
               {cloud ? ' and your subscription is canceled' : ''}.</span></li>}
             {preview.scope === 'shared' && <li><span>You leave your organization. Your team keeps its workspaces, posts and connected accounts.</span></li>}
           </ul> : <p role="status">Checking your organization…</p>}</div>
-        {preview?.scope === 'sole' && <p className="lc-hint"><Info size={14} /><span>Need your posts or analytics? Export each workspace from its General settings first.</span></p>}
         <label className="iv-field"><span>Type <b>{email}</b> to confirm</span>
-          <input className="input" type="email" required maxLength={320} value={typed} onChange={event => setTyped(event.target.value)}
-            autoComplete="off" spellCheck={false} disabled={preview?.blocked} autoFocus /></label>
+          <input ref={field} className="input" type="email" required maxLength={320} value={typed} onChange={event => setTyped(event.target.value)}
+            autoComplete="off" spellCheck={false} disabled={preview?.blocked} /></label>
         {failure && <div className="error account-delete-error" role="alert"><span>{failure.message}</span>
           {failure.action === 'sign-in' && <button type="button" className="btn btn-sm" onClick={() => void signOutTo('/login')}>Sign in again</button>}
           {failure.action === 'members' && <button type="button" className="btn btn-sm" onClick={openMembers}>Go to Members</button>}</div>}

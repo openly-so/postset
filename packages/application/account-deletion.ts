@@ -1,4 +1,4 @@
-import { and, eq, ne, notInArray, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, ne, notInArray, or, sql } from 'drizzle-orm';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
 import * as schema from '../database/schema.ts';
 import { storeSubscription, type Billing } from '../billing/service.ts';
@@ -9,6 +9,8 @@ const { auditLogs, billingSubscriptions, invitations, organizationMemberships: m
 
 /** How recently the person must have signed in. Covers password, passkey, Google and email code alike. */
 const freshness = 10 * 60_000;
+/** The email code types Better Auth's emailOTP plugin stores as `${type}-otp-${email}`. */
+const otpTypes = ['sign-in', 'email-verification', 'forget-password'];
 /** Stripe statuses that no longer bill and can't be canceled again. */
 const ended = ['canceled', 'incomplete_expired'];
 
@@ -88,9 +90,10 @@ async function tombstone(tx: DatabaseTransaction, userId: string) {
   await tx.delete(schema.authAccounts).where(eq(schema.authAccounts.userId, userId));
   await tx.delete(schema.passkeys).where(eq(schema.passkeys.userId, userId));
   await tx.delete(schema.twoFactors).where(eq(schema.twoFactors.userId, userId));
-  // Email codes are keyed by address; password reset links carry the user id.
+  // Email codes are keyed by the exact address, email change codes by the user id, and password reset links carry the user id.
   await tx.delete(schema.verifications).where(or(
-    sql`right(lower(${schema.verifications.identifier}), ${email.length}) = ${email}`,
+    inArray(sql`lower(${schema.verifications.identifier})`, [email, ...otpTypes.map(type => `${type}-otp-${email}`)]),
+    sql`starts_with(${schema.verifications.identifier}, ${`change-email-otp-${userId}:`})`,
     and(sql`${schema.verifications.identifier} like 'reset-password:%'`, eq(schema.verifications.value, userId)),
   ));
   await tx.delete(schema.emailDeliveries).where(eq(sql`lower(${schema.emailDeliveries.recipient})`, email));

@@ -16,7 +16,7 @@ import { loadConfig } from '../packages/config/index.ts';
 import { connect } from '../packages/database/index.ts';
 import {
   auditLogs, authAccounts, billingCustomers, billingSubscriptions, inboxThreads, invitations, mediaAssets, notifications, organizationMemberships,
-  organizations, planPrices, posts, sessions, socialAccounts, userPreferences, users, webhookEndpoints, workspaceMemberships, workspaces,
+  organizations, planPrices, posts, sessions, socialAccounts, userPreferences, users, verifications, webhookEndpoints, workspaceMemberships, workspaces,
 } from '../packages/database/schema.ts';
 import { localStorage } from '../packages/storage/local.ts';
 
@@ -90,6 +90,13 @@ test('account deletion closes or leaves the organization, tombstones the person 
     await db.insert(webhookEndpoints).values({ organizationId: sole.org.id, url: 'https://hooks.fixture.invalid', events: ['post.published'], encryptedSecret: 'sealed' });
     await db.insert(userPreferences).values({ userId: solo.human.id });
     await db.insert(notifications).values({ userId: solo.human.id, event: 'post.published', key: 'k', title: 't', body: 'b', url: '/' });
+    // Codes for an address that merely ends with this one belong to someone else and must survive.
+    const code = (identifier: string) => ({ id: crypto.randomUUID(), identifier, value: 'hashed', expiresAt: new Date(Date.now() + day) });
+    await db.insert(verifications).values([
+      code('sign-in-otp-solo@delete.fixture.invalid'), code('email-verification-otp-solo@delete.fixture.invalid'),
+      code(`change-email-otp-${solo.human.id}:new@delete.fixture.invalid`),
+      code('sign-in-otp-xsolo@delete.fixture.invalid'), code('forget-password-otp-xsolo@delete.fixture.invalid'),
+    ]);
 
     assert.equal((await call('/api/v1/me/delete', { email: 'someone@else.invalid' }, solo.cookie)).status, 400);
     await db.update(sessions).set({ createdAt: new Date(Date.now() - 11 * 60_000) }).where(eq(sessions.userId, solo.human.id));
@@ -118,6 +125,8 @@ test('account deletion closes or leaves the organization, tombstones the person 
     for (const table of [sessions, authAccounts, userPreferences, notifications]) {
       assert.equal(await count(db.select().from(table).where(eq(table.userId, solo.human.id))), 0);
     }
+    assert.deepEqual((await db.select({ identifier: verifications.identifier }).from(verifications)).map(row => row.identifier).sort(),
+      ['forget-password-otp-xsolo@delete.fixture.invalid', 'sign-in-otp-xsolo@delete.fixture.invalid']);
     const [audit] = await db.select().from(auditLogs).where(eq(auditLogs.action, 'account.deleted'));
     assert.deepEqual([audit.actorId, audit.organizationId, audit.data], [solo.human.id, sole.org.id, { scope: 'sole' }]);
 
