@@ -33,6 +33,12 @@ interface WorkerContext {
   waitUntil(promise: Promise<unknown>): void;
 }
 
+const dispatchingRoutes = /^\/api\/v1\/(workspaces\/[^/]+\/posts\/[^/]+\/(publish|schedule|targets\/[^/]+\/retry)|publications\/[^/]+\/(schedule|review|reschedule|targets\/[^/]+\/retry))$/;
+
+export function shouldDispatchNow(method: string, path: string, status: number) {
+  return method === 'POST' && status >= 200 && status < 300 && (path === '/mcp' || dispatchingRoutes.test(path));
+}
+
 function errorCode(error: unknown) {
   if (!error || typeof error !== 'object' || !('code' in error)) return;
   return typeof error.code === 'string' && /^[A-Z0-9_]{2,40}$/.test(error.code) ? error.code : undefined;
@@ -67,6 +73,7 @@ export default {
       return env.ASSETS.fetch(request);
     }
     let close: (() => Promise<void>) | undefined;
+    let dispatched: Promise<unknown> | undefined;
     let step = 'configuration';
     try {
       const config = loadConfig(env, 'worker');
@@ -80,7 +87,13 @@ export default {
       if (path === '/api/realtime') return await connectRealtime(request, connection.db, config, vault, env.REALTIME);
       step = 'API';
       const egress = env.WEBHOOK_EGRESS && boundEgress(env.WEBHOOK_EGRESS, env.POSTSET_EGRESS_SECRET);
-      return await makeApp(connection.db, config, vault, config.storage && s3Storage(config.storage), adapters, egress, !!env.MEDIA_ENGINE).fetch(request);
+      const response = await makeApp(connection.db, config, vault, config.storage && s3Storage(config.storage), adapters, egress, !!env.MEDIA_ENGINE).fetch(request);
+      if (env.PUBLISH_QUEUE && shouldDispatchNow(request.method, path, response.status)) {
+        const queue = env.PUBLISH_QUEUE;
+        dispatched = dispatchPublishing(connection.db, jobId => queue.send({ jobId }))
+          .catch(error => console.error('Postset immediate dispatch failed', { code: causeCode(error) }));
+      }
+      return response;
     } catch (error) {
       const cause = error instanceof Error ? error.cause : undefined;
       const code = errorCode(error) ?? errorCode(cause);
@@ -89,7 +102,7 @@ export default {
       console.error('Postset Worker unavailable', { step, code, issue });
       return Response.json({ error: { code: 'unavailable', message: 'Service unavailable' } }, { status: 503 });
     } finally {
-      if (close) context.waitUntil(close());
+      if (close) context.waitUntil((dispatched ?? Promise.resolve()).finally(close));
     }
   },
 
