@@ -10,7 +10,7 @@ import { randomToken, tokenHash } from '../auth/secrets.ts';
 import { memoize } from '../database/request-cache.ts';
 
 export class AppError extends Error {
-  constructor(public status: 400 | 401 | 403 | 404 | 409 | 429 | 503, message: string, public code = 'request_failed') {
+  constructor(public status: 400 | 401 | 403 | 404 | 409 | 429 | 502 | 503, message: string, public code = 'request_failed') {
     super(message);
   }
 }

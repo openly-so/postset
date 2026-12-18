@@ -65,6 +65,10 @@ test('Stripe sandbox fixture grants a trial exactly once and outbox delivery is 
           cancelling = fields.cancel_at_period_end === 'true';
           return billing.stripe.subscription();
         },
+        async cancelSubscription() {
+          status = 'canceled';
+          return billing.stripe.subscription();
+        },
         async account() {
           return { email: 'billing@fixture.invalid', invoice_settings: { default_payment_method: { card: { brand: 'visa', last4: '4242', exp_month: 8, exp_year: 2028 } } } };
         },

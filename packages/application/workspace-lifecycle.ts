@@ -59,6 +59,20 @@ async function removeAccess(tx: DatabaseTransaction, workspace: Workspace) {
   await tx.update(inboxThreads).set({ assignedTo: null }).where(eq(inboxThreads.workspaceId, workspace.id));
 }
 
+/**
+ * Ends a workspace for good when its organization closes: stops queued work, removes every token and grant, and dates
+ * it past the restore window so the next purgeTrash run deletes its rows and stored files.
+ */
+export async function closeWorkspace(tx: DatabaseTransaction, workspace: Workspace) {
+  const now = new Date();
+  await tx.update(workspaceTransfers).set({ status: 'canceled', finishedAt: now }).where(and(
+    eq(workspaceTransfers.workspaceId, workspace.id), eq(workspaceTransfers.status, 'pending')));
+  await tx.update(workspaces).set({ status: 'trashed', trashedAt: new Date(now.getTime() - retention - 60_000), updatedAt: now })
+    .where(eq(workspaces.id, workspace.id));
+  await endQueuedWork(tx, workspace, false);
+  await removeAccess(tx, workspace);
+}
+
 export async function listTrash(db: Database, human: Human) {
   const member = await adminFor(db, human);
   const rows = await db.select({ id: workspaces.id, name: workspaces.name, trashedAt: workspaces.trashedAt })

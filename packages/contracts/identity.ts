@@ -45,3 +45,5 @@ export const membershipInput = z.object({
   accountScope: z.array(id).max(100).nullable().default(null),
   canSelfApprove: z.boolean().default(false),
 }).refine(value => !value.canSelfApprove || value.role === 'editor');
+/** The person's own email, typed to confirm deleting their account. */
+export const deleteAccountInput = z.object({ email: z.string().trim().min(1, 'Type your email exactly as shown.').max(320) });

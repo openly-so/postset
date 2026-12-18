@@ -184,3 +184,7 @@ button:disabled { opacity: .58; cursor: wait; }
 .reconcile { margin-block:8px; }
 .reconcile summary { cursor:pointer; }
 
+.legal-page article { line-height: 1.6; }
+.legal-page h2 { font-size: 18px; margin: 24px 0 6px; }
+.legal-page ol, .legal-page ul { padding-left: 22px; margin: 8px 0; }
+.legal-page > a { display: inline-block; margin-bottom: 16px; }

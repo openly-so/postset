@@ -18,7 +18,8 @@ import { incomingSocial } from './incoming-social.ts';
 import { workspaceManagement } from './workspaces.ts';
 import { webhookRoutes } from './webhooks.ts';
 import { billingRoutes, stripeWebhooks } from './billing.ts';
-import { entitlement } from '../../packages/billing/service.ts';
+import { billingService, entitlement } from '../../packages/billing/service.ts';
+import { deleteAccount, deletionPreview } from '../../packages/application/account-deletion.ts';
 import { accessManager, bearer, publicAccessRoutes } from './access.ts';
 import { publishingAvailability, workspacesWithCapabilities } from '../../packages/application/workspace-capabilities.ts';
 import { createAccessInput } from '../../packages/contracts/access.ts';
@@ -40,7 +41,7 @@ import { beginUpload, completeMedia, getMedia, mediaMetadata, uploadMedia } from
 import type { Storage } from '../../packages/storage/index.ts';
 import { draft, draftCreate, draftRead, draftUpdate } from '../../packages/contracts/posts.ts';
 import { createDraft, deleteDraft, listDrafts, updateDraft } from '../../packages/application/drafts.ts';
-import { acceptInput, id, inviteInput, invitesInput, memberUpdate, onboardingInput, resetInput, workspaceInput } from '../../packages/contracts/identity.ts';
+import { acceptInput, deleteAccountInput, id, inviteInput, invitesInput, memberUpdate, onboardingInput, resetInput, workspaceInput } from '../../packages/contracts/identity.ts';
 import { invitePeople, removeMember, updateMember } from '../../packages/application/members.ts';
 import { queueEmail } from '../../packages/email/index.ts';
 import {
@@ -243,6 +244,24 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
   });
   app.post('/api/v1/me/push-subscriptions/remove', async context => {
     await removePushSubscriptions(db, context.get('human'));
+    return context.body(null, 204);
+  });
+  const accountBilling = config.mode === 'cloud' && config.billing ? billingService(config.billing, config.appUrl) : undefined;
+  app.get('/api/v1/me/deletion', async context => {
+    const human = context.get('human');
+    onlyHuman(human);
+    return context.json(await deletionPreview(db, human));
+  });
+  app.post('/api/v1/me/delete', async context => {
+    const human = context.get('human');
+    onlyHuman(human);
+    const { email } = await input(context, deleteAccountInput);
+    const current = await auth.api.getSession({ headers: context.req.raw.headers });
+    if (!current) throw new AppError(401, 'Sign in to continue.');
+    await deleteAccount(db, human, { email, sessionCreatedAt: new Date(current.session.createdAt) }, accountBilling);
+    // The session is already gone; signing out only clears the browser's cookies.
+    const { headers } = await auth.api.signOut({ headers: context.req.raw.headers, returnHeaders: true });
+    for (const cookie of headers.getSetCookie()) context.header('Set-Cookie', cookie, { append: true });
     return context.body(null, 204);
   });
   workspaceManagement(app, db, config.mode, input, (headers, password) => auth.api.verifyPassword({ headers, body: { password } }));

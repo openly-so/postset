@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { request, type Identity, type Workspace } from '../client.ts';
 import { Avatar, PageHeader, Pill, Segmented, WorkspaceMark, squareImage } from '../ui.tsx';
 import { usePreferences, type Preferences } from '../preferences.ts';
+import { DeleteAccountPanel } from './account-deletion.tsx';
 
 const languages = [['en-US', 'English (US)'], ['en-GB', 'English (UK)'], ['es-MX', 'Español (México)'], ['es-ES', 'Español (España)'],
   ['pt-BR', 'Português (Brasil)'], ['fr-FR', 'Français'], ['de-DE', 'Deutsch']] as const;
@@ -32,10 +33,10 @@ export function zoneDetail(zone: string) {
 }
 
 
-export function ProfileSettings({ identity, workspaces, profile, calendar, openWorkspace }: {
+export function ProfileSettings({ identity, workspaces, profile, calendar, openWorkspace, cloud, openMembers }: {
   identity: Identity; workspaces: Workspace[]; profile: { name: string; rename: (name: string) => void };
   calendar: { sunday: boolean; hour12: boolean; setSunday: (value: boolean) => void; setHour12: (value: boolean) => void };
-  openWorkspace: (id: string) => void;
+  openWorkspace: (id: string) => void; cloud: boolean; openMembers: () => void;
 }) {
   const [preferences, save, state] = usePreferences();
   const [first, ...rest] = profile.name.trim().split(/\s+/);
@@ -142,6 +143,7 @@ export function ProfileSettings({ identity, workspaces, profile, calendar, openW
           </Panel>
         </div>
       </div>
+      <DeleteAccountPanel email={identity.user.email} cloud={cloud} openMembers={openMembers} />
     </div>
   </>;
 }

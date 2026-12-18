@@ -99,6 +99,12 @@ export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], opti
     organization: z.object({ organizationId: id, name: z.string(), role: z.enum(['admin', 'member']) }).nullable(),
     plan: z.object({ id: z.enum(['starter', 'pro', 'agency']).nullable(), interval: z.enum(['month', 'year']).nullable(), inbox: z.boolean() }).nullable(),
   }), undefined, human);
+  add('get', '/api/v1/me/deletion', 'previewAccountDeletion', 'See what deleting your account would remove', 200, z.object({
+    scope: z.enum(['none', 'sole', 'shared']).describe('sole: you are the only member and the organization closes. shared: you leave it.'),
+    blocked: z.boolean().describe('True when you are the only Admin of an organization with other members.'),
+  }), undefined, human);
+  add('post', '/api/v1/me/delete', 'deleteAccount', 'Delete your account immediately. Requires a sign-in from the last 10 minutes', 204,
+    undefined, { body: z.object({ email: z.string().describe('Your current email, typed to confirm') }) }, human);
   add('get', '/api/v1/workspaces', 'listWorkspaces', 'List accessible workspaces', 200, z.object({ workspaces: z.array(workspace) }));
   add('get', '/api/v1/workspaces/{id}', 'getWorkspace', 'Read a workspace and its available actions', 200,
     z.object({ workspace }), { params: byId });
