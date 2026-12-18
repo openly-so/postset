@@ -10,7 +10,7 @@ import { setWorkspaceArchived } from '../packages/application/identity.ts';
 import { beginConnection, finishConnection, listAccounts } from '../packages/application/social.ts';
 import { connect } from '../packages/database/index.ts';
 import {
-  mediaAssets, organizations, organizationMemberships, outboxEvents, posts, postTargets, publishAttempts, scheduledJobs,
+  mediaAssets, organizations, organizationMemberships, outboxEvents, postMedia, posts, postTargets, publishAttempts, scheduledJobs,
   socialAccounts, users, workspaceMemberships, workspaces,
 } from '../packages/database/schema.ts';
 import { nodeQueue } from '../packages/queues/node.ts';
@@ -320,8 +320,12 @@ test('immediate posts deliver directly, repeat dispatches do nothing, and video 
       workspaceId: workspace.id, organizationId: organization.id, createdBy: owner.id, size: 4, filename: 'clip.mp4',
       mimeType: 'video/mp4', sha256: 'b'.repeat(64), status: 'ready', expiresAt: new Date(),
     }).returning();
-    const video = await createDraft(connection.db, owner, { workspaceId: workspace.id, body: 'With a video', mediaIds: [clip.id] });
+    // X rejects video when scheduling, so the clip is attached directly to exercise only the dispatch routing.
+    const video = await createDraft(connection.db, owner, { workspaceId: workspace.id, body: 'With a video', mediaIds: [] });
     await schedulePost(connection.db, owner, video.id, { revision: 1, when: immediate, destinations }, service);
+    await connection.db.insert(postMedia).values({
+      postId: video.id, workspaceId: workspace.id, organizationId: organization.id, mediaId: clip.id, position: 0,
+    });
     const [queuedJob] = await connection.db.select({ id: scheduledJobs.id }).from(scheduledJobs)
       .innerJoin(postTargets, eq(postTargets.id, scheduledJobs.targetId)).where(eq(postTargets.postId, video.id));
     assert.deepEqual(await dispatchImmediate(connection.db, () => runtime, send), { direct: 0, queued: 1 });
