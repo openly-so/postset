@@ -17,6 +17,7 @@ import { blueskyImageScope } from '../packages/social/bluesky-config.ts';
 import { blueskyProvider } from '../packages/social/bluesky.ts';
 import { metaAdapter } from '../packages/social/meta.ts';
 import type { Storage } from '../packages/storage/index.ts';
+import { testJpeg } from './fixtures/jpeg.ts';
 
 const database = process.env.POSTSET_TEST_DATABASE_URL;
 const origin = 'https://postset.formats.fixture.invalid';
@@ -92,6 +93,7 @@ test('new publishing formats use scoped REST and MCP accounts and publish throug
   });
   const scopes = ['atproto', 'repo:app.bsky.feed.post?action=create', blueskyImageScope];
   const did = 'did:plc:abcdefghijklmnopqrstuvwx';
+  const normalized = new Map([1, 3].map(index => [index, testJpeg(index)]));
   const uploaded: number[] = [];
   let blueskyPublishes = 0;
   const bluesky = blueskyProvider(db, vault, config.bluesky, async (input, init) => {
@@ -111,10 +113,10 @@ test('new publishing formats use scoped REST and MCP accounts and publish throug
     if (target.pathname === '/xrpc/com.atproto.repo.uploadBlob') {
       assert.equal(request.headers.get('content-type'), 'image/jpeg');
       const bytes = new Uint8Array(await request.arrayBuffer());
-      assert.deepEqual(bytes.slice(0, 4), jpeg);
-      assert.equal(bytes.length, 5);
-      uploaded.push(bytes[4]);
-      return Response.json({ blob: { $type: 'blob', ref: { $link: 'bafkfixture' + bytes[4] }, mimeType: 'image/jpeg', size: bytes.length } });
+      const index = bytes[6];
+      assert.deepEqual(bytes, normalized.get(index), 'the provider must receive the normalized JPEG bytes');
+      uploaded.push(index);
+      return Response.json({ blob: { $type: 'blob', ref: { $link: 'bafkfixture' + index }, mimeType: 'image/jpeg', size: bytes.length } });
     }
     assert.equal(target.pathname, '/xrpc/com.atproto.repo.createRecord');
     const { repo, collection, record } = await request.json();
@@ -248,10 +250,28 @@ test('new publishing formats use scoped REST and MCP accounts and publish throug
   const queued = await tool('publish_post_now', { ...publishArgs, destinations: [{ accountId: blue }] });
   assert.equal(queued.status, 'scheduled');
 
+  const primary = '/jpeg-bluesky-v1';
+  const fallback = '/jpeg-x-v1';
+  type Conversion = [path: string, index: number, status: number];
+  const retry: Conversion[] = [[primary, 3, 404], [fallback, 3, 503]];
+  const attempts: Conversion[][] = [
+    retry, retry, retry, retry,
+    [[primary, 3, 404], [fallback, 3, 200], [primary, 1, 404]],
+    [[primary, 1, 404], [fallback, 1, 200]],
+  ];
+  let pending: Conversion[] = [];
+  const calls: string[] = [];
   const runtime = { adapters, config, vault, storage, publishingEnabled: async () => true, mediaEngine: { async fetch(request: Request) {
-    assert.equal(new URL(request.url).pathname, '/jpeg-bluesky-v1');
-    const input = new Uint8Array(await request.arrayBuffer());
-    return new Response(input.slice(0, 5), { headers: { 'content-type': 'image/jpeg' } });
+    const path = new URL(request.url).pathname;
+    calls.push(path);
+    const step = pending.shift();
+    assert.ok(step);
+    const [expectedPath, index, status] = step;
+    assert.equal(path, expectedPath);
+    assert.deepEqual(new Uint8Array(await request.arrayBuffer()), Uint8Array.of(...jpeg, index, 99));
+    if (status === 404) return new Response(null, { status, headers: { 'x-postset-media-error': 'route-not-found' } });
+    if (status === 503) return new Response(null, { status });
+    return new Response(normalized.get(index), { headers: { 'content-type': 'image/jpeg' } });
   } } };
   async function deliver(id: string) {
     const [target] = await db.select().from(postTargets).where(eq(postTargets.postId, id));
@@ -261,9 +281,33 @@ test('new publishing formats use scoped REST and MCP accounts and publish throug
     const [updated] = await db.select().from(postTargets).where(eq(postTargets.id, target.id));
     return updated;
   }
-  const blueTarget = await deliver(picturePost.id);
-  assert.equal(blueTarget.status, 'published', blueTarget.failure ?? undefined);
-  assert.equal(blueTarget.externalId, `at://${did}/app.bsky.feed.post/fixture`);
+  const [blueTarget] = await db.select().from(postTargets).where(eq(postTargets.postId, picturePost.id));
+  const [blueJob] = await db.select().from(scheduledJobs).where(eq(scheduledJobs.targetId, blueTarget.id));
+  for (const [index, attempt] of attempts.entries()) {
+    pending = [...attempt];
+    calls.length = 0;
+    await deliverPublication(db, blueJob.id, runtime);
+    assert.deepEqual(pending, []);
+    assert.deepEqual(calls, attempt.map(([path]) => path));
+    assert.equal(calls.filter(path => path === fallback).length, 1);
+    const [target] = await db.select().from(postTargets).where(eq(postTargets.id, blueTarget.id));
+    const [job] = await db.select().from(scheduledJobs).where(eq(scheduledJobs.id, blueJob.id));
+    assert.equal(job.attempts, index + 1);
+    if (index < attempts.length - 1) {
+      assert.equal(target.status, 'retrying');
+      assert.equal(target.failure, 'media_unavailable');
+      assert.equal(job.retryCount, index + 1);
+      assert.deepEqual(uploaded, []);
+      assert.equal(blueskyPublishes, 0);
+      await db.update(scheduledJobs).set({ dueAt: new Date(0) }).where(eq(scheduledJobs.id, job.id));
+    } else {
+      assert.equal(job.retryCount, 5);
+      assert.equal(target.status, 'published', target.failure ?? undefined);
+      assert.equal(target.externalId, `at://${did}/app.bsky.feed.post/fixture`);
+    }
+  }
+  await deliverPublication(db, blueJob.id, runtime);
+  assert.deepEqual(calls, [primary, fallback]);
   assert.deepEqual(uploaded, [3, 1]);
   assert.equal(blueskyPublishes, 1);
   const carousel = await photoDraft(assets.slice(0, 10).reverse(), 'A carousel');
