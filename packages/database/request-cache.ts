@@ -38,9 +38,13 @@ export function remember<T>(key: string, value: T) {
   storage.getStore()?.set(key, Promise.resolve(value));
 }
 
+export function lookup<T>(key: string): Promise<T> | undefined {
+  return storage.getStore()?.get(key) as Promise<T> | undefined;
+}
+
 export async function recall<T>(key: string): Promise<T | undefined> {
-  const entry = storage.getStore()?.get(key);
-  return entry === undefined ? undefined : await (entry as Promise<T>);
+  const entry = lookup<T>(key);
+  return entry === undefined ? undefined : await entry;
 }
 
 export function forget(key: string) {

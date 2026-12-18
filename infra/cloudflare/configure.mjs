@@ -39,6 +39,14 @@ if (env.POSTSET_MEDIA_CONTAINERS === 'true') {
   }];
 }
 if (env.POSTSET_MODE === 'cloud') config.vars.POSTSET_MODE = 'cloud';
+if (env.POSTSET_PLACEMENT_REGION) {
+  if (!/^[a-z0-9]+:[a-z0-9-]+$/i.test(env.POSTSET_PLACEMENT_REGION)) {
+    throw new Error('POSTSET_PLACEMENT_REGION must use the provider:region format');
+  }
+  config.placement = { mode: 'targeted', region: env.POSTSET_PLACEMENT_REGION };
+} else {
+  delete config.placement;
+}
 config.routes = [{ pattern: appUrl.hostname, custom_domain: true }];
 mkdirSync('.wrangler', { mode: 0o700, recursive: true });
 const destination = resolve('.wrangler/postset.json');

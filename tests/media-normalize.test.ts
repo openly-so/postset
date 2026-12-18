@@ -71,13 +71,38 @@ function harness(original = largeOriginal, provider = 'bluesky') {
     } }),
     insert(table: unknown) {
       assert.equal(table, mediaVariants);
-      return { values: (row: typeof mediaVariants.$inferInsert) => ({ async onConflictDoNothing() {
-        dbCalls.push('insert');
-        assert.equal(row.assetId, asset.id);
-        const key = createHash('sha256').update(asset.sha256 + ':' + row.specification).digest('hex');
-        assert.equal(row.key, key);
-        if (!rows.has(row.specification)) rows.set(row.specification, { key, mimeType: row.mimeType, size: null });
-      } }) };
+      return { values: (row: typeof mediaVariants.$inferInsert) => {
+        let executed = false;
+        let inserted = false;
+        const execute = () => {
+          if (executed) return;
+          executed = true;
+          dbCalls.push('insert');
+          assert.equal(row.assetId, asset.id);
+          const key = createHash('sha256').update(asset.sha256 + ':' + row.specification).digest('hex');
+          assert.equal(row.key, key);
+          if (!rows.has(row.specification)) {
+            rows.set(row.specification, { key, mimeType: row.mimeType, size: null });
+            inserted = true;
+          }
+        };
+        const query = {
+          async returning() { execute(); return inserted ? [{ assetId: asset.id }] : []; },
+          then(resolve: (value: unknown) => unknown, reject: (reason: unknown) => unknown) {
+            return Promise.resolve().then(execute).then(resolve, reject);
+          },
+        };
+        return { onConflictDoNothing: () => query };
+      } };
+    },
+    delete(table: unknown) {
+      assert.equal(table, mediaVariants);
+      return { async where(where: SQL) {
+        dbCalls.push('delete');
+        const name = specification(where);
+        const row = rows.get(name);
+        if (row && row.size === null) rows.delete(name);
+      } };
     },
     update(table: unknown) {
       assert.equal(table, mediaVariants);
@@ -178,8 +203,8 @@ for (const { name, steps, outcome, provider } of cases) {
       assert.deepEqual(h.writes, []);
       assert.deepEqual(h.reads, [h.originalKey]);
       assert.deepEqual(h.deliveries, []);
-      assert.equal(row().size, null);
-      assert.deepEqual(h.dbCalls, ['select', 'insert']);
+      assert.equal(h.rows.size, 0);
+      assert.deepEqual(h.dbCalls, ['select', 'insert', 'delete']);
     }
     assert.deepEqual(remaining, []);
     assert.deepEqual(h.paths, steps.map(([path]) => path));

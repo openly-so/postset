@@ -12,14 +12,15 @@ import { deliverWebhook, fanoutEvents } from '../../packages/webhooks/service.ts
 import { checkProviderPublications, deliverPublication, dispatchImmediate, dispatchPublishing } from '../../packages/publishing/worker.ts';
 import { adapters } from '../../packages/social/index.ts';
 import { blueskyProvider } from '../../packages/social/bluesky.ts';
+import { credentialFor, type SocialAccount } from '../../packages/application/social.ts';
 import { deliverReply, expireBusinessReviews, syncInbox } from '../../packages/inbox/worker.ts';
 import { boundMail, deliverEmail } from '../../packages/email/index.ts';
 import { s3Storage } from '../../packages/storage/index.ts';
 import { connectRealtime, fanoutRealtime, type RealtimeBinding } from '../../packages/realtime/worker.ts';
 import type { MediaBinding } from '../../packages/media/worker.ts';
-import { warmMediaVariants } from '../../packages/media/normalize.ts';
+import { mediaForDestination, warmMediaVariants } from '../../packages/media/normalize.ts';
 import { finalizeScheduleTiming, markSchedule, startScheduleTiming, withScheduleTiming } from '../../packages/database/timing.ts';
-import { recall, withRequestCache } from '../../packages/database/request-cache.ts';
+import { recall, withDeliveryCache, withRequestCache } from '../../packages/database/request-cache.ts';
 import { makeApp } from './app.ts';
 export { RealtimeHub } from '../../packages/realtime/worker.ts';
 export { MediaContainer } from '../../packages/media/worker.ts';
@@ -105,6 +106,7 @@ export default {
     let close: (() => Promise<void>) | undefined;
     let dispatched: Promise<unknown> | undefined;
     let mediaWarm: Promise<unknown> | undefined;
+    let preupload: Promise<unknown> | undefined;
     let step = 'configuration';
     try {
       const config = loadConfig(env, 'worker');
@@ -133,6 +135,35 @@ export default {
       });
       const response = await (scheduleTiming ? withScheduleTiming(scheduleTiming, () => app.fetch(request)) : app.fetch(request));
       if (scheduleTiming) markSchedule(scheduleTiming, 'fetchReturned');
+      type DirectPublish = { accounts: SocialAccount[]; media: Parameters<typeof mediaForDestination>[3]; jobId: string };
+      const direct = await recall<DirectPublish>('direct-publish');
+      if (direct && config.bluesky && config.social.bluesky && storage && env.MEDIA_ENGINE) {
+        try {
+          const adapter = blueskyProvider(connection.db, vault, config.bluesky).adapter;
+          if (adapter.preupload) {
+            const client = config.social.bluesky;
+            const shard = parseInt(direct.jobId[0], 16) % 3 || 0;
+            const engine = env.MEDIA_ENGINE.getByName('media-' + shard);
+            preupload = withDeliveryCache(async () => {
+              try {
+                const sources = await mediaForDestination(connection.db, storage, 'bluesky', direct.media, engine);
+                for (const account of direct.accounts) {
+                  if (account.status !== 'connected') continue;
+                  const credential = await credentialFor(connection.db, account, adapter, client, vault);
+                  if (credential.kind !== 'ready') continue;
+                  await adapter.preupload!({ accountId: account.id, accountGeneration: account.generation,
+                    externalId: account.externalId, credential: credential.credential, media: sources });
+                }
+              } catch (error) {
+                console.error('Postset bluesky preupload failed', { code: causeCode(error) });
+              }
+            });
+            context.waitUntil(preupload);
+          }
+        } catch (error) {
+          console.error('Postset bluesky preupload failed', { code: causeCode(error) });
+        }
+      }
       if (env.PUBLISH_QUEUE && shouldDispatchNow(request.method, path, response.status)) {
         const queue = env.PUBLISH_QUEUE;
         const db = connection.db;
@@ -159,7 +190,7 @@ export default {
       console.error('Postset Worker unavailable', { step, code, issue });
       return Response.json({ error: { code: 'unavailable', message: 'Service unavailable' } }, { status: 503 });
     } finally {
-      if (close) context.waitUntil(Promise.allSettled([dispatched, mediaWarm]).finally(close));
+      if (close) context.waitUntil(Promise.allSettled([dispatched, mediaWarm, preupload]).finally(close));
     }
     });
   },

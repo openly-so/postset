@@ -422,6 +422,7 @@ async function deliverPublicationRun(db: Database, jobId: string, runtime: Runti
   const prepared = await adapter.prepare({
     externalId: account.externalId, credential: token.credential, body: claimed.target.body,
     media: sources, youtube, tiktok, client, providerMediaId: claimed.job.providerMediaId ?? undefined,
+    accountId: account.id, accountGeneration: account.generation, attempt: claimed.job.attempts,
   });
   marks.prepareMs = Date.now() - prepareStart;
   if (!('request' in prepared)) {
