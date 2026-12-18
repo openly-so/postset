@@ -13,11 +13,10 @@ import { publishEvents, syncPostState } from './state.ts';
 import { reconcileCredits, reserveCredits, settleCredits } from '../billing/usage.ts';
 import { providerMediaUrl } from '../media/provider-link.ts';
 import { attachmentFormatFor } from '../contracts/publishing-formats.ts';
-import { currentScheduleTiming, finalizeScheduleTiming, finishPhase, markSchedule, runPhase } from '../database/timing.ts';
 import { withDeliveryCache } from '../database/request-cache.ts';
 
 type Runtime = SocialServices & {
-  storage: Storage; mediaEngine?: MediaEngine; hyperdrive?: boolean;
+  storage: Storage; mediaEngine?: MediaEngine;
   publishingEnabled: (organizationId: string) => Promise<boolean>;
 };
 type Job = typeof scheduledJobs.$inferSelect;
@@ -27,10 +26,6 @@ const leaseMs = 120000;
 const dispatchWindow = 90000;
 const maximumRetries = 5;
 const pendingAtProvider = ['provider_processing', 'provider_inbox_delivered'];
-
-function elapsedMs(start: number) {
-  return Math.round((performance.now() - start) * 10) / 10;
-}
 
 async function lockedJob(tx: DatabaseTransaction, jobId: string) {
   const [row] = await tx.select({ workspace: workspaces, post: posts, job: scheduledJobs, target: postTargets })
@@ -131,7 +126,7 @@ async function finish(tx: DatabaseTransaction, locked: Locked, result: Result, n
 }
 
 async function finishClaim(db: Database, job: Job, result: Result) {
-  await runPhase('finish', () => db.transaction(async tx => {
+  await db.transaction(async tx => {
     const locked = await lockedJob(tx, job.id);
     if (!locked) return;
     const active = locked.job.status === 'running' && locked.job.lease === job.lease;
@@ -140,7 +135,7 @@ async function finishClaim(db: Database, job: Job, result: Result) {
       locked.job.attempts === job.attempts && (result.kind === 'published' || result.kind === 'failed');
     if (!active && !recovered) return;
     await finish(tx, { ...locked, job: { ...locked.job, lease: job.lease } }, result, new Date());
-  }));
+  });
 }
 
 export async function recoverPublishing(db: Database, now = new Date()) {
@@ -287,54 +282,25 @@ export function deliverPublication(db: Database, jobId: string, runtime: Runtime
 }
 
 async function deliverPublicationRun(db: Database, jobId: string, runtime: Runtime) {
-  const started = Date.now();
-  const scheduleTiming = currentScheduleTiming();
-  if (scheduleTiming) markSchedule(scheduleTiming, 'deliverStart');
-  let rttMs = 0;
-  const claimed = await runPhase('claim', async () => {
-    const rttStart = performance.now();
-    await db.execute(sql`select 1`);
-    rttMs = Math.round(elapsedMs(rttStart));
-    if (scheduleTiming) {
-      markSchedule(scheduleTiming, 'claimBegin');
-      finishPhase(scheduleTiming.phase);
-    }
-    return claim(db, jobId, new Date());
-  });
-  if (scheduleTiming) {
-    markSchedule(scheduleTiming, 'claimEnd');
-    finalizeScheduleTiming(scheduleTiming);
-  }
+  const claimed = await claim(db, jobId, new Date());
   if (!claimed) return;
-  const claimedAt = Date.now();
-  const [enabledResult, accessResult] = await Promise.all([
-    runPhase('enabled', async () => {
-      const start = Date.now();
-      const enabled = await runtime.publishingEnabled(claimed.post.organizationId);
-      return { enabled, enabledMs: Date.now() - start };
-    }),
-    runPhase('permission', async (): Promise<{
-      permission: 'workspace_inactive' | 'permission_revoked' | undefined;
-      account?: typeof socialAccounts.$inferSelect; permissionMs: number;
-    }> => {
-      const start = Date.now();
+  const [enabled, access] = await Promise.all([
+    runtime.publishingEnabled(claimed.post.organizationId),
+    (async (): Promise<{ permission: 'workspace_inactive' | 'permission_revoked' | undefined; account?: typeof socialAccounts.$inferSelect }> => {
       const permission = await db.transaction(tx => actorCanPublish(tx, claimed, true));
-      if (permission) return { permission, permissionMs: Date.now() - start };
-      const account = await socialAccountById(db, claimed.target.accountId);
-      return { permission, account, permissionMs: Date.now() - start };
-    }),
+      if (permission) return { permission };
+      return { permission, account: await socialAccountById(db, claimed.target.accountId) };
+    })(),
   ]);
-  const enabledMs = enabledResult.enabledMs;
-  const permissionMs = accessResult.permissionMs;
-  if (!enabledResult.enabled) {
+  if (!enabled) {
     await finishClaim(db, claimed.job, { kind: 'failed', reason: 'publishing_disabled' });
     return;
   }
-  if (accessResult.permission) {
-    await finishClaim(db, claimed.job, { kind: 'failed', reason: accessResult.permission });
+  if (access.permission) {
+    await finishClaim(db, claimed.job, { kind: 'failed', reason: access.permission });
     return;
   }
-  const account = accessResult.account;
+  const account = access.account;
   const adapter = account && runtime.adapters[account.provider];
   const client = account && runtime.config.social[account.provider];
   if (!account || !client || !adapter || account.generation !== claimed.target.accountGeneration) {
@@ -342,45 +308,25 @@ async function deliverPublicationRun(db: Database, jobId: string, runtime: Runti
     await finishClaim(db, claimed.job, { kind: 'failed', reason: 'reauthorization_required' });
     return;
   }
-  const marks: {
-    rttMs?: number; enabledMs?: number; permissionMs?: number; credentialMs?: number; mediaMs?: number;
-    prepareMs?: number; reserveMs?: number; providerMs?: number; finishMs?: number;
-  } = { rttMs, enabledMs, permissionMs };
-  const settle = async (result: Result | { kind: 'not_sent' }) => {
-    if (result.kind !== 'not_sent') {
-      const finishStart = Date.now();
-      await finishClaim(db, claimed.job, result);
-      marks.finishMs = Date.now() - finishStart;
-    }
-    console.log('Postset publish timing', {
-      provider: account.provider, claimMs: claimedAt - started, rttMs: marks.rttMs ?? 0,
-      hyperdrive: runtime.hyperdrive ?? false, enabledMs: marks.enabledMs ?? 0,
-      permissionMs: marks.permissionMs ?? 0, credentialMs: marks.credentialMs ?? 0, mediaMs: marks.mediaMs ?? 0,
-      prepareMs: marks.prepareMs ?? 0, reserveMs: marks.reserveMs ?? 0, providerMs: marks.providerMs ?? 0,
-      finishMs: marks.finishMs ?? 0, totalMs: Date.now() - started, result: result.kind,
-    });
-  };
   if (['google_business', 'tiktok'].includes(account.provider) && claimed.post.submittedCredentialId) {
-    await settle({ kind: 'failed', reason: 'permission_revoked' });
+    await finishClaim(db, claimed.job, { kind: 'failed', reason: 'permission_revoked' });
     return;
   }
   const policy = runtime.config.policy;
   const cost = policy?.costs[account.provider]?.publish;
   if (runtime.config.mode === 'cloud' && cost === undefined) {
-    await settle({ kind: 'failed', reason: 'publishing_disabled' });
+    await finishClaim(db, claimed.job, { kind: 'failed', reason: 'publishing_disabled' });
     return;
   }
-  const credentialStart = Date.now();
   const token = await credentialFor(db, account, adapter, client, runtime.vault);
-  marks.credentialMs = Date.now() - credentialStart;
   if (token.kind !== 'ready') {
-    await settle(token.kind === 'wait'
+    await finishClaim(db, claimed.job, token.kind === 'wait'
       ? { kind: 'retry', reason: 'provider_unavailable' } : { kind: 'failed', reason: 'reauthorization_required' });
     return;
   }
   const media = claimed.target.includeMedia ? await getPostMedia(db, claimed.post.id) : [];
   if (media.some(asset => asset.status !== 'ready')) {
-    await settle({ kind: 'failed', reason: 'media_unavailable' });
+    await finishClaim(db, claimed.job, { kind: 'failed', reason: 'media_unavailable' });
     return;
   }
   const youtube = claimed.target.youtube ?? undefined;
@@ -391,46 +337,40 @@ async function deliverPublicationRun(db: Database, jobId: string, runtime: Runti
   });
   if (!format.allowed) {
     const reason = format.code === 'provider_permission_required' ? 'reauthorization_required' : 'media_unavailable';
-    await settle({ kind: 'failed', reason });
+    await finishClaim(db, claimed.job, { kind: 'failed', reason });
     return;
   }
   if (attachmentFormat && adapter.validate(claimed.target.body, media, token.credential.scopes, youtube, tiktok, client)) {
-    await settle({ kind: 'failed', reason: 'media_unavailable' });
+    await finishClaim(db, claimed.job, { kind: 'failed', reason: 'media_unavailable' });
     return;
   }
   let sources: MediaSource[];
-  const mediaStart = Date.now();
   try {
     sources = await mediaForDestination(db, runtime.storage, account.provider, media, runtime.mediaEngine);
-    marks.mediaMs = Date.now() - mediaStart;
     if (adapter.providerDownloads) {
       for (const [index, source] of sources.entries()) source.publicUrl = await providerMediaUrl(
         runtime.config.appUrl, runtime.vault, claimed.target.id, media[index].id, claimed.lease, account.provider === 'tiktok',
       );
     }
   } catch (error) {
-    marks.mediaMs = Date.now() - mediaStart;
-    await settle({ kind: error instanceof MediaRejected ? 'failed' : 'retry', reason: 'media_unavailable' });
+    await finishClaim(db, claimed.job, { kind: error instanceof MediaRejected ? 'failed' : 'retry', reason: 'media_unavailable' });
     return;
   }
   if ((youtube && youtube.visibility !== 'private' && !client.allowPublicVideo) ||
       adapter.validate(claimed.target.body, sources, token.credential.scopes, youtube, tiktok, client)) {
-    await settle({ kind: 'failed', reason: 'media_unavailable' });
+    await finishClaim(db, claimed.job, { kind: 'failed', reason: 'media_unavailable' });
     return;
   }
-  const prepareStart = Date.now();
   const prepared = await adapter.prepare({
     externalId: account.externalId, credential: token.credential, body: claimed.target.body,
     media: sources, youtube, tiktok, client, providerMediaId: claimed.job.providerMediaId ?? undefined,
     accountId: account.id, accountGeneration: account.generation, attempt: claimed.job.attempts,
   });
-  marks.prepareMs = Date.now() - prepareStart;
   if (!('request' in prepared)) {
-    await settle(prepared);
+    await finishClaim(db, claimed.job, prepared);
     return;
   }
-  const reserveStart = Date.now();
-  const allowed = await runPhase('reserve', () => db.transaction(async tx => {
+  const allowed = await db.transaction(async tx => {
     const locked = await lockedJob(tx, jobId);
     const now = new Date();
     if (!locked || locked.job.lease !== claimed.lease || !locked.job.leaseUntil || locked.job.leaseUntil <= now) return false;
@@ -455,14 +395,8 @@ async function deliverPublicationRun(db: Database, jobId: string, runtime: Runti
     await tx.update(scheduledJobs).set({ leaseUntil: new Date(Date.now() + leaseMs) }).where(eq(scheduledJobs.id, jobId));
     await tx.update(publishAttempts).set({ status: 'request_sent' }).where(eq(publishAttempts.id, claimed.lease));
     return true;
-  }));
-  marks.reserveMs = Date.now() - reserveStart;
-  if (!allowed) {
-    await settle({ kind: 'not_sent' });
-    return;
-  }
-  const requestStart = Date.now();
+  });
+  if (!allowed) return;
   const result = await prepared.request();
-  marks.providerMs = Date.now() - requestStart;
-  await settle(result);
+  await finishClaim(db, claimed.job, result);
 }

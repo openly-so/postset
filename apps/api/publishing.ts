@@ -12,7 +12,6 @@ import { AppError, type Human } from '../../packages/application/identity.ts';
 import { beginConnection, connectDiscovered, disconnectAccount, finishConnection, listAccounts, listDiscovered, listSocialProviders, socialCapabilities, videoCreator, type SocialServices } from '../../packages/application/social.ts';
 import { approvalInput, pageQuery, publicationQuery, publishPostInput, reconcileInput, rescheduleInput, scheduleInput, schedulePostInput, socialProviderInput, workspacePostQuery } from '../../packages/contracts/publishing.ts';
 import { cancelScheduledPost, publicationList, publishPost, reconcileTarget, reschedulePost, retryTarget, reviewPost, schedulePost } from '../../packages/publishing/schedule.ts';
-import { finalizeScheduleTiming, getScheduleTiming, markSchedule, startScheduleTiming, withScheduleTiming } from '../../packages/database/timing.ts';
 
 function validId(value: unknown) {
   const result = z.uuid().safeParse(value);
@@ -151,24 +150,10 @@ export function publicationRoutes(
       { availability: await publishing(human), services }));
   });
   app.post('/api/v1/publications/:id/schedule', async context => {
-    const publicationId = context.req.param('id');
-    const existing = getScheduleTiming(publicationId);
-    const timing = existing ?? startScheduleTiming(publicationId);
-    if (existing) markSchedule(timing, 'handlerStart');
-    try {
-      return await withScheduleTiming(timing, async () => {
-        const human = context.get('human');
-        const post = await schedulePost(db, human, validId(publicationId), await input(context, scheduleInput), services,
-          await restIdempotency(context, true), { availability: await publishing(human) });
-        const response = context.json({ post }, 202);
-        markSchedule(timing, 'responseReturned');
-        return response;
-      });
-    } catch (error) {
-      markSchedule(timing, 'handlerError');
-      finalizeScheduleTiming(timing);
-      throw error;
-    }
+    const human = context.get('human');
+    const post = await schedulePost(db, human, validId(context.req.param('id')), await input(context, scheduleInput), services,
+      await restIdempotency(context, true), { availability: await publishing(human) });
+    return context.json({ post }, 202);
   });
   app.post('/api/v1/publications/:id/review', async context => {
     const human = context.get('human');

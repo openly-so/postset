@@ -10,7 +10,6 @@ import { blueskyChat, blueskyChatScopes } from './bluesky-chat.ts';
 import { blueskyImageScope, type BlueskyConfig } from './bluesky-config.ts';
 import { attachmentFormats, attachmentIssue } from '../contracts/publishing-formats.ts';
 import { ProviderError, rejected, type Adapter, type Credential, type PublishResult } from './provider.ts';
-import { runPhase } from '../database/timing.ts';
 import { lookup, memoize } from '../database/request-cache.ts';
 
 const scope = 'repo:app.bsky.feed.post?action=create';
@@ -62,10 +61,10 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
     return new NodeOAuthClient({
       clientMetadata: blueskyMetadata(config), keyset: [key], fetch: send,
       handleResolver: 'https://public.api.bsky.app',
-      requestLock: (name, action) => runPhase('bluesky restore lock', () => db.transaction(async tx => {
+      requestLock: (name, action) => db.transaction(async tx => {
         await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${flowId + name}, 0))`);
         return action();
-      })),
+      }),
       stateStore: {
         async get(key) {
           const digest = await tokenHash(key);
@@ -176,24 +175,20 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
   }
 
   type PrepareFailure = Exclude<PublishResult, { kind: 'published' | 'outcome_unknown' }>;
-  type BlueskyAuth = { session: Awaited<ReturnType<typeof restore>>; scopes: string[]; restoreMs: number; tokenInfoMs: number }
-    | { failure: PrepareFailure; restoreMs: number; tokenInfoMs: number };
-  type BlobOutcome = { blob: z.infer<typeof uploadedBlob>['blob']; uploadMs: number } | { failed: true };
+  type BlueskyAuth = { session: Awaited<ReturnType<typeof restore>>; scopes: string[] } | { failure: PrepareFailure };
+  type BlobOutcome = { blob: z.infer<typeof uploadedBlob>['blob'] } | { failed: true };
 
   async function authenticate(externalId: string, credential: Credential): Promise<BlueskyAuth> {
-    const restoreStart = Date.now();
     let session;
     try { session = await restore(externalId, credential.accessToken); }
     catch {
-      return { failure: { kind: 'failed', reason: 'reauthorization_required' }, restoreMs: Date.now() - restoreStart, tokenInfoMs: 0 };
+      return { failure: { kind: 'failed', reason: 'reauthorization_required' } };
     }
-    const restoreMs = Date.now() - restoreStart;
-    const tokenInfoStart = Date.now();
     try {
       const info = await session.getTokenInfo(false);
-      return { session, scopes: info.scope.split(' '), restoreMs, tokenInfoMs: Date.now() - tokenInfoStart };
+      return { session, scopes: info.scope.split(' ') };
     } catch {
-      return { failure: { kind: 'failed', reason: 'reauthorization_required' }, restoreMs, tokenInfoMs: Date.now() - tokenInfoStart };
+      return { failure: { kind: 'failed', reason: 'reauthorization_required' } };
     }
   }
 
@@ -230,7 +225,6 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
           if ('failure' in authResult || !authResult.scopes.includes(scope) || !authResult.scopes.includes(blueskyImageScope)) {
             return { failed: true };
           }
-          const uploadStart = Date.now();
           try {
             const bytes = await item.read();
             const response = await authResult.session.fetchHandler('/xrpc/com.atproto.repo.uploadBlob', {
@@ -242,7 +236,7 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
             }
             const { blob } = uploadedBlob.parse(await response.json());
             if (blob.size !== bytes.byteLength) return { failed: true };
-            return { blob, uploadMs: Date.now() - uploadStart };
+            return { blob };
           } catch {
             return { failed: true };
           }
@@ -250,20 +244,10 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
       })).then(() => undefined);
     },
     async prepare({ externalId, credential, body, media, accountId, accountGeneration, attempt }) {
-      let restoreMs = 0;
-      let tokenInfoMs = 0;
-      let readMs: number[] = [];
-      let uploadMs: number[] = [];
-      const logTiming = (result: string) => console.log('Postset bluesky timing', {
-        restoreMs, tokenInfoMs, readMs, uploadMs, images: media.length, result,
-      });
-      const label = (result: { kind: string; reason?: string }) => result.reason ? `${result.kind}:${result.reason}` : result.kind;
       if (media.length && !config.imagePermissions) {
-        logTiming('failed:provider_rejected');
         return { kind: 'failed', reason: 'provider_rejected' };
       }
       if (media.some(asset => asset.mimeType !== 'image/jpeg')) {
-        logTiming('failed:media_unavailable');
         return { kind: 'failed', reason: 'media_unavailable' };
       }
       const reuse = attempt === 1 && accountId !== undefined && accountGeneration !== undefined
@@ -278,40 +262,27 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
         }
         return authenticate(externalId, credential);
       })();
-      const readTimings = media.map(() => 0);
-      const readPromises = media.map(async (asset, index) => {
-        const readStart = Date.now();
+      const readPromises = media.map(async asset => {
         try {
-          const bytes = await asset.read();
-          readTimings[index] = Date.now() - readStart;
-          return { bytes };
+          return { bytes: await asset.read() };
         } catch {
-          readTimings[index] = Date.now() - readStart;
           return { bytes: undefined };
         }
       });
       const [auth, reads] = await Promise.all([authPromise, Promise.all(readPromises)]);
-      readMs = readTimings;
-      restoreMs = auth.restoreMs;
-      tokenInfoMs = auth.tokenInfoMs;
       if ('failure' in auth) {
-        logTiming(label(auth.failure));
         return auth.failure;
       }
       const scopes = auth.scopes;
       if (!scopes.includes(scope) || (media.length && !scopes.includes(blueskyImageScope))) {
-        const failure = { kind: 'failed' as const, reason: 'reauthorization_required' as const };
-        logTiming(label(failure));
-        return failure;
+        return { kind: 'failed', reason: 'reauthorization_required' };
       }
       if (reads.some(result => !result.bytes)) {
-        logTiming('retry:media_unavailable');
         return { kind: 'retry', reason: 'media_unavailable' };
       }
       const session = auth.session;
       const images: { alt: string; image: z.infer<typeof uploadedBlob>['blob'] }[] = [];
       if (media.length) {
-        const uploadTimings = media.map(() => 0);
         const outcomes = await Promise.all(media.map(async (asset, index):
           Promise<{ failure: PrepareFailure } | { image: { alt: string; image: z.infer<typeof uploadedBlob>['blob'] } }> => {
           const bytes = reads[index].bytes!;
@@ -320,42 +291,33 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
             if (cached) {
               const pre = await cached;
               if ('blob' in pre && pre.blob.size === bytes.byteLength) {
-                uploadTimings[index] = pre.uploadMs;
                 return { image: { alt: '', image: pre.blob } };
               }
             }
           }
-          const uploadStart = Date.now();
           try {
             const response = await session.fetchHandler('/xrpc/com.atproto.repo.uploadBlob', {
               method: 'POST', headers: { 'content-type': asset.mimeType }, body: bytes, signal: AbortSignal.timeout(10000),
             });
             if (!response.ok) {
-              const failure = rejected(response, false);
-              uploadTimings[index] = Date.now() - uploadStart;
-              return { failure };
+              return { failure: rejected(response, false) };
             }
             const { blob } = uploadedBlob.parse(await response.json());
-            uploadTimings[index] = Date.now() - uploadStart;
             if (blob.size !== bytes.byteLength) {
               return { failure: { kind: 'failed' as const, reason: 'provider_rejected' as const } };
             }
             return { image: { alt: '', image: blob } };
           } catch {
-            uploadTimings[index] = Date.now() - uploadStart;
             return { failure: { kind: 'retry' as const, reason: 'provider_unavailable' as const } };
           }
         }));
-        uploadMs = uploadTimings;
         for (const outcome of outcomes) {
           if ('failure' in outcome) {
-            logTiming(label(outcome.failure));
             return outcome.failure;
           }
           images.push(outcome.image);
         }
       }
-      logTiming('ready');
       return { async request() {
         try {
           const response = await session.fetchHandler('/xrpc/com.atproto.repo.createRecord', {

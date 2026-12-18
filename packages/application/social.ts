@@ -464,7 +464,8 @@ export async function disconnectAccount(db: Database, human: Human, workspaceId:
 
 export type CredentialResult = { kind: 'ready'; credential: Credential } | { kind: 'wait' } | { kind: 'reauthorize' };
 
-export async function credentialFor(db: Database, account: SocialAccount, adapter: Adapter, client: Client, vault: Vault): Promise<CredentialResult> {
+export async function credentialFor(db: Database, account: SocialAccount, adapter: Adapter, client: Client, vault: Vault,
+  options?: { refresh?: boolean }): Promise<CredentialResult> {
   if (account.status !== 'connected' || !account.credentials) return { kind: 'reauthorize' };
   const context = accountContext(account.workspaceId, account.provider, account.externalId);
   const credential = credentialSchema.parse(JSON.parse(await vault.open(account.credentials, context)));
@@ -472,6 +473,7 @@ export async function credentialFor(db: Database, account: SocialAccount, adapte
     adapter.directMessages?.permits(scopes, client, 'read') || adapter.directMessages?.permits(scopes, client, 'send');
   if (!canUse(credential.scopes)) return { kind: 'reauthorize' };
   if (credential.expiresAt > Date.now() + 120000) return { kind: 'ready', credential };
+  if (options?.refresh === false) return { kind: 'wait' };
 
   const claim = crypto.randomUUID();
   const accountVersion = and(eq(socialAccounts.id, account.id), eq(socialAccounts.generation, account.generation), eq(socialAccounts.status, 'connected'));

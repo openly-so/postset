@@ -6,10 +6,13 @@ import { createVault, randomToken } from '../packages/auth/secrets.ts';
 import { loadConfig } from '../packages/config/index.ts';
 import { connect } from '../packages/database/index.ts';
 import { withDeliveryCache } from '../packages/database/request-cache.ts';
-import { blueskySessions, organizations, users, workspaces } from '../packages/database/schema.ts';
+import { blueskySessions, mediaAssets, organizations, socialAccounts, users, workspaces } from '../packages/database/schema.ts';
 import { blueskyProvider } from '../packages/social/bluesky.ts';
 import { blueskyImageScope } from '../packages/social/bluesky-config.ts';
 import type { Credential } from '../packages/social/provider.ts';
+import type { Storage } from '../packages/storage/index.ts';
+import { preuploadDirectPublish } from '../apps/api/cloudflare.ts';
+import { eq } from 'drizzle-orm';
 
 const database = process.env.POSTSET_TEST_DATABASE_URL;
 const origin = 'https://postset.preupload.fixture.invalid';
@@ -47,9 +50,18 @@ async function fixture() {
     }), 'bluesky:session:' + flow) });
   const credential: Credential = { accessToken: flow, scopes, expiresAt: Date.now() + 3600000 };
   const bytes = new Uint8Array([1, 2, 3, 4]);
+  const sha256 = Buffer.from(await crypto.subtle.digest('SHA-256', bytes)).toString('hex');
+  const [asset] = await db.insert(mediaAssets).values({ workspaceId: workspace.id, organizationId: org.id, createdBy: user.id,
+    filename: 'photo.jpg', mimeType: 'image/jpeg', size: bytes.length, sha256, status: 'ready',
+    expiresAt: new Date(Date.now() + 3600000) }).returning();
   const media = { mimeType: 'image/jpeg', size: bytes.length, cacheKey: 'variant-hash-1', read: async () => bytes.buffer.slice(0) as ArrayBuffer };
+  const storage: Storage = {
+    async get() { return null; },
+    async put() {},
+    async delete() {},
+  };
   return {
-    db, config, vault, credential, media, flow,
+    db, config, vault, credential, media, asset, storage, flow, scopes, workspaceId: workspace.id, organizationId: org.id,
     async cleanup() {
       await close();
       await admin.unsafe(`drop database "${name}"`).catch(() => undefined);
@@ -142,5 +154,27 @@ test('Bluesky prepare does not reuse pre-uploaded blobs on retries or after a cr
     });
     assert.equal(counts.upload, 3);
     assert.equal(counts.record, 0);
+  } finally { await f.cleanup(); }
+});
+
+test('Bluesky pre-upload skips a near-expiry credential without claiming a refresh', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const encrypted = await f.vault.seal(JSON.stringify({
+      accessToken: f.flow, scopes: f.scopes, expiresAt: Date.now() + 1000,
+    }), `social:${f.workspaceId}:bluesky:${did}`);
+    const [account] = await f.db.insert(socialAccounts).values({ provider: 'bluesky', externalId: did,
+      workspaceId: f.workspaceId, organizationId: f.organizationId, label: 'Bluesky', username: 'fixture.bsky.social',
+      scopes: f.scopes, status: 'connected', credentials: encrypted }).returning();
+    const counts = { upload: 0, record: 0 };
+    const adapter = providerWith(f, counts);
+    await withDeliveryCache(() => preuploadDirectPublish(f.db, f.vault, f.config, f.storage, undefined,
+      { accounts: [account], media: [f.asset], jobId: 'fixture-job' }, adapter));
+    assert.equal(counts.upload, 0);
+    const [stored] = await f.db.select().from(socialAccounts).where(eq(socialAccounts.id, account.id));
+    assert.equal(stored.refreshClaim, null);
+    assert.equal(stored.refreshUntil, null);
+    assert.equal(stored.status, 'connected');
+    assert.equal(stored.credentials, encrypted);
   } finally { await f.cleanup(); }
 });
