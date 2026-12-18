@@ -8,6 +8,7 @@ import { request, type Identity, type Workspace } from '../client.ts';
 import { realtimeEvent, useRealtime } from '../realtime.ts';
 import { Avatar, WorkspaceMark } from '../ui.tsx';
 import { Composer, type Draft } from './composer.tsx';
+import { outsideRect } from './modal-dismiss.ts';
 import { Approvals, dateKey, PublicationDetail, type Publication } from './publications.tsx';
 import { Logo } from './auth.tsx';
 import { Today, type Go } from './today.tsx';
@@ -24,17 +25,28 @@ import { AnalyticsPage } from './analytics-page.tsx';
 type Page = 'today' | 'calendar' | 'inbox' | 'approvals' | 'analytics' | 'settings';
 const sectionKey = (name: string) => name.toLowerCase().replaceAll(' ', '-');
 
-export function Modal({ title, children, onClose, wide, className = '' }: { title?: ReactNode; children: ReactNode; onClose: () => void; wide?: boolean; className?: string }) {
+export function Modal({ title, children, onClose, onDismiss = onClose, dismissOnBackdrop, wide, className = '' }: {
+  title?: ReactNode; children: ReactNode; onClose: () => void; onDismiss?: () => void; dismissOnBackdrop?: boolean; wide?: boolean; className?: string;
+}) {
   const ref = useRef<HTMLDialogElement>(null);
+  const pressed = useRef(false);
   useEffect(() => {
     const dialog = ref.current;
     dialog?.showModal();
     return () => { if (dialog?.open) dialog.close(); };
   }, []);
+  // A text selection that starts inside and ends outside must not close the dialog.
+  const outside = (event: { clientX: number; clientY: number }) =>
+    !!ref.current && outsideRect(ref.current.getBoundingClientRect(), event.clientX, event.clientY);
   return <dialog ref={ref} className={`modal ${wide ? 'wide' : ''} ${className}`} aria-labelledby="modal-heading" onCancel={event => {
     event.preventDefault();
-    onClose();
-  }}>
+    onDismiss();
+  }} onPointerDown={dismissOnBackdrop ? event => { pressed.current = outside(event); } : undefined}
+  onClick={dismissOnBackdrop ? event => {
+    const start = pressed.current;
+    pressed.current = false;
+    if (start && outside(event)) onDismiss();
+  } : undefined}>
     {title !== undefined && <header><h2 id="modal-heading">{title}</h2><button className="icon-btn" aria-label="Close dialog" onClick={onClose}><X size={18} /></button></header>}
     {children}
   </dialog>;
@@ -108,6 +120,8 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
   });
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [editing, setEditing] = useState<Draft>();
+  const [resumeId, setResumeId] = useState<string>();
+  const composerDismiss = useRef<(() => void) | null>(null);
   const [message, setMessage] = useState('');
   const [revision, setRevision] = useState(0);
   const [menu, setMenu] = useState(false);
@@ -183,6 +197,7 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
     setMenu(false);
   };
   function edit(draft?: Draft) { setEditing(draft); setModal('draft'); }
+  function resumable() { return drafts.find(item => item.id === resumeId && item.workspaceId === workspace?.id); }
   function viewPost(post: Publication) { setViewing(post); setModal('publication'); }
   function openInvite() { setModal('invite'); setMenu(false); }
 
@@ -222,7 +237,7 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
       <div className="rail-scroll">
         <div className="rail-card rail-main">
           <div className="rail-brand"><Logo /><span className="ws-pill">{shortName}</span></div>
-          {canWrite && <button className="new-post" onClick={() => edit()}><Plus size={16} strokeWidth={2.4} />New post</button>}
+          {canWrite && <button className="new-post" onClick={() => edit(resumable())}><Plus size={16} strokeWidth={2.4} />New post</button>}
           <nav aria-label="Main" className="main-nav">
             {nav.map(({ id, title, icon: Icon, badge }) => <button key={id} aria-current={page === id ? 'page' : undefined} onClick={() => go(id)}>
               <Icon size={18} strokeWidth={2} />{title}{!!badge && <span className="nav-badge">{badge}</span>}
@@ -255,9 +270,9 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
     <main className={`main main-${page}`}>
       {message && <p className="error page-message" role="alert">{message}</p>}
       {page === 'today' && <Today key={workspace.id} identity={me} workspace={workspace} posts={publications} drafts={visibleDrafts} hour12={hour12}
-        organizationAdmin={organizationAdmin} inbox={inbox} go={go} newPost={() => edit()} edit={edit} viewPost={viewPost} invite={openInvite} />}
+        organizationAdmin={organizationAdmin} inbox={inbox} go={go} newPost={() => edit(resumable())} edit={edit} viewPost={viewPost} invite={openInvite} />}
       {page === 'calendar' && <CalendarPage key={workspace.id} onRange={setCalendarRange} workspace={workspace} drafts={visibleDrafts} posts={publications} edit={edit}
-        viewPost={viewPost} sunday={sunday} hour12={hour12} newPost={() => edit()} />}
+        viewPost={viewPost} sunday={sunday} hour12={hour12} newPost={() => edit(resumable())} />}
       {page === 'inbox' && !inbox && (cloud && workspace.capabilities.inbox.code === 'inbox_unavailable'
         ? <InboxLocked key={workspace.id} workspace={workspace} identity={me} go={go} />
         : <p className="notice page-message">{workspace.capabilities.inbox.reason}</p>)}
@@ -283,12 +298,16 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
     {modal && modal !== 'workspace' && modal !== 'invite' && modal !== 'trash' && modal !== 'transfer' && <Modal wide={modal === 'draft'} className={modal === 'draft' ? 'composer-modal' : ''}
       title={modal === 'draft' ? undefined
         : 'Publication details'}
-      onClose={() => setModal(null)}>
+      onClose={() => setModal(null)} dismissOnBackdrop={modal === 'draft'}
+      onDismiss={modal === 'draft' ? () => composerDismiss.current ? composerDismiss.current() : setModal(null) : undefined}>
       {modal === 'publication' && viewing && <PublicationDetail post={publications.find(post => post.id === viewing.id) ?? viewing}
         onChange={() => { setModal(null); setRevision(value => value + 1); }} />}
       {modal === 'draft' && <Composer draft={editing} workspaces={editing ? workspaces.filter(item => item.id === editing.workspaceId) : workspaces.filter(item => item.capabilities.createDraft.allowed)}
-        selected={workspace.id} rewrite={rewrite} close={() => setModal(null)} connect={() => { setModal(null); go('settings', 'Accounts'); }} onDraftSaved={draft =>
-          setDrafts(previous => [draft, ...previous.filter(item => item.id !== draft.id)])} onSave={() => {
+        selected={workspace.id} rewrite={rewrite} close={() => setModal(null)} connect={() => { setModal(null); go('settings', 'Accounts'); }} dismissRef={composerDismiss} onDraftSaved={draft => {
+          if (!editing) setResumeId(draft.id);
+          setDrafts(previous => [draft, ...previous.filter(item => item.id !== draft.id)]);
+        }} onSave={published => {
+          if (published) setResumeId(undefined);
           setRevision(i => i + 1);
           setModal(null);
         }} />}

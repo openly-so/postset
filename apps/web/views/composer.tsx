@@ -89,9 +89,9 @@ function Preview({ account, workspace, body, media }: { account?: SocialAccount;
   </article>;
 }
 
-export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, rewrite, close, connect }: {
-  draft?: Draft; workspaces: Workspace[]; selected: string; onSave: () => void; onDraftSaved: (draft: Draft) => void; rewrite: boolean;
-  close?: () => void; connect?: () => void;
+export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, rewrite, close, connect, dismissRef }: {
+  draft?: Draft; workspaces: Workspace[]; selected: string; onSave: (published: boolean) => void; onDraftSaved: (draft: Draft) => void; rewrite: boolean;
+  close?: () => void; connect?: () => void; dismissRef?: { current: (() => void) | null };
 }) {
   const preferred = workspaces.find(item => item.id === selected);
   const [workspaceId, setWorkspaceId] = useState(draft?.workspaceId ?? preferred?.id ?? workspaces[0]?.id ?? '');
@@ -276,8 +276,12 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
   function finish() {
     if (uploading) { setError('Wait for the uploads to finish.'); return; }
     if (readonly || (!persisted && !body.trim() && !media.some(item => !item.uploading))) { close?.(); return; }
-    void run('Saving draft…', async () => { await save(); onSave(); });
+    void run('Saving draft…', async () => { await save(); onSave(false); });
   }
+  function dismiss() {
+    if (!activity) finish();
+  }
+  if (dismissRef) dismissRef.current = dismiss;
   function submit(event: FormEvent<HTMLFormElement>) { event.preventDefault(); finish(); }
 
   function publish(type: 'now' | 'scheduled') {
@@ -292,7 +296,7 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
           return { accountId: account.id, ...settings, ...(confirmation ? { tiktok: confirmation.options } : {}) };
         }),
       });
-      onSave();
+      onSave(true);
     });
   }
 
@@ -437,7 +441,7 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
       {persisted && (persisted.capabilities?.delete.allowed ?? true) && (confirmDiscard
         ? <span className="cp-confirm">Discard this draft? <button type="button" className="btn btn-danger" disabled={!!activity} onClick={() => void run('Discarding…', async () => {
           await request(`/api/v1/drafts/${persisted.id}/delete`, {});
-          onSave();
+          onSave(true);
         })}>Discard</button><button type="button" className="btn" onClick={() => setConfirmDiscard(false)}>Keep</button></span>
         : <button type="button" className="cp-discard" onClick={() => setConfirmDiscard(true)}><Trash2 size={15} />Discard</button>)}
       <span className="page-spacer" />

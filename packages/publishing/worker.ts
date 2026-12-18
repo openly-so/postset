@@ -150,18 +150,71 @@ export async function recoverPublishing(db: Database, now = new Date()) {
 }
 
 /** Claim delivery reservations before notifying transport. Expired reservations are redispatched. */
-export async function dispatchPublishing(db: Database, send: (jobId: string) => Promise<unknown>, now = new Date()) {
+export async function dispatchPublishing(db: Database, send: (jobId: string, job: { createdAt: Date }) => Promise<unknown>, now = new Date()) {
   await recoverPublishing(db, now);
   const due = await db.transaction(async tx => {
-    const rows = await tx.select({ id: scheduledJobs.id }).from(scheduledJobs)
+    const rows = await tx.select({ id: scheduledJobs.id, createdAt: scheduledJobs.createdAt }).from(scheduledJobs)
       .where(and(eq(scheduledJobs.status, 'pending'), lte(scheduledJobs.dueAt, now), lte(scheduledJobs.dispatchAfter, now)))
       .orderBy(asc(scheduledJobs.dueAt)).limit(35).for('update', { skipLocked: true });
     if (rows.length) await tx.update(scheduledJobs).set({ dispatchAfter: new Date(now.getTime() + dispatchWindow) })
       .where(inArray(scheduledJobs.id, rows.map(row => row.id)));
     return rows;
   });
-  const results = await Promise.allSettled(due.map(job => send(job.id)));
+  const results = await Promise.allSettled(due.map(job => send(job.id, { createdAt: job.createdAt })));
   return { sent: results.filter(result => result.status === 'fulfilled').length, remaining: results.filter(result => result.status === 'rejected').length };
+}
+
+const directWindow = 15000;
+
+function failureCode(error: unknown): string | undefined {
+  const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
+  if (typeof code === 'string' && /^[A-Z0-9_]{2,40}$/.test(code)) return code;
+  return error instanceof Error && error.cause ? failureCode(error.cause) : undefined;
+}
+
+/** Jobs that were just created without video are delivered in the request that created them. */
+export function deliversDirectly(job: { createdAt: Date; hasVideo: boolean }, now: Date) {
+  return !job.hasVideo && now.getTime() - job.createdAt.getTime() <= directWindow;
+}
+
+export async function hasVideo(db: Database, jobId: string) {
+  const [refs] = await db.select({ postId: postTargets.postId, includeMedia: postTargets.includeMedia }).from(scheduledJobs)
+    .innerJoin(postTargets, eq(scheduledJobs.targetId, postTargets.id)).where(eq(scheduledJobs.id, jobId));
+  if (!refs?.includeMedia) return false;
+  return (await getPostMedia(db, refs.postId)).some(asset => asset.mimeType.startsWith('video/'));
+}
+
+/**
+ * Deliver fresh text and image jobs directly and hand everything else to the queue.
+ * A failed direct delivery falls back to the queue, where claiming is idempotent.
+ */
+export async function dispatchImmediate(
+  db: Database, runtimeFor: (jobId: string) => Runtime, send: (jobId: string) => Promise<unknown>, afterClaim?: () => Promise<void>,
+) {
+  const now = new Date();
+  const direct: string[] = [];
+  const queued = await dispatchPublishing(db, async (jobId, job) => {
+    try {
+      if (deliversDirectly({ createdAt: job.createdAt, hasVideo: false }, now) &&
+        deliversDirectly({ createdAt: job.createdAt, hasVideo: await hasVideo(db, jobId) }, now)) {
+        direct.push(jobId);
+        return;
+      }
+    } catch {
+      // Fall through to the queue when the media lookup fails.
+    }
+    await send(jobId);
+  }, now);
+  if (afterClaim) await afterClaim().catch(() => console.error('Postset claim fanout failed'));
+  await Promise.allSettled(direct.map(async jobId => {
+    try {
+      await deliverPublication(db, jobId, runtimeFor(jobId));
+    } catch (error) {
+      console.error('Postset direct delivery failed', { code: failureCode(error) });
+      await send(jobId);
+    }
+  }));
+  return { direct: direct.length, queued: queued.sent - direct.length };
 }
 
 export async function checkProviderPublications(db: Database, runtime: SocialServices, now = new Date()) {
@@ -206,8 +259,10 @@ export async function checkProviderPublications(db: Database, runtime: SocialSer
 }
 
 export async function deliverPublication(db: Database, jobId: string, runtime: Runtime) {
+  const started = Date.now();
   const claimed = await claim(db, jobId, new Date());
   if (!claimed) return;
+  const claimedAt = Date.now();
   if (!await runtime.publishingEnabled(claimed.post.organizationId)) {
     await finishClaim(db, claimed.job, { kind: 'failed', reason: 'publishing_disabled' });
     return;
@@ -225,25 +280,35 @@ export async function deliverPublication(db: Database, jobId: string, runtime: R
     await finishClaim(db, claimed.job, { kind: 'failed', reason: 'reauthorization_required' });
     return;
   }
+  const marks: { credentialMs?: number; mediaMs?: number; providerMs?: number } = {};
+  const settle = async (result: Result | { kind: 'not_sent' }) => {
+    if (result.kind !== 'not_sent') await finishClaim(db, claimed.job, result);
+    console.log('Postset publish timing', {
+      provider: account.provider, claimMs: claimedAt - started, credentialMs: marks.credentialMs ?? 0, mediaMs: marks.mediaMs ?? 0,
+      providerMs: marks.providerMs ?? 0, totalMs: Date.now() - started, result: result.kind,
+    });
+  };
   if (['google_business', 'tiktok'].includes(account.provider) && claimed.post.submittedCredentialId) {
-    await finishClaim(db, claimed.job, { kind: 'failed', reason: 'permission_revoked' });
+    await settle({ kind: 'failed', reason: 'permission_revoked' });
     return;
   }
   const policy = runtime.config.policy;
   const cost = policy?.costs[account.provider]?.publish;
   if (runtime.config.mode === 'cloud' && cost === undefined) {
-    await finishClaim(db, claimed.job, { kind: 'failed', reason: 'publishing_disabled' });
+    await settle({ kind: 'failed', reason: 'publishing_disabled' });
     return;
   }
+  const credentialStart = Date.now();
   const token = await credentialFor(db, account, adapter, client, runtime.vault);
+  marks.credentialMs = Date.now() - credentialStart;
   if (token.kind !== 'ready') {
-    await finishClaim(db, claimed.job, token.kind === 'wait'
+    await settle(token.kind === 'wait'
       ? { kind: 'retry', reason: 'provider_unavailable' } : { kind: 'failed', reason: 'reauthorization_required' });
     return;
   }
   const media = claimed.target.includeMedia ? await getPostMedia(db, claimed.post.id) : [];
   if (media.some(asset => asset.status !== 'ready')) {
-    await finishClaim(db, claimed.job, { kind: 'failed', reason: 'media_unavailable' });
+    await settle({ kind: 'failed', reason: 'media_unavailable' });
     return;
   }
   const youtube = claimed.target.youtube ?? undefined;
@@ -254,28 +319,31 @@ export async function deliverPublication(db: Database, jobId: string, runtime: R
   });
   if (!format.allowed) {
     const reason = format.code === 'provider_permission_required' ? 'reauthorization_required' : 'media_unavailable';
-    await finishClaim(db, claimed.job, { kind: 'failed', reason });
+    await settle({ kind: 'failed', reason });
     return;
   }
   if (attachmentFormat && adapter.validate(claimed.target.body, media, token.credential.scopes, youtube, tiktok, client)) {
-    await finishClaim(db, claimed.job, { kind: 'failed', reason: 'media_unavailable' });
+    await settle({ kind: 'failed', reason: 'media_unavailable' });
     return;
   }
   let sources: MediaSource[];
+  const mediaStart = Date.now();
   try {
     sources = await mediaForDestination(db, runtime.storage, account.provider, media, runtime.mediaEngine);
+    marks.mediaMs = Date.now() - mediaStart;
     if (adapter.providerDownloads) {
       for (const [index, source] of sources.entries()) source.publicUrl = await providerMediaUrl(
         runtime.config.appUrl, runtime.vault, claimed.target.id, media[index].id, claimed.lease, account.provider === 'tiktok',
       );
     }
   } catch (error) {
-    await finishClaim(db, claimed.job, { kind: error instanceof MediaRejected ? 'failed' : 'retry', reason: 'media_unavailable' });
+    marks.mediaMs = Date.now() - mediaStart;
+    await settle({ kind: error instanceof MediaRejected ? 'failed' : 'retry', reason: 'media_unavailable' });
     return;
   }
   if ((youtube && youtube.visibility !== 'private' && !client.allowPublicVideo) ||
       adapter.validate(claimed.target.body, sources, token.credential.scopes, youtube, tiktok, client)) {
-    await finishClaim(db, claimed.job, { kind: 'failed', reason: 'media_unavailable' });
+    await settle({ kind: 'failed', reason: 'media_unavailable' });
     return;
   }
   const prepared = await adapter.prepare({
@@ -283,7 +351,7 @@ export async function deliverPublication(db: Database, jobId: string, runtime: R
     media: sources, youtube, tiktok, client, providerMediaId: claimed.job.providerMediaId ?? undefined,
   });
   if (!('request' in prepared)) {
-    await finishClaim(db, claimed.job, prepared);
+    await settle(prepared);
     return;
   }
   const allowed = await db.transaction(async tx => {
@@ -314,5 +382,12 @@ export async function deliverPublication(db: Database, jobId: string, runtime: R
     await tx.update(publishAttempts).set({ status: 'request_sent' }).where(eq(publishAttempts.id, claimed.lease));
     return true;
   });
-  if (allowed) await finishClaim(db, claimed.job, await prepared.request());
+  if (!allowed) {
+    await settle({ kind: 'not_sent' });
+    return;
+  }
+  const requestStart = Date.now();
+  const result = await prepared.request();
+  marks.providerMs = Date.now() - requestStart;
+  await settle(result);
 }
