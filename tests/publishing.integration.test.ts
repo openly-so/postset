@@ -10,12 +10,12 @@ import { setWorkspaceArchived } from '../packages/application/identity.ts';
 import { beginConnection, finishConnection, listAccounts } from '../packages/application/social.ts';
 import { connect } from '../packages/database/index.ts';
 import {
-  organizations, organizationMemberships, outboxEvents, posts, postTargets, publishAttempts, scheduledJobs,
+  mediaAssets, organizations, organizationMemberships, outboxEvents, posts, postTargets, publishAttempts, scheduledJobs,
   socialAccounts, users, workspaceMemberships, workspaces,
 } from '../packages/database/schema.ts';
 import { nodeQueue } from '../packages/queues/node.ts';
 import { cancelScheduledPost, publicationList, reschedulePost, reviewPost, schedulePost, scheduledInstant } from '../packages/publishing/schedule.ts';
-import { deliverPublication, dispatchPublishing, recoverPublishing } from '../packages/publishing/worker.ts';
+import { deliverPublication, dispatchImmediate, dispatchPublishing, recoverPublishing } from '../packages/publishing/worker.ts';
 import { xAdapter } from '../packages/social/x.ts';
 
 const fixtureUrl = process.env.POSTSET_TEST_DATABASE_URL;
@@ -262,6 +262,72 @@ test('publishing now is dispatched to the queue once and not again by the next d
     assert.deepEqual(sent, [job.id]);
     assert.equal((await dispatchPublishing(connection.db, send)).sent, 0);
     assert.deepEqual(sent, [job.id]);
+  } finally {
+    await connection.close();
+    await admin.unsafe(`drop database "${name}"`);
+    await admin.end();
+  }
+});
+
+test('immediate posts deliver directly, repeat dispatches do nothing, and video goes to the queue', { skip: !fixtureUrl }, async () => {
+  const name = `postset_direct_${crypto.randomUUID().replaceAll('-', '')}`;
+  const admin = postgres(fixtureUrl!, { max: 1 });
+  const url = new URL(fixtureUrl!);
+  url.pathname = name;
+  await admin.unsafe(`create database "${name}"`);
+  const connection = connect(url.href, 5);
+
+  try {
+    await migrate(connection.db, { migrationsFolder: 'packages/database/migrations' });
+    const [owner] = await connection.db.insert(users).values({ id: 'owner', name: 'Owner', email: 'owner@fixture.invalid', emailVerified: true }).returning();
+    const [organization] = await connection.db.insert(organizations).values({ name: 'Studio', slug: 'studio', createdBy: owner.id }).returning();
+    await connection.db.insert(organizationMemberships).values({ organizationId: organization.id, role: 'admin', userId: owner.id });
+    const [workspace] = await connection.db.insert(workspaces).values({
+      organizationId: organization.id, name: 'Berlin', slug: 'berlin', timezone: 'Europe/Berlin', createdBy: owner.id,
+    }).returning();
+    const vault = await createVault(Buffer.alloc(32, 92).toString('base64url'));
+    const adapter = xAdapter(async (input, init) => {
+      const endpoint = new URL(String(input));
+      if (endpoint.pathname.endsWith('/oauth2/token')) {
+        const body = init?.body as URLSearchParams;
+        return Response.json({ access_token: body.get('code'), refresh_token: 'fixture-refresh', expires_in: 3600, scope: 'tweet.read tweet.write users.read offline.access' });
+      }
+      if (endpoint.pathname.endsWith('/users/me')) return Response.json({ data: { id: '1', name: 'first', username: 'first' } });
+      return Response.json({ data: { id: '192' } }, { status: 201 });
+    });
+    const service = { vault, adapters: { x: adapter }, config: { appUrl: 'https://postset.fixture.invalid', social: { x: { id: 'fixture', secret: 'fixture-secret' } } } };
+    const runtime = { ...service, storage, publishingEnabled: async () => true };
+    const redirect = new URL(await beginConnection(connection.db, owner, workspace.id, 'x', service));
+    const selected = await finishConnection(connection.db, owner, 'x', redirect.searchParams.get('state')!, 'first', service);
+    assert.ok(selected.accountId);
+    const sent: string[] = [];
+    const send = async (jobId: string) => { sent.push(jobId); };
+    const destinations = [{ accountId: selected.accountId, includeMedia: true }];
+
+    const text = await createDraft(connection.db, owner, { workspaceId: workspace.id, body: 'Post right away', mediaIds: [] });
+    await schedulePost(connection.db, owner, text.id, { revision: 1, when: immediate, destinations }, service);
+    const claimed: string[] = [];
+    assert.deepEqual(await dispatchImmediate(connection.db, () => runtime, send, async () => { claimed.push('after claim'); }), { direct: 1, queued: 0 });
+    assert.deepEqual(claimed, ['after claim']);
+    assert.deepEqual(sent, []);
+    const [published] = await connection.db.select().from(postTargets);
+    assert.equal(published.status, 'published');
+
+    assert.deepEqual(await dispatchImmediate(connection.db, () => runtime, send), { direct: 0, queued: 0 });
+    assert.deepEqual(sent, []);
+
+    const [clip] = await connection.db.insert(mediaAssets).values({
+      workspaceId: workspace.id, organizationId: organization.id, createdBy: owner.id, size: 4, filename: 'clip.mp4',
+      mimeType: 'video/mp4', sha256: 'b'.repeat(64), status: 'ready', expiresAt: new Date(),
+    }).returning();
+    const video = await createDraft(connection.db, owner, { workspaceId: workspace.id, body: 'With a video', mediaIds: [clip.id] });
+    await schedulePost(connection.db, owner, video.id, { revision: 1, when: immediate, destinations }, service);
+    const [queuedJob] = await connection.db.select({ id: scheduledJobs.id }).from(scheduledJobs)
+      .innerJoin(postTargets, eq(postTargets.id, scheduledJobs.targetId)).where(eq(postTargets.postId, video.id));
+    assert.deepEqual(await dispatchImmediate(connection.db, () => runtime, send), { direct: 0, queued: 1 });
+    assert.deepEqual(sent, [queuedJob.id]);
+    const [waiting] = await connection.db.select().from(postTargets).where(eq(postTargets.postId, video.id));
+    assert.equal(waiting.status, 'scheduled');
   } finally {
     await connection.close();
     await admin.unsafe(`drop database "${name}"`);

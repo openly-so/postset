@@ -9,7 +9,7 @@ import { connect } from '../../packages/database/index.ts';
 import { createVault, validateVault } from '../../packages/auth/secrets.ts';
 import { boundEgress } from '../../packages/webhooks/worker.ts';
 import { deliverWebhook, fanoutEvents } from '../../packages/webhooks/service.ts';
-import { checkProviderPublications, deliverPublication, dispatchPublishing } from '../../packages/publishing/worker.ts';
+import { checkProviderPublications, deliverPublication, dispatchImmediate, dispatchPublishing } from '../../packages/publishing/worker.ts';
 import { adapters } from '../../packages/social/index.ts';
 import { blueskyProvider } from '../../packages/social/bluesky.ts';
 import { deliverReply, expireBusinessReviews, syncInbox } from '../../packages/inbox/worker.ts';
@@ -50,6 +50,21 @@ function causeCode(error: unknown) {
   return errorCode(error) ?? errorCode(error instanceof Error ? error.cause : undefined);
 }
 
+function publishingRuntime(
+  db: ReturnType<typeof connect>['db'], vault: Awaited<ReturnType<typeof createVault>>, config: ReturnType<typeof loadConfig>,
+  env: WorkerEnv, jobId: string,
+): Parameters<typeof deliverPublication>[2] {
+  return {
+    adapters: config.bluesky ? { ...adapters, bluesky: blueskyProvider(db, vault, config.bluesky).adapter } : adapters,
+    config, vault, storage: s3Storage(config.storage!), mediaEngine: env.MEDIA_ENGINE?.getByName('media-' + parseInt(jobId[0], 16) % 3),
+    publishingEnabled: async organizationId => {
+      const eligible = (await entitlement(db, organizationId, config.mode, !!config.policy)).publishing;
+      if (eligible && config.mode === 'cloud') await accrueMonthlyCredits(db, organizationId);
+      return eligible;
+    },
+  };
+}
+
 async function backgroundDatabase(config: ReturnType<typeof loadConfig>) {
   const vault = await createVault(config.encryptionKey, config.previousEncryptionKey);
   for (let attempt = 0; ; attempt++) {
@@ -78,7 +93,7 @@ export default {
     try {
       const config = loadConfig(env, 'worker');
       step = 'database';
-      const connection = connect(config.databaseUrl, 4, 'worker');
+      const connection = connect(config.databaseUrl, 6, 'worker');
       close = connection.close;
       step = 'encryption';
       const vault = await createVault(config.encryptionKey, config.previousEncryptionKey);
@@ -90,8 +105,13 @@ export default {
       const response = await makeApp(connection.db, config, vault, config.storage && s3Storage(config.storage), adapters, egress, !!env.MEDIA_ENGINE).fetch(request);
       if (env.PUBLISH_QUEUE && shouldDispatchNow(request.method, path, response.status)) {
         const queue = env.PUBLISH_QUEUE;
-        dispatched = dispatchPublishing(connection.db, jobId => queue.send({ jobId }))
-          .catch(error => console.error('Postset immediate dispatch failed', { code: causeCode(error) }));
+        const db = connection.db;
+        const realtime = env.REALTIME;
+        dispatched = (async () => {
+          await dispatchImmediate(db, jobId => publishingRuntime(db, vault, config, env, jobId), jobId => queue.send({ jobId }),
+            realtime && (() => fanoutRealtime(db, realtime)));
+          if (realtime) await fanoutRealtime(db, realtime);
+        })().catch(error => console.error('Postset immediate dispatch failed', { code: causeCode(error) }));
       }
       return response;
     } catch (error) {
@@ -156,8 +176,6 @@ export default {
     const config = loadConfig(env, 'worker');
     const { connection, vault } = await backgroundDatabase(config);
     try {
-      const storage = s3Storage(config.storage!);
-      const social = config.bluesky ? { ...adapters, bluesky: blueskyProvider(connection.db, vault, config.bluesky).adapter } : adapters;
       for (const message of batch.messages) {
         const { jobId } = (message.body ?? {}) as { jobId?: unknown };
         if (typeof jobId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(jobId)) {
@@ -165,18 +183,16 @@ export default {
           continue;
         }
         try {
-          await deliverPublication(connection.db, jobId, {
-            adapters: social, config, vault, storage, mediaEngine: env.MEDIA_ENGINE?.getByName('media-' + parseInt(jobId[0], 16) % 3),
-            publishingEnabled: async organizationId => {
-              const eligible = (await entitlement(connection.db, organizationId, config.mode, !!config.policy)).publishing;
-              if (eligible && config.mode === 'cloud') await accrueMonthlyCredits(connection.db, organizationId);
-              return eligible;
-            },
-          });
+          await deliverPublication(connection.db, jobId, publishingRuntime(connection.db, vault, config, env, jobId));
           message.ack();
         } catch {
           message.retry();
         }
+      }
+      try {
+        if (env.REALTIME) await fanoutRealtime(connection.db, env.REALTIME);
+      } catch (error) {
+        console.error('Postset realtime fanout failed', { code: causeCode(error) });
       }
     } finally { await connection.close(); }
   },
