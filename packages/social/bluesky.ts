@@ -9,7 +9,7 @@ import { publishEvent } from '../publishing/state.ts';
 import { blueskyChat, blueskyChatScopes } from './bluesky-chat.ts';
 import { blueskyImageScope, type BlueskyConfig } from './bluesky-config.ts';
 import { attachmentFormats, attachmentIssue } from '../contracts/publishing-formats.ts';
-import { ProviderError, rejected, type Adapter } from './provider.ts';
+import { ProviderError, rejected, type Adapter, type PublishResult } from './provider.ts';
 
 const scope = 'repo:app.bsky.feed.post?action=create';
 const publishingScopes = ['atproto', scope];
@@ -193,8 +193,8 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
     async prepare({ externalId, credential, body, media }) {
       let restoreMs = 0;
       let tokenInfoMs = 0;
-      const readMs: number[] = [];
-      const uploadMs: number[] = [];
+      let readMs: number[] = [];
+      let uploadMs: number[] = [];
       const logTiming = (result: string) => console.log('Postset bluesky timing', {
         restoreMs, tokenInfoMs, readMs, uploadMs, images: media.length, result,
       });
@@ -203,60 +203,90 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
         logTiming('failed:provider_rejected');
         return { kind: 'failed', reason: 'provider_rejected' };
       }
-      let session;
-      try {
-        const restoreStart = Date.now();
-        session = await restore(externalId, credential.accessToken);
-        restoreMs = Date.now() - restoreStart;
-        const tokenInfoStart = Date.now();
-        const info = await session.getTokenInfo();
-        tokenInfoMs = Date.now() - tokenInfoStart;
-        const scopes = info.scope.split(' ');
-        if (!scopes.includes(scope) || (media.length && !scopes.includes(blueskyImageScope))) {
-          logTiming('failed:reauthorization_required');
-          return { kind: 'failed', reason: 'reauthorization_required' };
-        }
-      } catch {
-        logTiming('failed:reauthorization_required');
-        return { kind: 'failed', reason: 'reauthorization_required' };
+      if (media.some(asset => asset.mimeType !== 'image/jpeg')) {
+        logTiming('failed:media_unavailable');
+        return { kind: 'failed', reason: 'media_unavailable' };
       }
-      const images: { alt: string; image: z.infer<typeof uploadedBlob>['blob'] }[] = [];
-      for (const asset of media) {
-        if (asset.mimeType !== 'image/jpeg') {
-          logTiming('failed:media_unavailable');
-          return { kind: 'failed', reason: 'media_unavailable' };
-        }
-        let bytes: ArrayBuffer;
-        const readStart = Date.now();
-        try { bytes = await asset.read(); }
+      type PrepareFailure = Exclude<PublishResult, { kind: 'published' | 'outcome_unknown' }>;
+      const authPromise: Promise<{ failure: PrepareFailure } | { session: Awaited<ReturnType<typeof restore>> }> = (async () => {
+        const restoreStart = Date.now();
+        let session;
+        try { session = await restore(externalId, credential.accessToken); }
         catch {
-          readMs.push(Date.now() - readStart);
-          logTiming('retry:media_unavailable');
-          return { kind: 'retry', reason: 'media_unavailable' };
+          restoreMs = Date.now() - restoreStart;
+          return { failure: { kind: 'failed' as const, reason: 'reauthorization_required' as const } };
         }
-        readMs.push(Date.now() - readStart);
-        const uploadStart = Date.now();
+        restoreMs = Date.now() - restoreStart;
         try {
-          const response = await session.fetchHandler('/xrpc/com.atproto.repo.uploadBlob', {
-            method: 'POST', headers: { 'content-type': asset.mimeType }, body: bytes, signal: AbortSignal.timeout(10000),
-          });
-          if (!response.ok) {
-            const failure = rejected(response, false);
-            uploadMs.push(Date.now() - uploadStart);
-            logTiming(label(failure));
-            return failure;
+          const tokenInfoStart = Date.now();
+          const info = await session.getTokenInfo(false);
+          tokenInfoMs = Date.now() - tokenInfoStart;
+          const scopes = info.scope.split(' ');
+          if (!scopes.includes(scope) || (media.length && !scopes.includes(blueskyImageScope))) {
+            return { failure: { kind: 'failed' as const, reason: 'reauthorization_required' as const } };
           }
-          const { blob } = uploadedBlob.parse(await response.json());
-          uploadMs.push(Date.now() - uploadStart);
-          if (blob.size !== bytes.byteLength) {
-            logTiming('failed:provider_rejected');
-            return { kind: 'failed', reason: 'provider_rejected' };
-          }
-          images.push({ alt: '', image: blob });
         } catch {
-          uploadMs.push(Date.now() - uploadStart);
-          logTiming('retry:provider_unavailable');
-          return { kind: 'retry', reason: 'provider_unavailable' };
+          return { failure: { kind: 'failed' as const, reason: 'reauthorization_required' as const } };
+        }
+        return { session };
+      })();
+      const readTimings = media.map(() => 0);
+      const readPromises = media.map(async (asset, index) => {
+        const readStart = Date.now();
+        try {
+          const bytes = await asset.read();
+          readTimings[index] = Date.now() - readStart;
+          return { bytes };
+        } catch {
+          readTimings[index] = Date.now() - readStart;
+          return { bytes: undefined };
+        }
+      });
+      const [auth, reads] = await Promise.all([authPromise, Promise.all(readPromises)]);
+      readMs = readTimings;
+      if ('failure' in auth) {
+        logTiming(label(auth.failure));
+        return auth.failure;
+      }
+      if (reads.some(result => !result.bytes)) {
+        logTiming('retry:media_unavailable');
+        return { kind: 'retry', reason: 'media_unavailable' };
+      }
+      const session = auth.session;
+      const images: { alt: string; image: z.infer<typeof uploadedBlob>['blob'] }[] = [];
+      if (media.length) {
+        const uploadTimings = media.map(() => 0);
+        const outcomes = await Promise.all(media.map(async (asset, index):
+          Promise<{ failure: PrepareFailure } | { image: { alt: string; image: z.infer<typeof uploadedBlob>['blob'] } }> => {
+          const bytes = reads[index].bytes!;
+          const uploadStart = Date.now();
+          try {
+            const response = await session.fetchHandler('/xrpc/com.atproto.repo.uploadBlob', {
+              method: 'POST', headers: { 'content-type': asset.mimeType }, body: bytes, signal: AbortSignal.timeout(10000),
+            });
+            if (!response.ok) {
+              const failure = rejected(response, false);
+              uploadTimings[index] = Date.now() - uploadStart;
+              return { failure };
+            }
+            const { blob } = uploadedBlob.parse(await response.json());
+            uploadTimings[index] = Date.now() - uploadStart;
+            if (blob.size !== bytes.byteLength) {
+              return { failure: { kind: 'failed' as const, reason: 'provider_rejected' as const } };
+            }
+            return { image: { alt: '', image: blob } };
+          } catch {
+            uploadTimings[index] = Date.now() - uploadStart;
+            return { failure: { kind: 'retry' as const, reason: 'provider_unavailable' as const } };
+          }
+        }));
+        uploadMs = uploadTimings;
+        for (const outcome of outcomes) {
+          if ('failure' in outcome) {
+            logTiming(label(outcome.failure));
+            return outcome.failure;
+          }
+          images.push(outcome.image);
         }
       }
       logTiming('ready');

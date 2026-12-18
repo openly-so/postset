@@ -17,6 +17,7 @@ import { boundMail, deliverEmail } from '../../packages/email/index.ts';
 import { s3Storage } from '../../packages/storage/index.ts';
 import { connectRealtime, fanoutRealtime, type RealtimeBinding } from '../../packages/realtime/worker.ts';
 import type { MediaBinding } from '../../packages/media/worker.ts';
+import { warmMediaVariants } from '../../packages/media/normalize.ts';
 import { makeApp } from './app.ts';
 export { RealtimeHub } from '../../packages/realtime/worker.ts';
 export { MediaContainer } from '../../packages/media/worker.ts';
@@ -57,6 +58,7 @@ function publishingRuntime(
   return {
     adapters: config.bluesky ? { ...adapters, bluesky: blueskyProvider(db, vault, config.bluesky).adapter } : adapters,
     config, vault, storage: s3Storage(config.storage!), mediaEngine: env.MEDIA_ENGINE?.getByName('media-' + parseInt(jobId[0], 16) % 3),
+    hyperdrive: Boolean(env.HYPERDRIVE),
     publishingEnabled: async organizationId => {
       const entitlementStart = Date.now();
       const eligible = (await entitlement(db, organizationId, config.mode, !!config.policy)).publishing;
@@ -97,6 +99,7 @@ export default {
     }
     let close: (() => Promise<void>) | undefined;
     let dispatched: Promise<unknown> | undefined;
+    let mediaWarm: Promise<unknown> | undefined;
     let step = 'configuration';
     try {
       const config = loadConfig(env, 'worker');
@@ -110,7 +113,19 @@ export default {
       if (path === '/api/realtime') return await connectRealtime(request, connection.db, config, vault, env.REALTIME);
       step = 'API';
       const egress = env.WEBHOOK_EGRESS && boundEgress(env.WEBHOOK_EGRESS, env.POSTSET_EGRESS_SECRET);
-      const response = await makeApp(connection.db, config, vault, config.storage && s3Storage(config.storage), adapters, egress, !!env.MEDIA_ENGINE).fetch(request);
+      const storage = config.storage && s3Storage(config.storage);
+      const response = await makeApp(connection.db, config, vault, storage, adapters, egress, !!env.MEDIA_ENGINE, assetId => {
+        if (!storage || !env.MEDIA_ENGINE) return;
+        try {
+          const shard = parseInt(assetId[0], 16) % 3 || 0;
+          const engine = env.MEDIA_ENGINE.getByName('media-' + shard);
+          mediaWarm = warmMediaVariants(connection.db, storage, engine, assetId)
+            .catch(error => console.error('Postset media warm failed', { code: causeCode(error) }));
+          context.waitUntil(mediaWarm);
+        } catch (error) {
+          console.error('Postset media warm failed', { code: causeCode(error) });
+        }
+      }).fetch(request);
       if (env.PUBLISH_QUEUE && shouldDispatchNow(request.method, path, response.status)) {
         const queue = env.PUBLISH_QUEUE;
         const db = connection.db;
@@ -130,7 +145,7 @@ export default {
       console.error('Postset Worker unavailable', { step, code, issue });
       return Response.json({ error: { code: 'unavailable', message: 'Service unavailable' } }, { status: 503 });
     } finally {
-      if (close) context.waitUntil((dispatched ?? Promise.resolve()).finally(close));
+      if (close) context.waitUntil(Promise.allSettled([dispatched, mediaWarm]).finally(close));
     }
   },
 

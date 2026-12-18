@@ -62,7 +62,8 @@ async function input<T>(context: Context, schema: z.ZodType<T>) {
   return parsed.data;
 }
 
-export function makeApp(db: Database, config: Config, vault: Vault, storage?: Storage, social: SocialAdapters = adapters, egress?: Egress, canNormalize = false) {
+export function makeApp(db: Database, config: Config, vault: Vault, storage?: Storage, social: SocialAdapters = adapters,
+  egress?: Egress, canNormalize = false, onMediaReady?: (assetId: string) => void) {
   const app = new OpenAPIHono<{ Variables: { human: Human } }>({
     defaultHook(result, context) {
       if (!result.success) return context.json({ error: {
@@ -409,10 +410,12 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
         await restIdempotency(context, true, workspaceId));
       return context.json({ id: item.id, uploadUrl: `/api/v1/media/${item.id}/content` }, 201);
     });
-    app.post('/api/v1/workspaces/:id/media/uploads/:mediaId/complete', async context => context.json(
-      await completeMedia(db, context.get('human'), mediaId(context.req.param('mediaId')), await restIdempotency(context, true),
-        mediaId(context.req.param('id'))),
-    ));
+    app.post('/api/v1/workspaces/:id/media/uploads/:mediaId/complete', async context => {
+      const result = await completeMedia(db, context.get('human'), mediaId(context.req.param('mediaId')), await restIdempotency(context, true),
+        mediaId(context.req.param('id')));
+      try { onMediaReady?.(result.id); } catch { console.error('Postset media warm failed'); }
+      return context.json(result);
+    });
     app.get('/api/v1/workspaces/:id/media/:mediaId', async context => context.json(
       await mediaMetadata(db, context.get('human'), mediaId(context.req.param('id')), mediaId(context.req.param('mediaId'))),
     ));
@@ -430,7 +433,9 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
     app.post('/api/v1/media/:id/complete', async context => {
       const asset = id.safeParse(context.req.param('id'));
       if (!asset.success) throw new AppError(404, 'Media not found');
-      return context.json(await completeMedia(db, context.get('human'), asset.data, await restIdempotency(context)));
+      const result = await completeMedia(db, context.get('human'), asset.data, await restIdempotency(context));
+      try { onMediaReady?.(result.id); } catch { console.error('Postset media warm failed'); }
+      return context.json(result);
     });
     app.get('/api/v1/media/:id/content', async context => {
       requireScope(context.get('human'), 'media:read');

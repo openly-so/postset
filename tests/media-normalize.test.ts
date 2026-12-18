@@ -12,7 +12,6 @@ import { blueskyImageScope } from '../packages/social/bluesky-config.ts';
 import type { Storage } from '../packages/storage/index.ts';
 import { testJpeg } from './fixtures/jpeg.ts';
 
-const blue = '/jpeg-bluesky-v1';
 const x = '/jpeg-x-v1';
 const exact = testJpeg(1, 2_000_000);
 const over = testJpeg(2, 2_000_001);
@@ -132,30 +131,24 @@ function harness(original = largeOriginal, provider = 'bluesky') {
 
 type Outcome = Uint8Array | typeof MediaRejected | typeof engineError | typeof timeoutError;
 const cases: { name: string; steps: Step[]; outcome: Outcome; provider?: string }[] = [
-  { name: 'direct Bluesky JPEG at the limit', steps: [[blue, jpegResponse(exact)]], outcome: exact },
-  { name: 'historical empty 404 without a route code', steps: [[blue, () => new Response(null, {
+  { name: 'Bluesky uses the X JPEG converter directly at the limit', steps: [[x, jpegResponse(exact)]], outcome: exact },
+  { name: 'historical empty 404 without a route code', steps: [[x, () => new Response(null, {
     status: 404, headers: { 'cache-control': 'no-store', connection: 'close' },
   })]], outcome: engineError },
-  { name: 'identified missing route and X JPEG at the limit', steps: [[blue, missingRoute], [x, jpegResponse(exact)]], outcome: exact },
-  { name: 'X JPEG one byte over the Bluesky limit', steps: [[blue, missingRoute], [x, jpegResponse(over)]], outcome: MediaRejected },
-  { name: 'direct Bluesky JPEG one byte over the limit', steps: [[blue, jpegResponse(over)]], outcome: MediaRejected },
-  { name: 'unidentified 404', steps: [[blue, status(404)]], outcome: engineError },
-  { name: '404 with an unrelated error code', steps: [[blue, status(404, 'container-not-found')]], outcome: engineError },
-  { name: 'X returns another marked 404 without another fallback', steps: [[blue, missingRoute], [x, missingRoute]], outcome: engineError },
-  { name: 'X rejects the image with 422', steps: [[blue, missingRoute], [x, status(422)]], outcome: MediaRejected },
-  { name: 'Bluesky rejects the image with 422', steps: [[blue, status(422)]], outcome: MediaRejected },
-  { name: 'Bluesky 500', steps: [[blue, status(500)]], outcome: engineError },
-  { name: 'Bluesky 503 even with the missing-route marker', steps: [[blue, status(503, 'route-not-found')]], outcome: engineError },
-  { name: 'X 503', steps: [[blue, missingRoute], [x, status(503)]], outcome: engineError },
-  { name: 'Bluesky timeout', steps: [[blue, timeout]], outcome: timeoutError },
-  { name: 'X timeout', steps: [[blue, missingRoute], [x, timeout]], outcome: timeoutError },
-  { name: 'invalid JPEG signature', steps: [[blue, jpegResponse(invalidSignature)]], outcome: MediaRejected },
-  { name: 'empty JPEG response', steps: [[blue, jpegResponse(new Uint8Array())]], outcome: MediaRejected },
-  { name: 'wrong response type', steps: [[blue, () => new Response(exact)]], outcome: engineError },
-  { name: 'four bytes with a JPEG signature', steps: [[blue, jpegResponse(signatureOnly)]], outcome: MediaRejected },
-  { name: 'JPEG with zero height', steps: [[blue, jpegResponse(zeroHeight)]], outcome: MediaRejected },
-  { name: 'JPEG with a frame header but no image scan', steps: [[blue, jpegResponse(noScan)]], outcome: MediaRejected },
-  { name: 'four bytes with a JPEG signature from X', steps: [[blue, missingRoute], [x, jpegResponse(signatureOnly)]], outcome: MediaRejected },
+  { name: 'marked 404 has no fallback', steps: [[x, missingRoute]], outcome: engineError },
+  { name: 'X JPEG one byte over the Bluesky limit', steps: [[x, jpegResponse(over)]], outcome: MediaRejected },
+  { name: 'unidentified 404', steps: [[x, status(404)]], outcome: engineError },
+  { name: '404 with an unrelated error code', steps: [[x, status(404, 'container-not-found')]], outcome: engineError },
+  { name: 'X rejects the image with 422', steps: [[x, status(422)]], outcome: MediaRejected },
+  { name: 'Bluesky 500', steps: [[x, status(500)]], outcome: engineError },
+  { name: 'Bluesky 503 even with the missing-route marker', steps: [[x, status(503, 'route-not-found')]], outcome: engineError },
+  { name: 'Bluesky timeout', steps: [[x, timeout]], outcome: timeoutError },
+  { name: 'invalid JPEG signature', steps: [[x, jpegResponse(invalidSignature)]], outcome: MediaRejected },
+  { name: 'empty JPEG response', steps: [[x, jpegResponse(new Uint8Array())]], outcome: MediaRejected },
+  { name: 'wrong response type', steps: [[x, () => new Response(exact)]], outcome: engineError },
+  { name: 'four bytes with a JPEG signature', steps: [[x, jpegResponse(signatureOnly)]], outcome: MediaRejected },
+  { name: 'JPEG with zero height', steps: [[x, jpegResponse(zeroHeight)]], outcome: MediaRejected },
+  { name: 'JPEG with a frame header but no image scan', steps: [[x, jpegResponse(noScan)]], outcome: MediaRejected },
   { name: 'actual X destination accepts a JPEG above the Bluesky limit', steps: [[x, jpegResponse(over)]], outcome: over, provider: 'x' },
   { name: 'actual X destination has no fallback', steps: [[x, missingRoute]], outcome: engineError, provider: 'x' },
 ];
@@ -210,12 +203,12 @@ test('no motor returns the original from normalization and blocks Bluesky images
   });
 });
 
-test('a later attempt reads the cached Bluesky variant from X with no engine call or original read', async () => {
+test('a later attempt reads the cached Bluesky variant with no engine call or original read', async () => {
   const h = harness();
-  const engine = h.engine([[blue, missingRoute], [x, jpegResponse(exact)]]);
+  const engine = h.engine([[x, jpegResponse(exact)]]);
   await h.deliver(engine);
   await h.deliver(engine);
-  assert.deepEqual(h.paths, [blue, x]);
+  assert.deepEqual(h.paths, [x]);
   assert.deepEqual(h.deliveries, [exact, exact]);
   assert.equal(h.writes.length, 1);
   const [key] = h.writes[0];
@@ -223,21 +216,21 @@ test('a later attempt reads the cached Bluesky variant from X with no engine cal
   assert.deepEqual(h.dbCalls, ['select', 'insert', 'update', 'select']);
 });
 
-test('separate invocations retry Bluesky after a 503 and only fall back for the new marked 404', async () => {
+test('separate invocations retry Bluesky after a 503', async () => {
   const h = harness();
-  const engine = h.engine([[blue, status(503)], [blue, missingRoute], [x, jpegResponse(exact)]]);
+  const engine = h.engine([[x, status(503)], [x, jpegResponse(exact)]]);
   await assert.rejects(h.deliver(engine), engineError);
-  assert.deepEqual(h.paths, [blue]);
+  assert.deepEqual(h.paths, [x]);
   assert.deepEqual(h.writes, []);
   assert.deepEqual(h.deliveries, []);
   await h.deliver(engine);
-  assert.deepEqual(h.paths, [blue, blue, x]);
+  assert.deepEqual(h.paths, [x, x]);
   assert.deepEqual(h.deliveries, [exact]);
   assert.equal(h.writes.length, 1);
   assert.equal(h.reads.filter(key => key === h.originalKey).length, 2);
 });
 
-test('the fallback shares the remaining Bluesky conversion deadline', async t => {
+test('the Bluesky conversion uses the Bluesky conversion deadline', async t => {
   const h = harness();
   const controller = new AbortController();
   const timer = t.mock.method(AbortSignal, 'timeout', (ms: number) => {
@@ -249,13 +242,12 @@ test('the fallback shares the remaining Bluesky conversion deadline', async t =>
     const path = new URL(request.url).pathname;
     calls.push(path);
     assert.deepEqual(new Uint8Array(await request.arrayBuffer()), largeOriginal);
-    if (path === blue) return missingRoute();
     assert.equal(path, x);
     controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
     assert.equal(request.signal.aborted, true);
     throw request.signal.reason;
   } }), timeoutError);
-  assert.deepEqual(calls, [blue, x]);
+  assert.deepEqual(calls, [x]);
   assert.equal(timer.mock.callCount(), 1);
   assert.deepEqual(h.writes, []);
   assert.deepEqual(h.deliveries, []);

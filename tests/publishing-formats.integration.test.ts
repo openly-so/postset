@@ -250,14 +250,13 @@ test('new publishing formats use scoped REST and MCP accounts and publish throug
   const queued = await tool('publish_post_now', { ...publishArgs, destinations: [{ accountId: blue }] });
   assert.equal(queued.status, 'scheduled');
 
-  const primary = '/jpeg-bluesky-v1';
-  const fallback = '/jpeg-x-v1';
+  const converter = '/jpeg-x-v1';
   type Conversion = [path: string, index: number, status: number];
-  const retry: Conversion[] = [[primary, 3, 404], [fallback, 3, 503]];
+  const retry: Conversion[] = [[converter, 3, 503]];
   const attempts: Conversion[][] = [
     retry, retry, retry, retry,
-    [[primary, 3, 404], [fallback, 3, 200], [primary, 1, 404]],
-    [[primary, 1, 404], [fallback, 1, 200]],
+    [[converter, 3, 200], [converter, 1, 503]],
+    [[converter, 1, 200]],
   ];
   let pending: Conversion[] = [];
   const calls: string[] = [];
@@ -289,7 +288,7 @@ test('new publishing formats use scoped REST and MCP accounts and publish throug
     await deliverPublication(db, blueJob.id, runtime);
     assert.deepEqual(pending, []);
     assert.deepEqual(calls, attempt.map(([path]) => path));
-    assert.equal(calls.filter(path => path === fallback).length, 1);
+    assert.ok(calls.every(path => path === converter));
     const [target] = await db.select().from(postTargets).where(eq(postTargets.id, blueTarget.id));
     const [job] = await db.select().from(scheduledJobs).where(eq(scheduledJobs.id, blueJob.id));
     assert.equal(job.attempts, index + 1);
@@ -307,8 +306,8 @@ test('new publishing formats use scoped REST and MCP accounts and publish throug
     }
   }
   await deliverPublication(db, blueJob.id, runtime);
-  assert.deepEqual(calls, [primary, fallback]);
-  assert.deepEqual(uploaded, [3, 1]);
+  assert.deepEqual(calls, [converter]);
+  assert.deepEqual([...uploaded].sort((a, b) => a - b), [1, 3]);
   assert.equal(blueskyPublishes, 1);
   const carousel = await photoDraft(assets.slice(0, 10).reverse(), 'A carousel');
   await expect(publish(carousel, insta), 202);

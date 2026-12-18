@@ -70,49 +70,52 @@ function isDecodableJpeg(bytes: Uint8Array) {
 
 export class MediaRejected extends Error {}
 
+async function ensureVariant(db: Database, storage: Storage, asset: Asset, engine: MediaEngine, bluesky: boolean) {
+  const source = mediaSource(storage, objectKey(asset), asset);
+  const transform = bluesky ? 'jpeg-bluesky-v1' : 'jpeg-x-v1';
+  const output = bluesky ? blueskyImage : normalized;
+  const keyMaterial = new TextEncoder().encode(`${asset.sha256}:${transform}`);
+  const key = Buffer.from(await crypto.subtle.digest('SHA-256', keyMaterial)).toString('hex');
+  const where = and(eq(mediaVariants.assetId, asset.id), eq(mediaVariants.specification, transform));
+  const [prior] = await db.select().from(mediaVariants).where(where);
+  if (prior?.size) {
+    return mediaSource(storage, variantObjectKey(asset, key), { mimeType: prior.mimeType, size: prior.size });
+  }
+  await db.insert(mediaVariants).values({ assetId: asset.id, specification: transform, key, mimeType: output.mimeType }).onConflictDoNothing();
+  const bytes = await source.read();
+  const signal = AbortSignal.timeout(bluesky ? 16000 : 42000);
+  // The deployed container only serves the X route; Bluesky keeps its own cache key and limits.
+  const result = await engine.fetch(new Request('http://media-engine:8080/jpeg-x-v1', {
+    method: 'POST', headers: { 'content-type': asset.mimeType }, body: bytes, signal,
+  }));
+  if (result.status === 422) throw new MediaRejected('The image could not be normalized for this destination.');
+  if (!result.ok || result.headers.get('content-type') !== output.mimeType) throw new Error('Media engine unavailable');
+  const data = new Uint8Array(await result.arrayBuffer());
+  if (!data.byteLength || data.byteLength > output.size || detectMediaType(data) !== output.mimeType ||
+      (bluesky && !isDecodableJpeg(data))) {
+    throw new MediaRejected('The media engine produced an invalid image.');
+  }
+  await storage.put(variantObjectKey(asset, key), data, output.mimeType);
+  await db.update(mediaVariants).set({ size: data.byteLength }).where(where);
+  return mediaSource(storage, variantObjectKey(asset, key), { mimeType: output.mimeType, size: data.byteLength });
+}
+
 export async function mediaForDestination(db: Database, storage: Storage, provider: string, assets: Asset[], engine?: MediaEngine) {
   const sources: MediaSource[] = [];
   const bluesky = provider === 'bluesky';
-  let fallbackAvailable = bluesky;
   for (const asset of assets) {
-    const source = mediaSource(storage, objectKey(asset), asset);
-    const transform = bluesky ? 'jpeg-bluesky-v1' : 'jpeg-x-v1';
-    const output = bluesky ? blueskyImage : normalized;
     if (!engine || (!bluesky && (provider !== 'x' || !needsVariant(asset)))) {
-      sources.push(source);
+      sources.push(mediaSource(storage, objectKey(asset), asset));
       continue;
     }
-    const keyMaterial = new TextEncoder().encode(`${asset.sha256}:${transform}`);
-    const key = Buffer.from(await crypto.subtle.digest('SHA-256', keyMaterial)).toString('hex');
-    const where = and(eq(mediaVariants.assetId, asset.id), eq(mediaVariants.specification, transform));
-    const [prior] = await db.select().from(mediaVariants).where(where);
-    if (prior?.size) {
-      sources.push(mediaSource(storage, variantObjectKey(asset, key), { mimeType: prior.mimeType, size: prior.size }));
-      continue;
-    }
-    await db.insert(mediaVariants).values({ assetId: asset.id, specification: transform, key, mimeType: output.mimeType }).onConflictDoNothing();
-    const bytes = await source.read();
-    const signal = AbortSignal.timeout(bluesky ? 16000 : 42000);
-    const request = (specification: string) => new Request('http://media-engine:8080/' + specification, {
-      method: 'POST', headers: { 'content-type': asset.mimeType }, body: bytes, signal,
-    });
-    let result = await engine.fetch(request(transform));
-    if (fallbackAvailable && result.status === 404 && result.headers.get('x-postset-media-error') === 'route-not-found') {
-      // The budget applies to the whole publication attempt, including posts with multiple images.
-      fallbackAvailable = false;
-      await result.body?.cancel();
-      result = await engine.fetch(request('jpeg-x-v1'));
-    }
-    if (result.status === 422) throw new MediaRejected('The image could not be normalized for this destination.');
-    if (!result.ok || result.headers.get('content-type') !== output.mimeType) throw new Error('Media engine unavailable');
-    const data = new Uint8Array(await result.arrayBuffer());
-    if (!data.byteLength || data.byteLength > output.size || detectMediaType(data) !== output.mimeType ||
-        (bluesky && !isDecodableJpeg(data))) {
-      throw new MediaRejected('The media engine produced an invalid image.');
-    }
-    await storage.put(variantObjectKey(asset, key), data, output.mimeType);
-    await db.update(mediaVariants).set({ size: data.byteLength }).where(where);
-    sources.push(mediaSource(storage, variantObjectKey(asset, key), { mimeType: output.mimeType, size: data.byteLength }));
+    sources.push(await ensureVariant(db, storage, asset, engine, bluesky));
   }
   return sources;
+}
+
+export async function warmMediaVariants(db: Database, storage: Storage, engine: MediaEngine, assetId: string) {
+  const [asset] = await db.select().from(mediaAssets).where(eq(mediaAssets.id, assetId));
+  if (!asset || !imageTypes.has(asset.mimeType) || asset.size > maximumMediaBytes) return;
+  await ensureVariant(db, storage, asset, engine, true);
+  if (needsVariant(asset)) await ensureVariant(db, storage, asset, engine, false);
 }
