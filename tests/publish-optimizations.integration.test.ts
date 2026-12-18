@@ -3,11 +3,12 @@ import test from 'node:test';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import postgres from 'postgres';
 import { eq } from 'drizzle-orm';
-import { workspaceAccess, type Human } from '../packages/application/identity.ts';
+import { acceptInvitation, createOrganization, inviteMember, mutableWorkspace, organizationFor, workspaceAccess, type Human } from '../packages/application/identity.ts';
 import { socialAccountById } from '../packages/application/social.ts';
 import { createVault, randomToken } from '../packages/auth/secrets.ts';
 import { connect } from '../packages/database/index.ts';
 import { withRequestCache } from '../packages/database/request-cache.ts';
+import { and } from 'drizzle-orm';
 import { organizationMemberships, organizations, socialAccounts, users, workspaceMemberships, workspaces } from '../packages/database/schema.ts';
 
 const database = process.env.POSTSET_TEST_DATABASE_URL;
@@ -53,6 +54,43 @@ test('request-scoped identity and account memoization keeps authorization checks
 
     const fresh = await withRequestCache(() => socialAccountById(db, account.id));
     assert.equal(fresh?.status, 'disconnected');
+
+    // mutableWorkspace must re-check access after the workspace lock, not reuse a pre-lock cached read.
+    const blockerConnection = connect(url.href, 2);
+    try {
+      const blocker = blockerConnection.db.transaction(async tx => {
+        await tx.update(workspaces).set({ updatedAt: new Date() }).where(eq(workspaces.id, workspace.id));
+        await tx.delete(workspaceMemberships).where(and(eq(workspaceMemberships.workspaceId, workspace.id), eq(workspaceMemberships.userId, editor.id)));
+        await new Promise(resolve => setTimeout(resolve, 200));
+      });
+      await new Promise(resolve => setTimeout(resolve, 30));
+      await withRequestCache(async () => {
+        await assert.rejects(db.transaction(tx => mutableWorkspace(tx, human, workspace.id, 'compose')), /Workspace not found/);
+      });
+      await blocker;
+    } finally {
+      await blockerConnection.close();
+    }
+
+    const [newOwner] = await db.insert(users).values({ id: 'new-owner', name: 'New Owner', email: 'new-owner@optimizations.fixture.invalid', emailVerified: true }).returning();
+    const newOwnerHuman: Human = { id: newOwner.id, name: newOwner.name, email: newOwner.email, emailVerified: true };
+    await withRequestCache(async () => {
+      assert.equal(await organizationFor(db, newOwnerHuman), undefined);
+      const created = await createOrganization(db, newOwnerHuman, { name: 'Fresh Studio', timezone: 'UTC' }, 'cloud');
+      const member = await organizationFor(db, newOwnerHuman);
+      assert.equal(member?.organizationId, created.organizationId);
+    });
+
+    const [invitee] = await db.insert(users).values({ id: 'invitee', name: 'Invitee', email: 'invitee@optimizations.fixture.invalid', emailVerified: true }).returning();
+    const inviteeHuman: Human = { id: invitee.id, name: invitee.name, email: invitee.email, emailVerified: true };
+    const ownerHuman: Human = { id: owner.id, name: owner.name, email: owner.email, emailVerified: true };
+    const token = await inviteMember(db, ownerHuman, workspace.id, { email: invitee.email, role: 'editor', accountScope: null, canSelfApprove: false });
+    await withRequestCache(async () => {
+      assert.equal(await organizationFor(db, inviteeHuman), undefined);
+      await acceptInvitation(db, inviteeHuman, token);
+      const member = await organizationFor(db, inviteeHuman);
+      assert.equal(member?.organizationId, org.id);
+    });
   } finally {
     await close();
     await admin.unsafe(`drop database "${name}"`);

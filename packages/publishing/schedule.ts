@@ -65,7 +65,8 @@ export function publishPost(db: Database, human: Human, postId: string, input: z
 export async function schedulePost(db: Database, human: Human, postId: string, request: z.infer<typeof scheduleInput>,
   services: SocialServices, idempotency?: Idempotency, options?: PublicationRequest & { direct?: boolean }) {
   requireScheduleScope(human, request.when.type === 'now');
-  return db.transaction(async tx => {
+  let created: { accounts: (typeof socialAccounts.$inferSelect)[]; jobs: { id: string }[]; createdAt: Date; hasVideo: boolean } | undefined;
+  const result = await db.transaction(async tx => {
     const { workspace, post } = await scheduledPost(tx, human, postId, 'compose', options?.workspaceId);
     if (options?.direct) requireDirectPublication(workspace);
     if (options) requireCapability(options.availability);
@@ -81,7 +82,6 @@ export async function schedulePost(db: Database, human: Human, postId: string, r
       if (!immediate && dueAt <= now) throw new AppError(400, 'Choose a time in the future.', 'invalid_schedule');
       const accounts = await tx.select().from(socialAccounts)
         .where(and(eq(socialAccounts.workspaceId, workspace.id), eq(socialAccounts.organizationId, workspace.organizationId), inArray(socialAccounts.id, ids)));
-      for (const account of accounts) remember(`social-account:${account.id}`, account);
       const media = await getPostMedia(tx, postId);
       if (media.some(asset => asset.status !== 'ready')) throw new AppError(409, 'Wait for the attachments to finish uploading.');
       const review = needsReview(workspace);
@@ -114,7 +114,7 @@ export async function schedulePost(db: Database, human: Human, postId: string, r
       }).where(eq(posts.id, postId)).returning({ id: posts.id, status: posts.status, scheduledAt: posts.scheduledAt });
       const targets = await tx.insert(postTargets).values(inputs).returning();
       const jobs = review ? [] : await enqueue(tx, targets, dueAt);
-      remember('scheduled-jobs', { ids: jobs.map(job => job.id), createdAt: now, hasVideo: media.some(asset => asset.mimeType.startsWith('video/')) });
+      created = { accounts, jobs, createdAt: now, hasVideo: media.some(asset => asset.mimeType.startsWith('video/')) };
       if (human.delegation) await tx.insert(auditLogs).values({
         organizationId: workspace.organizationId, actorId: human.id, credentialId: human.delegation.id,
         action: 'post.scheduled', subjectId: post.id,
@@ -123,6 +123,11 @@ export async function schedulePost(db: Database, human: Human, postId: string, r
       return updated[0];
     });
   });
+  if (created) {
+    for (const account of created.accounts) remember(`social-account:${account.id}`, account);
+    remember('scheduled-jobs', { ids: created.jobs.map(job => job.id), createdAt: created.createdAt, hasVideo: created.hasVideo });
+  }
+  return result;
 }
 
 type Destination = Pick<Target, 'id' | 'accountId' | 'status'>;

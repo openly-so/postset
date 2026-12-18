@@ -47,8 +47,14 @@ function reject(context: Context, retryAfter: number) {
   return context.json({ error: { code: 'rate_limited', message } }, 429, headers);
 }
 
-function defersIngress(path: string) {
-  return /^\/api\/v1\//i.test(path) &&
+function hasCredentials(context: Context) {
+  return Boolean(context.req.header('authorization')) ||
+    /(?:^|;\s*)(?:__Secure-)?better-auth\.session_token=/.test(context.req.header('cookie') ?? '');
+}
+
+function defersIngress(context: Context) {
+  const path = context.req.path;
+  return hasCredentials(context) && /^\/api\/v1\//i.test(path) &&
     !/^\/api\/v1\/(?:health|openapi\.json|maintenance\/reset|media\/[0-9a-f-]+\/agent-(?:read|write))$/i.test(path);
 }
 
@@ -64,7 +70,7 @@ export function requestLimiter(db: Database, config: Config) {
       : 'ip';
     const network = await tokenHash(clientNetwork(context, config.runtime));
     const bucket = { key: category + ':network:' + network, limit: limits[category] };
-    if (defersIngress(path)) {
+    if (defersIngress(context)) {
       pendingIngress.set(context, bucket);
       return next();
     }

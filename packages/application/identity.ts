@@ -50,7 +50,7 @@ function slug(name: string) {
   return `${prefix || 'workspace'}-${crypto.randomUUID().slice(0, 12)}`;
 }
 
-export async function organizationFor(db: Database | DatabaseTransaction, human: Human) {
+export async function organizationFor(db: Database | DatabaseTransaction, human: Human, options?: { inTransaction?: boolean }) {
   return memoize(`organization:${human.id}`, async () => {
     const [member] = await db.select({
       organizationId: memberships.organizationId, role: memberships.role, name: organizations.name,
@@ -59,7 +59,7 @@ export async function organizationFor(db: Database | DatabaseTransaction, human:
       .where(eq(memberships.userId, human.id));
     if (member && member.status !== 'active') throw new AppError(403, 'Organization access is suspended');
     return member;
-  });
+  }, { db, inTransaction: options?.inTransaction });
 }
 
 export async function adminFor(db: Database | DatabaseTransaction, human: Human) {
@@ -69,27 +69,30 @@ export async function adminFor(db: Database | DatabaseTransaction, human: Human)
 }
 
 async function memberWorkspaces(db: Database | DatabaseTransaction, human: Human) {
-  const organization = await organizationFor(db, human);
-  if (!organization) return [];
-  const { organizationId, role } = organization;
-  const filter = and(eq(workspaces.organizationId, organizationId), ne(workspaces.status, 'trashed'));
-  if (role === 'admin') {
-    const rows = await db.select().from(workspaces).where(filter).orderBy(workspaces.name);
-    return rows.map(workspace => ({ ...workspace, role, accountScope: null, canSelfApprove: false }));
-  }
-
-  const rows = await db.select({ workspace: workspaces, member: workspaceMembers })
-    .from(workspaces).innerJoin(workspaceMembers, and(
+  const rows = await db.select({
+    workspace: workspaces, organizationRole: memberships.role, organizationStatus: organizations.status,
+    memberRole: workspaceMembers.role, accountScope: workspaceMembers.accountScope, canSelfApprove: workspaceMembers.canSelfApprove,
+  }).from(memberships)
+    .innerJoin(organizations, eq(memberships.organizationId, organizations.id))
+    .leftJoin(workspaces, and(eq(workspaces.organizationId, memberships.organizationId), ne(workspaces.status, 'trashed')))
+    .leftJoin(workspaceMembers, and(
       eq(workspaces.id, workspaceMembers.workspaceId),
       eq(workspaces.organizationId, workspaceMembers.organizationId),
       eq(workspaceMembers.userId, human.id),
-    )).where(filter).orderBy(workspaces.name);
-  return rows.map(({ workspace, member }) => ({
-    ...workspace, role: member.role, accountScope: member.accountScope, canSelfApprove: member.canSelfApprove,
+    ))
+    .where(eq(memberships.userId, human.id))
+    .orderBy(workspaces.name);
+  if (!rows.length) return [];
+  if (rows[0].organizationStatus !== 'active') throw new AppError(403, 'Organization access is suspended');
+  if (rows[0].organizationRole === 'admin') {
+    return rows.filter(row => row.workspace).map(row => ({ ...row.workspace!, role: 'admin' as const, accountScope: null, canSelfApprove: false }));
+  }
+  return rows.filter(row => row.workspace && row.memberRole).map(row => ({
+    ...row.workspace!, role: row.memberRole!, accountScope: row.accountScope, canSelfApprove: row.canSelfApprove!,
   }));
 }
 
-export async function listWorkspaces(db: Database | DatabaseTransaction, human: Human) {
+export async function listWorkspaces(db: Database | DatabaseTransaction, human: Human, options?: { inTransaction?: boolean }) {
   const key = `workspaces:${human.id}:${human.delegation?.id ?? ''}:${human.delegation?.familyId ?? ''}:${human.delegation?.organizationId ?? ''}`;
   return memoize(key, async () => {
     const rows = await memberWorkspaces(db, human);
@@ -106,11 +109,12 @@ export async function listWorkspaces(db: Database | DatabaseTransaction, human: 
         (grant.role !== 'editor' || grant.canSelfApprove);
       return [{ ...workspace, role, accountScope, canSelfApprove }];
     });
-  });
+  }, { db, inTransaction: options?.inTransaction });
 }
 
-export async function workspaceAccess(db: Database | DatabaseTransaction, human: Human, workspaceId: string, operation: Operation = 'read') {
-  const workspace = (await listWorkspaces(db, human)).find(entry => entry.id === workspaceId);
+export async function workspaceAccess(db: Database | DatabaseTransaction, human: Human, workspaceId: string, operation: Operation = 'read',
+  options?: { inTransaction?: boolean }) {
+  const workspace = (await listWorkspaces(db, human, options)).find(entry => entry.id === workspaceId);
   if (!workspace) throw new AppError(404, 'Workspace not found', 'not_found');
   requireWorkspaceOperation(workspace, operation);
   return workspace;

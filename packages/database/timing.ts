@@ -191,14 +191,6 @@ function wrapClient(client: DriverClient) {
   client.unsafe = (...args: unknown[]) => {
     const phase = currentPhase();
     const text = typeof args[0] === 'string' ? args[0] : '';
-    const typed = (client as { typed?: (value: unknown, type: number) => unknown }).typed;
-    if (typed && args.length >= 2 && Array.isArray(args[1])) {
-      const params = args[1].map(value => {
-        if (value && typeof value === 'object' && 'type' in value && 'value' in value) return value;
-        return typed(value, 705);
-      });
-      args = [args[0], params, ...args.slice(2)];
-    }
     const query = originalUnsafe(...args);
     return instrumentQuery(query, text, phase);
   };

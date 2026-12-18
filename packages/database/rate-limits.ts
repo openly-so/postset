@@ -5,6 +5,7 @@ import { requestRateLimits } from './schema.ts';
 export type RateLimitBucket = { key: string; limit: number };
 
 export async function consumeRateLimits(db: Database, buckets: RateLimitBucket[], windowSeconds: number) {
+  if (buckets.length > 4) throw new Error('consumeRateLimits supports at most 4 buckets');
   if (!buckets.length) return undefined;
   const keys = [buckets[0]?.key ?? null, buckets[1]?.key ?? null, buckets[2]?.key ?? null, buckets[3]?.key ?? null];
   const limits = [buckets[0]?.limit ?? 0, buckets[1]?.limit ?? 0, buckets[2]?.limit ?? 0, buckets[3]?.limit ?? 0];

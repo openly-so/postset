@@ -37,3 +37,10 @@ test('request memoization deduplicates within one scope and does not leak across
   assert.deepEqual(await withRequestCache(() => recall('remembered')), undefined);
   assert.deepEqual(await withRequestCache(async () => { remember('remembered', { ok: true }); return recall('remembered'); }), { ok: true });
 });
+
+test('rate-limit consumption rejects more than four buckets', async () => {
+  const { consumeRateLimits } = await import('../packages/database/rate-limits.ts');
+  await assert.rejects(consumeRateLimits({} as never, [
+    { key: 'a', limit: 1 }, { key: 'b', limit: 1 }, { key: 'c', limit: 1 }, { key: 'd', limit: 1 }, { key: 'e', limit: 1 },
+  ], 60), /at most 4 buckets/);
+});

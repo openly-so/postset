@@ -29,8 +29,9 @@ export const supportsPublishing = (adapter: Adapter, client: Client, scopes: str
   adapter.permitsPublish ? adapter.permitsPublish(scopes, client) : scopes.includes(adapter.publishScope);
 export type SocialAccount = typeof socialAccounts.$inferSelect;
 
-export function socialAccountById(db: Database | DatabaseTransaction, id: string) {
-  return memoize(`social-account:${id}`, async () => (await db.select().from(socialAccounts).where(eq(socialAccounts.id, id)))[0]);
+export function socialAccountById(db: Database | DatabaseTransaction, id: string, options?: { inTransaction?: boolean }) {
+  return memoize(`social-account:${id}`, async () => (await db.select().from(socialAccounts).where(eq(socialAccounts.id, id)))[0],
+    { db, inTransaction: options?.inTransaction });
 }
 export type SocialServices = { adapters: SocialAdapters; config: EnabledSocial; vault: Vault; canNormalize?: boolean };
 

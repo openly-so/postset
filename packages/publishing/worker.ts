@@ -14,7 +14,7 @@ import { reconcileCredits, reserveCredits, settleCredits } from '../billing/usag
 import { providerMediaUrl } from '../media/provider-link.ts';
 import { attachmentFormatFor } from '../contracts/publishing-formats.ts';
 import { currentScheduleTiming, finalizeScheduleTiming, finishPhase, markSchedule, runPhase } from '../database/timing.ts';
-import { withRequestCache } from '../database/request-cache.ts';
+import { withDeliveryCache } from '../database/request-cache.ts';
 
 type Runtime = SocialServices & {
   storage: Storage; mediaEngine?: MediaEngine; hyperdrive?: boolean;
@@ -45,7 +45,7 @@ async function lockedJob(tx: DatabaseTransaction, jobId: string) {
 
 type Locked = NonNullable<Awaited<ReturnType<typeof lockedJob>>>;
 
-async function actorCanPublish(tx: DatabaseTransaction, locked: Locked) {
+async function actorCanPublish(tx: DatabaseTransaction, locked: Locked, memoInTransaction = false) {
   const { post, workspace, target } = locked;
   if (workspace.status !== 'active') return 'workspace_inactive';
   const actor = post.submittedCredentialId
@@ -54,13 +54,13 @@ async function actorCanPublish(tx: DatabaseTransaction, locked: Locked) {
   if (!actor) return 'permission_revoked';
   try {
     requireScope(actor, post.immediate ? 'posts:publish' : 'posts:schedule');
-    const access = await workspaceAccess(tx, actor, workspace.id, 'compose');
+    const access = await workspaceAccess(tx, actor, workspace.id, 'compose', { inTransaction: memoInTransaction });
     if (!canAccessAccount(access, target.accountId)) return 'permission_revoked';
     if (post.reviewedBy || needsReview(access)) {
       if (!post.reviewedBy) return 'permission_revoked';
       const [reviewer] = await tx.select().from(users).where(eq(users.id, post.reviewedBy));
       if (!reviewer) return 'permission_revoked';
-      const approval = await workspaceAccess(tx, reviewer, workspace.id, 'approve');
+      const approval = await workspaceAccess(tx, reviewer, workspace.id, 'approve', { inTransaction: memoInTransaction });
       if (!canAccessAccount(approval, target.accountId)) return 'permission_revoked';
     }
     return undefined;
@@ -283,7 +283,7 @@ export async function checkProviderPublications(db: Database, runtime: SocialSer
 }
 
 export function deliverPublication(db: Database, jobId: string, runtime: Runtime) {
-  return withRequestCache(() => deliverPublicationRun(db, jobId, runtime));
+  return withDeliveryCache(() => deliverPublicationRun(db, jobId, runtime));
 }
 
 async function deliverPublicationRun(db: Database, jobId: string, runtime: Runtime) {
@@ -318,7 +318,7 @@ async function deliverPublicationRun(db: Database, jobId: string, runtime: Runti
       account?: typeof socialAccounts.$inferSelect; permissionMs: number;
     }> => {
       const start = Date.now();
-      const permission = await db.transaction(tx => actorCanPublish(tx, claimed));
+      const permission = await db.transaction(tx => actorCanPublish(tx, claimed, true));
       if (permission) return { permission, permissionMs: Date.now() - start };
       const account = await socialAccountById(db, claimed.target.accountId);
       return { permission, account, permissionMs: Date.now() - start };
@@ -433,12 +433,12 @@ async function deliverPublicationRun(db: Database, jobId: string, runtime: Runti
     const locked = await lockedJob(tx, jobId);
     const now = new Date();
     if (!locked || locked.job.lease !== claimed.lease || !locked.job.leaseUntil || locked.job.leaseUntil <= now) return false;
-    const denied = await actorCanPublish(tx, locked);
+    const denied = await actorCanPublish(tx, locked, true);
     if (denied) {
       await finish(tx, locked, { kind: 'failed', reason: denied }, now);
       return false;
     }
-    const current = await socialAccountById(tx, account.id);
+    const current = await socialAccountById(tx, account.id, { inTransaction: true });
     if (!current || current.generation !== account.generation || current.status !== 'connected') {
       await finish(tx, locked, { kind: 'failed', reason: 'reauthorization_required' }, now);
       return false;

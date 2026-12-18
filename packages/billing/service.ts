@@ -55,8 +55,8 @@ async function currentSubscription(db: Store, organizationId: string) {
   return record;
 }
 
-function subscriptionFor(db: Store, organizationId: string) {
-  return memoize(`subscription:${organizationId}`, () => currentSubscription(db, organizationId));
+function subscriptionFor(db: Store, organizationId: string, options?: { inTransaction?: boolean }) {
+  return memoize(`subscription:${organizationId}`, () => currentSubscription(db, organizationId), { db, inTransaction: options?.inTransaction });
 }
 
 export async function billingState(db: Database, human: Human) {
