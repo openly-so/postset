@@ -140,7 +140,7 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
       return context.json({ status: 'unavailable' }, 503);
     }
   });
-  app.get('/api/config', context => context.json({ mode: config.mode, emailVerification: !!config.smtp, google: !!config.googleLogin, legal: config.legal ?? null,
+  app.get('/api/config', context => context.json({ mode: config.mode, emailVerification: !!config.smtp, google: !!config.googleLogin, legal: config.legal ?? null, gtm: config.gtm ?? null,
     rewrite: config.mode === 'self-hosted' && !!config.ai, webhookDelivery: !!egress, pushKey: config.push?.publicKey ?? null }));
   app.doc('/api/v1/openapi.json', {
     openapi: '3.1.0',

@@ -121,6 +121,7 @@ export function loadConfig(raw: Record<string, unknown>, runtime: Runtime) {
   } : undefined;
   const legal = env.POSTSET_TERMS_URL && env.POSTSET_PRIVACY_URL
     ? { terms: parse(url, env.POSTSET_TERMS_URL, 'POSTSET_TERMS_URL'), privacy: parse(url, env.POSTSET_PRIVACY_URL, 'POSTSET_PRIVACY_URL') } : undefined;
+  const gtm = env.POSTSET_GTM_ID ? parse(z.string().regex(/^GTM-[A-Z0-9]{4,12}$/), env.POSTSET_GTM_ID, 'POSTSET_GTM_ID') : undefined;
   const bluesky = blueskyConfig(env.BLUESKY_PRIVATE_JWK, new URL(appUrl).origin,
     !!env.BLUESKY_PRIVATE_JWK && parse(flag, env.BLUESKY_MESSAGING_PERMISSIONS ?? 'false', 'BLUESKY_MESSAGING_PERMISSIONS'),
     !!env.BLUESKY_PRIVATE_JWK && parse(flag, env.BLUESKY_IMAGE_PERMISSIONS ?? 'false', 'BLUESKY_IMAGE_PERMISSIONS'));
@@ -146,7 +147,7 @@ export function loadConfig(raw: Record<string, unknown>, runtime: Runtime) {
   };
   return {
     runtime, mode, billing: loadStripeConfig(env, mode), policy: loadCreditPolicy(env.POSTSET_CREDIT_POLICY, mode),
-    appUrl: new URL(appUrl).origin, authSecret, databaseUrl, storage, smtp, push, ai, social, bluesky, googleLogin, legal,
+    appUrl: new URL(appUrl).origin, authSecret, databaseUrl, storage, smtp, push, ai, social, bluesky, googleLogin, legal, gtm,
     tregToken: mode === 'self-hosted' ? env.TREG_TOKEN as string | undefined : undefined,
     rateLimit,
     encryptionKey: env.POSTSET_ENCRYPTION_KEY as string | undefined,
