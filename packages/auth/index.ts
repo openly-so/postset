@@ -66,9 +66,12 @@ export function makeAuth(db: Database, config: Config, vault: Vault) {
     databaseHooks: {
       session: {
         create: {
-          // Workers sit behind Cloudflare, whose visitor location headers can't be forged by the client.
-          // Self-hosted deployments get no location rather than a header anyone could set.
           async before(session, context) {
+            // A deleted account leaves an anonymous record behind. It can never sign in again.
+            const [owner] = await db.select({ email: users.email }).from(users).where(eq(users.id, session.userId));
+            if (owner && /^deleted-[^@]+@deleted\.invalid$/i.test(owner.email)) return false;
+            // Workers sit behind Cloudflare, whose visitor location headers can't be forged by the client.
+            // Self-hosted deployments get no location rather than a header anyone could set.
             if (config.runtime !== 'worker') return;
             const headers = context?.request?.headers ?? context?.headers;
             const city = headers?.get('cf-ipcity'), country = headers?.get('cf-ipcountry');

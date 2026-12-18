@@ -8,6 +8,7 @@ import { request, RequestError, type Identity, type PublicConfig } from './clien
 import { AuthView, Logo, Onboarding } from './views/auth.tsx';
 import { OAuthConsent } from './views/access.tsx';
 import { Dashboard } from './views/dashboard.tsx';
+import { DataDeletion } from './views/data-deletion.tsx';
 
 const fragment = new URLSearchParams(location.hash.slice(1));
 const query = new URLSearchParams(location.search);
@@ -60,4 +61,6 @@ function App() {
   return <Dashboard identity={identity} rewrite={config.rewrite} cloud={config.mode === 'cloud'} webhookDelivery={config.webhookDelivery} email={config.emailVerification} />;
 }
 
-createRoot(document.getElementById('root')!).render(<StrictMode><App /></StrictMode>);
+// Public pages render without a session.
+const page = location.pathname === '/data-deletion' ? <DataDeletion /> : <App />;
+createRoot(document.getElementById('root')!).render(<StrictMode>{page}</StrictMode>);

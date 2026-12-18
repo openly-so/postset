@@ -1349,3 +1349,7 @@ button:disabled { cursor: not-allowed; }
 .lc-hint { display: flex; align-items: flex-start; gap: 10px; margin: 0; padding: 12px 14px; border-radius: 14px; background: #f8fafc; font-size: 13px; line-height: 1.5; color: #334155; }
 .lc-hint svg { flex: 0 0 auto; margin-top: 3px; }
 .iv-head.lc-head { border-bottom: 0; padding-bottom: 6px; } .lc-body { padding-top: 14px; }
+.panel.account-delete .panel-head { flex-wrap: wrap; }
+.lc-impact .account-delete-impact li { grid-template-columns: 1fr; line-height: 1.45; }
+.account-delete-error { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.account-delete-error > span { flex: 1 1 220px; }

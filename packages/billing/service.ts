@@ -21,7 +21,7 @@ const eventSchema = z.object({
 type Store = Database | DatabaseTransaction;
 type Subscription = Awaited<ReturnType<Stripe['subscription']>>;
 type Price = typeof planPrices.$inferSelect;
-type Billing = { config: StripeConfig; stripe: Stripe; appUrl: string };
+export type Billing = { config: StripeConfig; stripe: Stripe; appUrl: string };
 const active = ['trialing', 'active'];
 
 export async function registerCatalog(tx: DatabaseTransaction, config: StripeConfig) {
@@ -176,7 +176,7 @@ export async function accrueMonthlyCredits(db: Database, organizationId: string)
 }
 
 /** Mirrors one Stripe subscription into Postset. Returns nothing when its price isn't in the catalog. */
-async function storeSubscription(tx: DatabaseTransaction, organizationId: string, actual: Subscription) {
+export async function storeSubscription(tx: DatabaseTransaction, organizationId: string, actual: Subscription) {
   const item = actual.items.data[0];
   const [price] = await tx.select().from(planPrices).where(eq(planPrices.stripePriceId, item.price.id));
   if (!price) return undefined;

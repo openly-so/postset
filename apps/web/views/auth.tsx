@@ -151,6 +151,8 @@ export function AuthView({ config, path, continueTo }: { config: PublicConfig; p
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [sent, setSent] = useState(false);
+  const [notice] = useState(() => sessionStorage.getItem('postset.notice'));
+  useEffect(() => { sessionStorage.removeItem('postset.notice'); }, []);
 
   async function run(action: () => Promise<void>) {
     setBusy(true); setError('');
@@ -190,6 +192,7 @@ export function AuthView({ config, path, continueTo }: { config: PublicConfig; p
     {stage === 'password' && <button type="button" className="au-back" onClick={() => setStage('email')}><ChevronLeft size={15} />Back</button>}
     <div className="au-heading"><h1>{signup ? 'Create your account' : 'Welcome back'}</h1>
       <p>{signup ? 'Your team and your agents, in one calendar.' : stage === 'password' ? <>Signing in as <b>{email}</b></> : 'Sign in to your workspace.'}</p></div>
+    {notice && stage === 'email' && <p className="notice" role="status">{notice}</p>}
     {closed && <p className="notice">Open the setup link or invitation from your Postset operator to join a workspace.</p>}
     {stage === 'email' ? <>
       {!signup && passkeysSupported() && <button type="button" className="au-btn dark" disabled={busy}

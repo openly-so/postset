@@ -34,9 +34,9 @@ const invoiceList = z.object({ data: z.array(z.object({
 })) });
 
 export function stripeClient(config: StripeConfig, send: typeof fetch = (input, init) => fetch(input, init)) {
-  async function call<T>(path: string, schema: z.ZodType<T>, fields?: Record<string, string>, key?: string) {
+  async function call<T>(path: string, schema: z.ZodType<T>, fields?: Record<string, string>, key?: string, method?: 'DELETE') {
     const response = await send('https://api.stripe.com/v1' + path, {
-      method: fields ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(12000),
+      method: method ?? (fields ? 'POST' : 'GET'), redirect: 'error', signal: AbortSignal.timeout(12000),
       headers: {
         Authorization: `Bearer ${config.apiKey}`, 'Stripe-Version': config.apiVersion,
         ...(fields ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
@@ -96,6 +96,11 @@ export function stripeClient(config: StripeConfig, send: typeof fetch = (input, 
     },
     subscription(id: string) {
       return call('/subscriptions/' + encodeURIComponent(id), subscriptionSchema.refine(value => value.livemode === config.livemode));
+    },
+    /** Cancels right away, without waiting for the end of the period. */
+    cancelSubscription(id: string, idempotencyKey: string) {
+      return call('/subscriptions/' + encodeURIComponent(id), subscriptionSchema.refine(value => value.livemode === config.livemode),
+        undefined, idempotencyKey, 'DELETE');
     },
   };
 }

@@ -30,7 +30,7 @@ export function Settings({ section, identity, workspace, workspaces, cloud, webh
   const admin = workspace.capabilities.manage.allowed;
   switch (section) {
     case 'Profile': return <ProfileSettings identity={identity} workspaces={workspaces} profile={profile} calendar={calendar}
-      openWorkspace={id => { select(id); go('settings', 'General'); }} />;
+      openWorkspace={id => { select(id); go('settings', 'General'); }} cloud={cloud} openMembers={() => go('settings', 'Members')} />;
     case 'Notifications': return <NotificationSettings workspace={workspace} email={identity.user.email} />;
     case 'Security': return <SecuritySettings />;
     case 'API': return <ApiSettings workspaces={workspaces} admin={organizationAdmin}
