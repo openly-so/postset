@@ -191,34 +191,75 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
       return media.length ? attachmentIssue('blueskyImages', media) : null;
     },
     async prepare({ externalId, credential, body, media }) {
-      if (media.length && !config.imagePermissions) return { kind: 'failed', reason: 'provider_rejected' };
+      let restoreMs = 0;
+      let tokenInfoMs = 0;
+      const readMs: number[] = [];
+      const uploadMs: number[] = [];
+      const logTiming = (result: string) => console.log('Postset bluesky timing', {
+        restoreMs, tokenInfoMs, readMs, uploadMs, images: media.length, result,
+      });
+      const label = (result: { kind: string; reason?: string }) => result.reason ? `${result.kind}:${result.reason}` : result.kind;
+      if (media.length && !config.imagePermissions) {
+        logTiming('failed:provider_rejected');
+        return { kind: 'failed', reason: 'provider_rejected' };
+      }
       let session;
       try {
+        const restoreStart = Date.now();
         session = await restore(externalId, credential.accessToken);
+        restoreMs = Date.now() - restoreStart;
+        const tokenInfoStart = Date.now();
         const info = await session.getTokenInfo();
+        tokenInfoMs = Date.now() - tokenInfoStart;
         const scopes = info.scope.split(' ');
         if (!scopes.includes(scope) || (media.length && !scopes.includes(blueskyImageScope))) {
+          logTiming('failed:reauthorization_required');
           return { kind: 'failed', reason: 'reauthorization_required' };
         }
       } catch {
+        logTiming('failed:reauthorization_required');
         return { kind: 'failed', reason: 'reauthorization_required' };
       }
       const images: { alt: string; image: z.infer<typeof uploadedBlob>['blob'] }[] = [];
       for (const asset of media) {
-        if (asset.mimeType !== 'image/jpeg') return { kind: 'failed', reason: 'media_unavailable' };
+        if (asset.mimeType !== 'image/jpeg') {
+          logTiming('failed:media_unavailable');
+          return { kind: 'failed', reason: 'media_unavailable' };
+        }
         let bytes: ArrayBuffer;
+        const readStart = Date.now();
         try { bytes = await asset.read(); }
-        catch { return { kind: 'retry', reason: 'media_unavailable' }; }
+        catch {
+          readMs.push(Date.now() - readStart);
+          logTiming('retry:media_unavailable');
+          return { kind: 'retry', reason: 'media_unavailable' };
+        }
+        readMs.push(Date.now() - readStart);
+        const uploadStart = Date.now();
         try {
           const response = await session.fetchHandler('/xrpc/com.atproto.repo.uploadBlob', {
             method: 'POST', headers: { 'content-type': asset.mimeType }, body: bytes, signal: AbortSignal.timeout(10000),
           });
-          if (!response.ok) return rejected(response, false);
+          if (!response.ok) {
+            const failure = rejected(response, false);
+            uploadMs.push(Date.now() - uploadStart);
+            logTiming(label(failure));
+            return failure;
+          }
           const { blob } = uploadedBlob.parse(await response.json());
-          if (blob.size !== bytes.byteLength) return { kind: 'failed', reason: 'provider_rejected' };
+          uploadMs.push(Date.now() - uploadStart);
+          if (blob.size !== bytes.byteLength) {
+            logTiming('failed:provider_rejected');
+            return { kind: 'failed', reason: 'provider_rejected' };
+          }
           images.push({ alt: '', image: blob });
-        } catch { return { kind: 'retry', reason: 'provider_unavailable' }; }
+        } catch {
+          uploadMs.push(Date.now() - uploadStart);
+          logTiming('retry:provider_unavailable');
+          return { kind: 'retry', reason: 'provider_unavailable' };
+        }
       }
+      logTiming('ready');
       return { async request() {
         try {
           const response = await session.fetchHandler('/xrpc/com.atproto.repo.createRecord', {

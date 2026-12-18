@@ -58,8 +58,16 @@ function publishingRuntime(
     adapters: config.bluesky ? { ...adapters, bluesky: blueskyProvider(db, vault, config.bluesky).adapter } : adapters,
     config, vault, storage: s3Storage(config.storage!), mediaEngine: env.MEDIA_ENGINE?.getByName('media-' + parseInt(jobId[0], 16) % 3),
     publishingEnabled: async organizationId => {
+      const entitlementStart = Date.now();
       const eligible = (await entitlement(db, organizationId, config.mode, !!config.policy)).publishing;
-      if (eligible && config.mode === 'cloud') await accrueMonthlyCredits(db, organizationId);
+      const entitlementMs = Date.now() - entitlementStart;
+      let accrueMs = 0;
+      if (eligible && config.mode === 'cloud') {
+        const accrueStart = Date.now();
+        await accrueMonthlyCredits(db, organizationId);
+        accrueMs = Date.now() - accrueStart;
+      }
+      console.log('Postset entitlement timing', { entitlementMs, accrueMs });
       return eligible;
     },
   };

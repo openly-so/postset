@@ -263,16 +263,21 @@ export async function deliverPublication(db: Database, jobId: string, runtime: R
   const claimed = await claim(db, jobId, new Date());
   if (!claimed) return;
   const claimedAt = Date.now();
-  if (!await runtime.publishingEnabled(claimed.post.organizationId)) {
+  const enabledStart = Date.now();
+  const enabled = await runtime.publishingEnabled(claimed.post.organizationId);
+  const enabledMs = Date.now() - enabledStart;
+  if (!enabled) {
     await finishClaim(db, claimed.job, { kind: 'failed', reason: 'publishing_disabled' });
     return;
   }
+  const permissionStart = Date.now();
   const permission = await db.transaction(tx => actorCanPublish(tx, claimed));
   if (permission) {
     await finishClaim(db, claimed.job, { kind: 'failed', reason: permission });
     return;
   }
   const [account] = await db.select().from(socialAccounts).where(eq(socialAccounts.id, claimed.target.accountId));
+  const permissionMs = Date.now() - permissionStart;
   const adapter = account && runtime.adapters[account.provider];
   const client = account && runtime.config.social[account.provider];
   if (!account || !client || !adapter || account.generation !== claimed.target.accountGeneration) {
@@ -280,12 +285,21 @@ export async function deliverPublication(db: Database, jobId: string, runtime: R
     await finishClaim(db, claimed.job, { kind: 'failed', reason: 'reauthorization_required' });
     return;
   }
-  const marks: { credentialMs?: number; mediaMs?: number; providerMs?: number } = {};
+  const marks: {
+    enabledMs?: number; permissionMs?: number; credentialMs?: number; mediaMs?: number;
+    prepareMs?: number; reserveMs?: number; providerMs?: number; finishMs?: number;
+  } = { enabledMs, permissionMs };
   const settle = async (result: Result | { kind: 'not_sent' }) => {
-    if (result.kind !== 'not_sent') await finishClaim(db, claimed.job, result);
+    if (result.kind !== 'not_sent') {
+      const finishStart = Date.now();
+      await finishClaim(db, claimed.job, result);
+      marks.finishMs = Date.now() - finishStart;
+    }
     console.log('Postset publish timing', {
-      provider: account.provider, claimMs: claimedAt - started, credentialMs: marks.credentialMs ?? 0, mediaMs: marks.mediaMs ?? 0,
-      providerMs: marks.providerMs ?? 0, totalMs: Date.now() - started, result: result.kind,
+      provider: account.provider, claimMs: claimedAt - started, enabledMs: marks.enabledMs ?? 0,
+      permissionMs: marks.permissionMs ?? 0, credentialMs: marks.credentialMs ?? 0, mediaMs: marks.mediaMs ?? 0,
+      prepareMs: marks.prepareMs ?? 0, reserveMs: marks.reserveMs ?? 0, providerMs: marks.providerMs ?? 0,
+      finishMs: marks.finishMs ?? 0, totalMs: Date.now() - started, result: result.kind,
     });
   };
   if (['google_business', 'tiktok'].includes(account.provider) && claimed.post.submittedCredentialId) {
@@ -346,14 +360,17 @@ export async function deliverPublication(db: Database, jobId: string, runtime: R
     await settle({ kind: 'failed', reason: 'media_unavailable' });
     return;
   }
+  const prepareStart = Date.now();
   const prepared = await adapter.prepare({
     externalId: account.externalId, credential: token.credential, body: claimed.target.body,
     media: sources, youtube, tiktok, client, providerMediaId: claimed.job.providerMediaId ?? undefined,
   });
+  marks.prepareMs = Date.now() - prepareStart;
   if (!('request' in prepared)) {
     await settle(prepared);
     return;
   }
+  const reserveStart = Date.now();
   const allowed = await db.transaction(async tx => {
     const locked = await lockedJob(tx, jobId);
     const now = new Date();
@@ -382,6 +399,7 @@ export async function deliverPublication(db: Database, jobId: string, runtime: R
     await tx.update(publishAttempts).set({ status: 'request_sent' }).where(eq(publishAttempts.id, claimed.lease));
     return true;
   });
+  marks.reserveMs = Date.now() - reserveStart;
   if (!allowed) {
     await settle({ kind: 'not_sent' });
     return;
