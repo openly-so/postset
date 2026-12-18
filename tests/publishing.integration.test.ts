@@ -219,3 +219,52 @@ test('workspace approval, OAuth PKCE, durable queue retry, cancellation and unce
     await admin.end();
   }
 });
+
+test('publishing now is dispatched to the queue once and not again by the next dispatch', { skip: !fixtureUrl }, async () => {
+  const name = `postset_dispatch_${crypto.randomUUID().replaceAll('-', '')}`;
+  const admin = postgres(fixtureUrl!, { max: 1 });
+  const url = new URL(fixtureUrl!);
+  url.pathname = name;
+  await admin.unsafe(`create database "${name}"`);
+  const connection = connect(url.href, 5);
+
+  try {
+    await migrate(connection.db, { migrationsFolder: 'packages/database/migrations' });
+    const [owner] = await connection.db.insert(users).values({ id: 'owner', name: 'Owner', email: 'owner@fixture.invalid', emailVerified: true }).returning();
+    const [organization] = await connection.db.insert(organizations).values({ name: 'Studio', slug: 'studio', createdBy: owner.id }).returning();
+    await connection.db.insert(organizationMemberships).values({ organizationId: organization.id, role: 'admin', userId: owner.id });
+    const [workspace] = await connection.db.insert(workspaces).values({
+      organizationId: organization.id, name: 'Berlin', slug: 'berlin', timezone: 'Europe/Berlin', createdBy: owner.id,
+    }).returning();
+    const vault = await createVault(Buffer.alloc(32, 91).toString('base64url'));
+    const adapter = xAdapter(async (input, init) => {
+      const endpoint = new URL(String(input));
+      if (endpoint.pathname.endsWith('/oauth2/token')) {
+        const body = init?.body as URLSearchParams;
+        return Response.json({ access_token: body.get('code'), refresh_token: 'fixture-refresh', expires_in: 3600, scope: 'tweet.read tweet.write users.read offline.access' });
+      }
+      if (endpoint.pathname.endsWith('/users/me')) return Response.json({ data: { id: '1', name: 'first', username: 'first' } });
+      return Response.json({ data: { id: '192' } }, { status: 201 });
+    });
+    const service = { vault, adapters: { x: adapter }, config: { appUrl: 'https://postset.fixture.invalid', social: { x: { id: 'fixture', secret: 'fixture-secret' } } } };
+    const redirect = new URL(await beginConnection(connection.db, owner, workspace.id, 'x', service));
+    const selected = await finishConnection(connection.db, owner, 'x', redirect.searchParams.get('state')!, 'first', service);
+    assert.ok(selected.accountId);
+
+    const draft = await createDraft(connection.db, owner, { workspaceId: workspace.id, body: 'Post right away', mediaIds: [] });
+    await schedulePost(connection.db, owner, draft.id, {
+      revision: 1, when: immediate, destinations: [{ accountId: selected.accountId, includeMedia: true }],
+    }, service);
+    const [job] = await connection.db.select().from(scheduledJobs);
+    const sent: string[] = [];
+    const send = async (jobId: string) => { sent.push(jobId); };
+    assert.equal((await dispatchPublishing(connection.db, send)).sent, 1);
+    assert.deepEqual(sent, [job.id]);
+    assert.equal((await dispatchPublishing(connection.db, send)).sent, 0);
+    assert.deepEqual(sent, [job.id]);
+  } finally {
+    await connection.close();
+    await admin.unsafe(`drop database "${name}"`);
+    await admin.end();
+  }
+});

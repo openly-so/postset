@@ -2,13 +2,14 @@ import type { z } from 'zod';
 import type { draftCapabilities } from '../../../packages/contracts/capabilities.ts';
 import { attachmentFormatFor, attachmentFormats, attachmentIssue, maximumDraftAttachments } from '../../../packages/contracts/publishing-formats.ts';
 import { CalendarDays, Check, ChevronDown, Clock3, Plus, Sparkles, Trash2, X } from 'lucide-react';
-import { useEffect, useEffectEvent, useRef, useState, type CSSProperties, type FormEvent } from 'react';
+import { useEffect, useEffectEvent, useRef, useState, type ClipboardEvent, type CSSProperties, type DragEvent, type FormEvent } from 'react';
 import { request, type Workspace } from '../client.ts';
 import { NetworkDot, networkColor, networkName } from '../ui.tsx';
 import { useAccounts, type SocialAccount } from './social.tsx';
 import { localToInstant, useCampaigns } from './calendar.tsx';
 import type { TiktokOptions, YoutubeOptions } from '../../../packages/social/provider.ts';
 import { TiktokFields } from './tiktok.tsx';
+import { acceptedFiles, rejectedFileMessage, validFile } from './composer-files.ts';
 
 type Destination = { body?: string; includeMedia: boolean; youtube?: YoutubeOptions;
   confirmation?: { options: TiktokOptions; caption: string; video?: string } };
@@ -16,10 +17,11 @@ type Destination = { body?: string; includeMedia: boolean; youtube?: YoutubeOpti
 const privateVideo: YoutubeOptions = { title: '', visibility: 'private', madeForKids: false };
 
 export type Attachment = { id: string; filename: string; mimeType: string; size: number };
+/** An attachment in the composer: a local file may still be uploading and previews from its object URL. */
+type Item = Attachment & { preview?: string; uploading?: boolean };
 export type Review = { decision: 'approve' | 'reject' | 'request_changes'; note: string | null; createdAt: string; reviewer: string };
 export type Draft = { id: string; workspaceId: string; body: string; revision: number; updatedAt: string; media: Attachment[]; createdBy?: string; review?: Review | null; campaignId?: string | null; plannedAt?: string | null; capabilities?: z.infer<typeof draftCapabilities> };
 
-const allowedTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'video/mp4']);
 const mediaPath = (id: string) => `/api/v1/media/${id}/content`;
 /** Character limits each network enforces on a post's text. */
 const limits: Record<string, number> = { x: 280, bluesky: 300, threads: 500, pinterest: 800, google_business: 1500, instagram: 2200, tiktok: 2200, linkedin: 3000, youtube: 5000, facebook: 63206 };
@@ -33,9 +35,7 @@ const weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Satur
 const pad = (value: number) => String(value).padStart(2, '0');
 
 async function attach(workspaceId: string, file: File) {
-  if (!file.size || file.size > 25 * 1024 * 1024 || !allowedTypes.has(file.type)) {
-    throw new Error('Choose a PNG, JPEG, WebP or MP4 file up to 25 MB.');
-  }
+  if (!validFile(file)) throw new Error(rejectedFileMessage);
   const bytes = await file.arrayBuffer();
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
   const sha256 = Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
@@ -74,7 +74,7 @@ function useBestTimes(workspaceId: string) {
   return grid;
 }
 
-function Preview({ account, workspace, body, media }: { account?: SocialAccount; workspace: string; body: string; media: Attachment[] }) {
+function Preview({ account, workspace, body, media }: { account?: SocialAccount; workspace: string; body: string; media: Item[] }) {
   const provider = account?.provider;
   return <article className="cp-card">
     <header><span className="cp-avatar">{(account?.label || workspace).slice(0, 1).toUpperCase()}</span>
@@ -82,8 +82,8 @@ function Preview({ account, workspace, body, media }: { account?: SocialAccount;
       {provider && <NetworkDot provider={provider} size={24} />}</header>
     <p>{body || <span className="muted">Your post will appear here.</span>}</p>
     {!!media.length && <div className={`cp-media n${Math.min(media.length, 4)}`}>{media.slice(0, 4).map((item, index) => item.mimeType.startsWith('image/')
-      ? <img key={item.id} src={mediaPath(item.id)} alt={item.filename} />
-      : <video key={item.id} src={mediaPath(item.id)} muted style={{ background: thumbs[index % 4] }} />)}</div>}
+      ? <img key={item.id} src={item.preview ?? mediaPath(item.id)} alt={item.filename} />
+      : <video key={item.id} src={item.preview ?? mediaPath(item.id)} muted style={{ background: thumbs[index % 4] }} />)}</div>}
     {media.length > 4 && <p className="muted small">{media.length - 4} more attachments</p>}
     <footer aria-hidden="true">{(actions[provider ?? ''] ?? ['Like', 'Comment', 'Share']).map(label => <span key={label}>{label}</span>)}</footer>
   </article>;
@@ -98,7 +98,7 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
   const workspace = workspaces.find(item => item.id === workspaceId);
   const zone = workspace?.timezone ?? 'UTC';
   const [body, setBody] = useState(draft?.body ?? '');
-  const [media, setMedia] = useState(draft?.media ?? []);
+  const [media, setMedia] = useState<Item[]>(draft?.media ?? []);
   const [campaignId, setCampaignId] = useState<string | null>(draft?.campaignId ?? null);
   const [localDate, setLocalDate] = useState(draft?.plannedAt ? zonedLocal(draft.plannedAt, zone) : '');
   const [error, setError] = useState('');
@@ -114,11 +114,15 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
   const saving = useRef<Promise<Draft> | null>(null);
   const lock = useRef(false);
   const picker = useRef<HTMLInputElement>(null);
+  const previews = useRef(new Set<string>());
+  const dragDepth = useRef(0);
+  const [dropping, setDropping] = useState(false);
   const [destinations, setDestinations] = useState<Record<string, Destination>>({});
   const [focusId, setFocusId] = useState('');
   const load = useAccounts(workspaceId);
   const [campaigns] = useCampaigns(workspaceId);
   const best = useBestTimes(workspaceId);
+  const uploading = media.some(item => item.uploading);
   const available = load?.result?.accounts.filter(account => account.canPublish) ?? [];
   const active = available.filter(account => destinations[account.id]);
   const focus = active.find(account => account.id === focusId) ?? active[0];
@@ -172,7 +176,7 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
   }
 
   async function save(): Promise<Draft> {
-    const mediaIds = media.map(item => item.id);
+    const mediaIds = media.filter(item => !item.uploading).map(item => item.id);
     if (saving.current) await saving.current;
     const previous = completed.current;
     if (previous?.workspaceId === workspaceId && previous.body === body && previous.mediaIds.join(',') === mediaIds.join(',')
@@ -195,19 +199,89 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
     void save().catch(reason => setError(reason instanceof Error ? reason.message : 'Draft autosave failed.'));
   });
   useEffect(() => {
-    if (readonly || (!persisted && !body.trim() && !media.length) || activity || error) return;
+    if (readonly || (!persisted && !body.trim() && !media.length) || activity || error || uploading) return;
     const handle = window.setTimeout(autosave, 1400);
     return () => window.clearTimeout(handle);
-  }, [body, media, workspaceId, campaignId, plannedAt, readonly, activity, error, persisted]);
+  }, [body, media, workspaceId, campaignId, plannedAt, readonly, activity, error, persisted, uploading]);
+
+  useEffect(() => {
+    const urls = previews.current;
+    return () => { for (const url of urls) URL.revokeObjectURL(url); urls.clear(); };
+  }, []);
+
+  function discardPreview(item: Item) {
+    if (!item.preview) return;
+    URL.revokeObjectURL(item.preview);
+    previews.current.delete(item.preview);
+  }
+
+  /** Shows each file right away and uploads them in parallel while the rest of the composer stays usable. */
+  function addFiles(files: File[]) {
+    if (readonly || !files.length) return;
+    const { accepted, invalid, overflow } = acceptedFiles(files, maximumDraftAttachments - media.length);
+    setError(invalid.length ? rejectedFileMessage : overflow.length ? attachmentLimitMessage : '');
+    const items = accepted.map<Item>(file => {
+      const preview = URL.createObjectURL(file);
+      previews.current.add(preview);
+      return { id: 'local-' + crypto.randomUUID(), filename: file.name, mimeType: file.type, size: file.size, preview, uploading: true };
+    });
+    if (!items.length) return;
+    setMedia(list => [...list, ...items]);
+    accepted.forEach((file, index) => {
+      const local = items[index];
+      attach(workspaceId, file).then(uploaded => {
+        setMedia(list => list.some(item => item.id === local.id) ? list.map(item => item.id === local.id ? { ...uploaded, preview: local.preview } : item) : list);
+      }, reason => {
+        discardPreview(local);
+        setMedia(list => list.filter(item => item.id !== local.id));
+        setError(reason instanceof Error ? reason.message : 'Something went wrong.');
+      });
+    });
+  }
+
+  const attachmentLimitMessage = `You can attach up to ${maximumDraftAttachments} files.`;
+  const canDrop = !readonly && !activity && media.length < maximumDraftAttachments;
+  const carriesFiles = (event: DragEvent) => event.dataTransfer.types.includes('Files');
+  function dragEnter(event: DragEvent) {
+    if (!canDrop || !carriesFiles(event)) return;
+    dragDepth.current++;
+    setDropping(true);
+  }
+  function dragOver(event: DragEvent) {
+    if (!carriesFiles(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = canDrop ? 'copy' : 'none';
+  }
+  function dragLeave(event: DragEvent) {
+    if (!carriesFiles(event)) return;
+    dragDepth.current = Math.max(0, dragDepth.current - 1);
+    if (!dragDepth.current) setDropping(false);
+  }
+  function drop(event: DragEvent) {
+    if (!carriesFiles(event)) return;
+    event.preventDefault();
+    dragDepth.current = 0;
+    setDropping(false);
+    if (readonly || activity) return;
+    if (media.length >= maximumDraftAttachments) { setError(attachmentLimitMessage); return; }
+    addFiles(Array.from(event.dataTransfer.files));
+  }
+  function paste(event: ClipboardEvent) {
+    const files = Array.from(event.clipboardData.files);
+    if (!files.length) return;
+    event.preventDefault();
+    addFiles(files);
+  }
 
   function finish() {
-    if (readonly || (!persisted && !body.trim() && !media.length)) { close?.(); return; }
+    if (uploading) { setError('Wait for the uploads to finish.'); return; }
+    if (readonly || (!persisted && !body.trim() && !media.some(item => !item.uploading))) { close?.(); return; }
     void run('Saving draft…', async () => { await save(); onSave(); });
   }
   function submit(event: FormEvent<HTMLFormElement>) { event.preventDefault(); finish(); }
 
   function publish(type: 'now' | 'scheduled') {
-    if (!confirmed || !active.length || mediaProblems.length || (type === 'scheduled' && !localDate)) return;
+    if (uploading || !confirmed || !active.length || mediaProblems.length || (type === 'scheduled' && !localDate)) return;
     void run('Submitting post…', async () => {
       const current = await save();
       await request(`/api/v1/publications/${current.id}/schedule`, {
@@ -245,7 +319,7 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
       <button type="button" className="sq-btn" aria-label="Close" onClick={finish}><X size={17} /></button>
     </header>
     <div className="cp-body">
-      <div className="cp-left">
+      <div className={dropping ? 'cp-left cp-dropping' : 'cp-left'} onDragEnter={dragEnter} onDragOver={dragOver} onDragLeave={dragLeave} onDrop={drop}>
         {!readonly && <div className="cp-group"><span className="cp-label">Post to</span>
           <div className="cp-accounts">
             {available.map(account => {
@@ -270,22 +344,23 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
           </div>
           <textarea value={text} readOnly={readonly} disabled={!!activity} maxLength={20000} rows={6} aria-label={editing ? `Text for ${focus.label}` : 'Post text'}
             placeholder={editing ? 'Uses the shared text until you change it' : 'What are you sharing?'}
-            onChange={event => editing ? update(focus.id, { body: event.target.value === body ? undefined : event.target.value }) : setBody(event.target.value)} />
+            onPaste={paste} onChange={event => editing ? update(focus.id, { body: event.target.value === body ? undefined : event.target.value }) : setBody(event.target.value)} />
           {editing && destinations[focus.id]?.body !== undefined && <button type="button" className="cp-reset" onClick={() => update(focus.id, { body: undefined })}>Use shared text for {networkName(focus.provider)}</button>}
           <div className="cp-attachments">
-            {media.map((item, index) => <div key={item.id} className="cp-thumb" style={{ background: thumbs[index % 4] }}>
-              {item.mimeType.startsWith('image/') ? <img src={mediaPath(item.id)} alt={item.filename} /> : <span>{item.filename}</span>}
-              {!readonly && <button type="button" disabled={!!activity} aria-label={`Remove ${item.filename}`} onClick={() => setMedia(list => list.filter(entry => entry.id !== item.id))}><X size={12} /></button>}
+            {media.map((item, index) => <div key={item.id} className="cp-thumb" style={{ background: thumbs[index % 4] }} aria-busy={item.uploading ? 'true' : undefined}>
+              {item.mimeType.startsWith('image/') ? <img src={item.preview ?? mediaPath(item.id)} alt={item.filename} /> : <span>{item.filename}</span>}
+              {item.uploading && <span className="cp-uploading">Uploading…</span>}
+              {!readonly && <button type="button" disabled={!!activity} aria-label={`Remove ${item.filename}`} onClick={() => {
+                discardPreview(item);
+                setMedia(list => list.filter(entry => entry.id !== item.id));
+              }}><X size={12} /></button>}
             </div>)}
             {!readonly && media.length < maximumDraftAttachments && <label className="cp-thumb add">+ Media
-              <input type="file" className="sr-only" accept="image/png,image/jpeg,image/webp,video/mp4" disabled={!!activity}
+              <input type="file" multiple className="sr-only" accept="image/png,image/jpeg,image/webp,video/mp4" disabled={!!activity}
                 onChange={event => {
-                  const file = event.target.files?.[0];
+                  const files = Array.from(event.target.files ?? []);
                   event.target.value = '';
-                  if (file) void run('Uploading media…', async () => {
-                    const uploaded = await attach(workspaceId, file);
-                    setMedia(list => [...list, uploaded]);
-                  });
+                  addFiles(files);
                 }} /></label>}
           </div>
           <div className="cp-tools">
@@ -368,9 +443,9 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
       <span className="page-spacer" />
       <span className="cp-summary">{active.length ? `${active.length} ${active.length === 1 ? 'network' : 'networks'}` : 'No networks selected'}
         {when ? ` · ${when.day} · ${when.time} ${when.abbreviation}` : ''}</span>
-      {!active.length && <button type="submit" className="btn tall" disabled={!!activity}>Save draft</button>}
-      <button type="button" className="btn tall" disabled={!!activity || !canPostNow || !confirmed || !!mediaProblems.length} onClick={() => publish('now')}>{review ? 'Request review' : 'Post now'}</button>
-      <button type="button" className="btn btn-accent tall" disabled={!!activity || !canSchedule || !localDate || !confirmed || !!mediaProblems.length} onClick={() => publish('scheduled')}>
+      {!active.length && <button type="submit" className="btn tall" disabled={!!activity || uploading}>Save draft</button>}
+      <button type="button" className="btn tall" disabled={!!activity || uploading || !canPostNow || !confirmed || !!mediaProblems.length} onClick={() => publish('now')}>{review ? 'Request review' : 'Post now'}</button>
+      <button type="button" className="btn btn-accent tall" disabled={!!activity || uploading || !canSchedule || !localDate || !confirmed || !!mediaProblems.length} onClick={() => publish('scheduled')}>
         {review ? 'Request scheduled review' : 'Schedule'}</button>
     </footer>}
   </form>;
