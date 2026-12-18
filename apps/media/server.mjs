@@ -10,14 +10,15 @@ const maxInput = 26214400;
 const options = { timeout: 18000, maxBuffer: 128000, env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' } };
 let busy = false;
 
-function output(response, status) {
-  response.writeHead(status, { 'cache-control': 'no-store', 'connection': 'close' }).end();
+function output(response, status, headers = {}) {
+  response.writeHead(status, { 'cache-control': 'no-store', 'connection': 'close', ...headers }).end();
 }
 
-const server = createServer(async (request, response) => {
+export const server = createServer(async (request, response) => {
   if (request.method === 'GET' && request.url === '/health') return output(response, 204);
   const bluesky = request.url === '/jpeg-bluesky-v1';
-  if (request.method !== 'POST' || (!bluesky && request.url !== '/jpeg-x-v1')) return output(response, 404);
+  if (request.method !== 'POST') return output(response, 404);
+  if (!bluesky && request.url !== '/jpeg-x-v1') return output(response, 404, { 'x-postset-media-error': 'route-not-found' });
   const maxOutput = bluesky ? 2_000_000 : 5_000_000;
   if (busy) return output(response, 503);
   const size = Number(request.headers['content-length'] || 0);
@@ -66,4 +67,4 @@ const server = createServer(async (request, response) => {
 });
 server.requestTimeout = 25000;
 server.headersTimeout = 10000;
-server.listen(8080, '0.0.0.0');
+if (import.meta.main) server.listen(8080, '0.0.0.0');

@@ -1,4 +1,5 @@
 import { and, eq } from 'drizzle-orm';
+import jpeg from 'jpeg-js';
 import { detectMediaType, objectKey } from '../application/media.ts';
 import { maximumMediaBytes } from '../contracts/media.ts';
 import { attachmentFormats } from '../contracts/publishing-formats.ts';
@@ -39,13 +40,42 @@ function mediaSource(storage: Storage, key: string, info: MediaInfo): MediaSourc
   };
 }
 
+function hasJpegScan(bytes: Uint8Array) {
+  for (let offset = 2; offset + 3 < bytes.length;) {
+    if (bytes[offset++] !== 0xff) return false;
+    while (bytes[offset] === 0xff) offset++;
+    const marker = bytes[offset++];
+    if (marker === 0xd9 || offset + 1 >= bytes.length) return false;
+    const length = (bytes[offset] << 8) | bytes[offset + 1];
+    if (length < 2 || offset + length > bytes.length) return false;
+    if (marker === 0xda) return true;
+    offset += length;
+  }
+  return false;
+}
+
+function isDecodableJpeg(bytes: Uint8Array) {
+  // The decoder can return blank pixels for a frame with no scan.
+  if (!hasJpegScan(bytes)) return false;
+  try {
+    const { width, height } = jpeg.decode(bytes, {
+      useTArray: true, formatAsRGBA: false, tolerantDecoding: false,
+      maxResolutionInMP: 2048 ** 2 / 1_000_000, maxMemoryUsageInMB: 64,
+    });
+    return width > 0 && height > 0;
+  } catch {
+    return false;
+  }
+}
+
 export class MediaRejected extends Error {}
 
 export async function mediaForDestination(db: Database, storage: Storage, provider: string, assets: Asset[], engine?: MediaEngine) {
   const sources: MediaSource[] = [];
+  const bluesky = provider === 'bluesky';
+  let fallbackAvailable = bluesky;
   for (const asset of assets) {
     const source = mediaSource(storage, objectKey(asset), asset);
-    const bluesky = provider === 'bluesky';
     const transform = bluesky ? 'jpeg-bluesky-v1' : 'jpeg-x-v1';
     const output = bluesky ? blueskyImage : normalized;
     if (!engine || (!bluesky && (provider !== 'x' || !needsVariant(asset)))) {
@@ -61,13 +91,23 @@ export async function mediaForDestination(db: Database, storage: Storage, provid
       continue;
     }
     await db.insert(mediaVariants).values({ assetId: asset.id, specification: transform, key, mimeType: output.mimeType }).onConflictDoNothing();
-    const result = await engine.fetch(new Request('http://media-engine:8080/' + transform, {
-      method: 'POST', headers: { 'content-type': asset.mimeType }, body: await source.read(), signal: AbortSignal.timeout(bluesky ? 16000 : 42000),
-    }));
+    const bytes = await source.read();
+    const signal = AbortSignal.timeout(bluesky ? 16000 : 42000);
+    const request = (specification: string) => new Request('http://media-engine:8080/' + specification, {
+      method: 'POST', headers: { 'content-type': asset.mimeType }, body: bytes, signal,
+    });
+    let result = await engine.fetch(request(transform));
+    if (fallbackAvailable && result.status === 404 && result.headers.get('x-postset-media-error') === 'route-not-found') {
+      // The budget applies to the whole publication attempt, including posts with multiple images.
+      fallbackAvailable = false;
+      await result.body?.cancel();
+      result = await engine.fetch(request('jpeg-x-v1'));
+    }
     if (result.status === 422) throw new MediaRejected('The image could not be normalized for this destination.');
     if (!result.ok || result.headers.get('content-type') !== output.mimeType) throw new Error('Media engine unavailable');
     const data = new Uint8Array(await result.arrayBuffer());
-    if (!data.byteLength || data.byteLength > output.size || detectMediaType(data) !== output.mimeType) {
+    if (!data.byteLength || data.byteLength > output.size || detectMediaType(data) !== output.mimeType ||
+        (bluesky && !isDecodableJpeg(data))) {
       throw new MediaRejected('The media engine produced an invalid image.');
     }
     await storage.put(variantObjectKey(asset, key), data, output.mimeType);

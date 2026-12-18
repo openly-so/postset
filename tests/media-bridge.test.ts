@@ -76,3 +76,102 @@ test('the Node media engine sends the Bluesky transform to the configured HTTP o
   assert.deepEqual(new Uint8Array(await response.arrayBuffer()), image);
   assert.deepEqual(requests, [{ path: '/jpeg-bluesky-v1', method: 'POST', type: 'image/jpeg', bytes: Buffer.from(image) }]);
 });
+
+test('the media HTTP server marks missing POST routes and leaves other errors unmarked', async t => {
+  const moduleUrl = new URL('../apps/media/server.mjs', import.meta.url);
+  const { server } = await import(moduleUrl.href) as { server: ReturnType<typeof createServer> };
+  server.listen(0, '127.0.0.1');
+  t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const engine = nodeMediaEngine('http://127.0.0.1:' + address.port);
+  assert.ok(engine);
+
+  const missing = await engine.fetch(normalizationRequest('/jpeg-unknown-v1'));
+  assert.equal(missing.status, 404);
+  assert.equal(missing.headers.get('x-postset-media-error'), 'route-not-found');
+  const wrongMethod = await engine.fetch(new Request('http://media-engine:8080/jpeg-bluesky-v1'));
+  assert.equal(wrongMethod.status, 404);
+  assert.equal(wrongMethod.headers.get('x-postset-media-error'), null);
+  const invalid = await engine.fetch(new Request('http://media-engine:8080/jpeg-bluesky-v1', { method: 'POST' }));
+  assert.equal(invalid.status, 400);
+  assert.equal(invalid.headers.get('x-postset-media-error'), null);
+});
+
+test('the Worker preserves the route code from the server and leaves an absent container unmarked', async () => {
+  const container = new MediaContainer({ container: {
+    running: true,
+    images: { base: 'fixture' },
+    start() { assert.fail('The fixture container is already running.'); },
+    async setInactivityTimeout() {},
+    getTcpPort() {
+      return { async fetch(request: Request) {
+        if (new URL(request.url).pathname === '/health') return new Response(null, { status: 204 });
+        return new Response(null, { status: 404, headers: { 'x-postset-media-error': 'route-not-found' } });
+      } };
+    },
+  } });
+  const marked = await container.fetch(normalizationRequest('/jpeg-bluesky-v1'));
+  assert.equal(marked.status, 404);
+  assert.equal(marked.headers.get('x-postset-media-error'), 'route-not-found');
+  assert.deepEqual([...marked.headers].filter(([name]) => name === 'x-postset-media-error'),
+    [['x-postset-media-error', 'route-not-found']]);
+
+  const absent = await new MediaContainer({}).fetch(normalizationRequest('/jpeg-bluesky-v1'));
+  assert.equal(absent.status, 404);
+  assert.equal(absent.headers.get('x-postset-media-error'), null);
+});
+
+test('the Worker marks empty 404 responses from the running container for known POST transforms', async () => {
+  const forwarded: string[] = [];
+  const container = new MediaContainer({ container: {
+    running: true,
+    images: { base: 'fixture' },
+    start() { assert.fail('The fixture container is already running.'); },
+    async setInactivityTimeout() {},
+    getTcpPort() {
+      return { async fetch(request: Request) {
+        const path = new URL(request.url).pathname;
+        if (path === '/health') return new Response(null, { status: 204 });
+        forwarded.push(path);
+        return new Response(null, { status: 404, headers: { 'cache-control': 'no-store', connection: 'close' } });
+      } };
+    },
+  } });
+  for (const path of ['/jpeg-bluesky-v1', '/jpeg-x-v1']) {
+    const response = await container.fetch(normalizationRequest(path));
+    assert.equal(response.status, 404, path);
+    assert.equal(response.headers.get('x-postset-media-error'), 'route-not-found', path);
+    assert.equal(await response.text(), '', path);
+  }
+  assert.deepEqual(forwarded, ['/jpeg-bluesky-v1', '/jpeg-x-v1']);
+});
+
+test('the Worker does not mark GET requests, health checks or unknown routes', async () => {
+  const forwarded: string[] = [];
+  const container = new MediaContainer({ container: {
+    running: true,
+    images: { base: 'fixture' },
+    start() { assert.fail('The fixture container is already running.'); },
+    async setInactivityTimeout() {},
+    getTcpPort() {
+      return { async fetch(request: Request) {
+        const path = new URL(request.url).pathname;
+        if (request.method === 'GET' && path === '/health') return new Response(null, { status: 204 });
+        forwarded.push(request.method + ' ' + path);
+        return new Response(null, { status: 404 });
+      } };
+    },
+  } });
+  const get = await container.fetch(new Request('http://media-engine:8080/jpeg-bluesky-v1'));
+  assert.equal(get.status, 404);
+  assert.equal(get.headers.get('x-postset-media-error'), null);
+  const healthPost = await container.fetch(new Request('http://media-engine:8080/health', { method: 'POST' }));
+  assert.equal(healthPost.status, 404);
+  assert.equal(healthPost.headers.get('x-postset-media-error'), null);
+  const unknown = await container.fetch(normalizationRequest('/jpeg-other-v1'));
+  assert.equal(unknown.status, 404);
+  assert.equal(unknown.headers.get('x-postset-media-error'), null);
+  assert.deepEqual(forwarded, ['GET /jpeg-bluesky-v1', 'POST /health']);
+});

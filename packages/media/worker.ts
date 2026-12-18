@@ -1,6 +1,7 @@
 import type { MediaEngine } from './normalize.ts';
 
 const allowedPaths = new Set(['/health', '/jpeg-x-v1', '/jpeg-bluesky-v1']);
+const transformPaths = new Set(['/jpeg-x-v1', '/jpeg-bluesky-v1']);
 
 interface Container {
   running: boolean;
@@ -23,7 +24,15 @@ export class MediaContainer {
     this.starting ??= this.ready(container).finally(() => { this.starting = undefined; });
     try { await this.starting; }
     catch { return new Response(null, { status: 503 }); }
-    return container.getTcpPort(8080).fetch(new Request(new URL(url.pathname, 'http://container'), request));
+    const response = await container.getTcpPort(8080).fetch(new Request(new URL(url.pathname, 'http://container'), request));
+    if (request.method === 'POST' && transformPaths.has(url.pathname) && response.status === 404
+        && !response.headers.has('x-postset-media-error')) {
+      // Older deployed servers answer unknown POST routes with an empty 404.
+      const headers = new Headers(response.headers);
+      headers.set('x-postset-media-error', 'route-not-found');
+      return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+    }
+    return response;
   }
 
   private async ready(container: Container) {

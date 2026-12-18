@@ -37,6 +37,7 @@
     "better-auth": "1.7.29",
     "drizzle-orm": "0.45.4",
     "ipaddr.js": "2.5.0",
+    "jpeg-js": "0.4.4",
     "lucide-react": "1.87.0",
     "nodemailer": "10.6.3",
     "pg-boss": "12.41.0",
