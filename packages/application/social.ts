@@ -22,11 +22,16 @@ import { entitlement } from '../billing/service.ts';
 import { capabilityFor, onlyHuman, requireScope } from './access.ts';
 import { publishingAvailability, requireConnectionManagement, requireInboxAccess, schedulingCapabilities } from './workspace-capabilities.ts';
 import { AppError, mutableWorkspace, requireWorkspaceOperation, workspaceAccess, type Access, type Human, type WorkspaceAccess } from './identity.ts';
+import { memoize } from '../database/request-cache.ts';
 
 export const canAccessAccount = (access: Access, accountId: string) => access.accountScope === null || access.accountScope.includes(accountId);
 export const supportsPublishing = (adapter: Adapter, client: Client, scopes: string[]) =>
   adapter.permitsPublish ? adapter.permitsPublish(scopes, client) : scopes.includes(adapter.publishScope);
 export type SocialAccount = typeof socialAccounts.$inferSelect;
+
+export function socialAccountById(db: Database | DatabaseTransaction, id: string) {
+  return memoize(`social-account:${id}`, async () => (await db.select().from(socialAccounts).where(eq(socialAccounts.id, id)))[0]);
+}
 export type SocialServices = { adapters: SocialAdapters; config: EnabledSocial; vault: Vault; canNormalize?: boolean };
 
 const followers = sql<number | null>`(select ${accountMetrics.followers} from ${accountMetrics} where ${accountMetrics.accountId} = ${socialAccounts.id} order by ${accountMetrics.day} desc limit 1)`;

@@ -2,18 +2,19 @@ import { notifyReconnect } from '../application/notifications.ts';
 import { and, asc, eq, inArray, isNotNull, lte, sql } from 'drizzle-orm';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
 import { posts, postTargets, publishAttempts, scheduledJobs, socialAccounts, users, workspaces } from '../database/schema.ts';
-import { credentialFor, canAccessAccount, requirePublishingFormat, type SocialServices } from '../application/social.ts';
+import { credentialFor, canAccessAccount, requirePublishingFormat, socialAccountById, type SocialServices } from '../application/social.ts';
 import { capabilityFor, needsReview, principalForJob, requireScope } from '../application/access.ts';
 import { AppError, workspaceAccess } from '../application/identity.ts';
 import { MediaRejected, mediaForDestination, type MediaEngine, type MediaSource } from '../media/normalize.ts';
 import type { Storage } from '../storage/index.ts';
 import type { PublishResult } from '../social/provider.ts';
 import { getPostMedia } from './schedule.ts';
-import { publishEvent, syncPostState } from './state.ts';
+import { publishEvents, syncPostState } from './state.ts';
 import { reconcileCredits, reserveCredits, settleCredits } from '../billing/usage.ts';
 import { providerMediaUrl } from '../media/provider-link.ts';
 import { attachmentFormatFor } from '../contracts/publishing-formats.ts';
 import { currentScheduleTiming, finalizeScheduleTiming, finishPhase, markSchedule, runPhase } from '../database/timing.ts';
+import { withRequestCache } from '../database/request-cache.ts';
 
 type Runtime = SocialServices & {
   storage: Storage; mediaEngine?: MediaEngine; hyperdrive?: boolean;
@@ -32,15 +33,14 @@ function elapsedMs(start: number) {
 }
 
 async function lockedJob(tx: DatabaseTransaction, jobId: string) {
-  const [refs] = await tx.select({ workspaceId: scheduledJobs.workspaceId, postId: postTargets.postId })
-    .from(scheduledJobs).innerJoin(postTargets, eq(scheduledJobs.targetId, postTargets.id)).where(eq(scheduledJobs.id, jobId));
-  if (!refs) return;
-  const [workspace] = await tx.select().from(workspaces).where(eq(workspaces.id, refs.workspaceId)).for('update');
-  const [post] = await tx.select().from(posts).where(eq(posts.id, refs.postId)).for('update');
-  const [job] = await tx.select().from(scheduledJobs).where(eq(scheduledJobs.id, jobId)).for('update');
-  if (!workspace || !post || !job) return;
-  const [target] = await tx.select().from(postTargets).where(eq(postTargets.id, job.targetId));
-  return target ? { workspace, post, job, target } : undefined;
+  const [row] = await tx.select({ workspace: workspaces, post: posts, job: scheduledJobs, target: postTargets })
+    .from(scheduledJobs)
+    .innerJoin(postTargets, eq(scheduledJobs.targetId, postTargets.id))
+    .innerJoin(posts, eq(postTargets.postId, posts.id))
+    .innerJoin(workspaces, eq(scheduledJobs.workspaceId, workspaces.id))
+    .where(eq(scheduledJobs.id, jobId))
+    .for('update', { of: [workspaces, posts, scheduledJobs] });
+  return row;
 }
 
 type Locked = NonNullable<Awaited<ReturnType<typeof lockedJob>>>;
@@ -121,11 +121,13 @@ async function finish(tx: DatabaseTransaction, locked: Locked, result: Result, n
     ));
     await notifyReconnect(tx, target.accountId);
   }
-  const aggregate = await syncPostState(tx, post);
-  await publishEvent(tx, post, 'post.target.changed', { targetId: target.id, accountId: target.accountId, status, failure });
+  const events: { type: string; payload: Record<string, unknown> }[] = [];
+  const aggregate = await syncPostState(tx, post, (type, payload) => events.push({ type, payload }));
+  events.push({ type: 'post.target.changed', payload: { targetId: target.id, accountId: target.accountId, status, failure } });
   if (aggregate === 'published' || aggregate === 'failed') {
-    await publishEvent(tx, post, aggregate === 'published' ? 'post.published' : 'post.failed', { status: aggregate });
+    events.push({ type: aggregate === 'published' ? 'post.published' : 'post.failed', payload: { status: aggregate } });
   }
+  await publishEvents(tx, post, events);
 }
 
 async function finishClaim(db: Database, job: Job, result: Result) {
@@ -198,21 +200,35 @@ export async function hasVideo(db: Database, jobId: string) {
  */
 export async function dispatchImmediate(
   db: Database, runtimeFor: (jobId: string) => Runtime, send: (jobId: string) => Promise<unknown>, afterClaim?: () => Promise<void>,
+  known?: { ids: string[]; createdAt: Date; hasVideo: boolean },
 ) {
   const now = new Date();
   const direct: string[] = [];
-  const queued = await dispatchPublishing(db, async (jobId, job) => {
-    try {
-      if (deliversDirectly({ createdAt: job.createdAt, hasVideo: false }, now) &&
-        deliversDirectly({ createdAt: job.createdAt, hasVideo: await hasVideo(db, jobId) }, now)) {
+  let queued = 0;
+  if (known) {
+    for (const jobId of known.ids) {
+      if (deliversDirectly({ createdAt: known.createdAt, hasVideo: known.hasVideo }, now)) {
         direct.push(jobId);
-        return;
+      } else {
+        await send(jobId);
+        queued++;
       }
-    } catch {
-      // Fall through to the queue when the media lookup fails.
     }
-    await send(jobId);
-  }, now);
+  } else {
+    const result = await dispatchPublishing(db, async (jobId, job) => {
+      try {
+        if (deliversDirectly({ createdAt: job.createdAt, hasVideo: false }, now) &&
+          deliversDirectly({ createdAt: job.createdAt, hasVideo: await hasVideo(db, jobId) }, now)) {
+          direct.push(jobId);
+          return;
+        }
+      } catch {
+        // Fall through to the queue when the media lookup fails.
+      }
+      await send(jobId);
+    }, now);
+    queued = result.sent - direct.length;
+  }
   if (afterClaim) await afterClaim().catch(() => console.error('Postset claim fanout failed'));
   await Promise.allSettled(direct.map(async jobId => {
     try {
@@ -222,7 +238,7 @@ export async function dispatchImmediate(
       await send(jobId);
     }
   }));
-  return { direct: direct.length, queued: queued.sent - direct.length };
+  return { direct: direct.length, queued };
 }
 
 export async function checkProviderPublications(db: Database, runtime: SocialServices, now = new Date()) {
@@ -266,7 +282,11 @@ export async function checkProviderPublications(db: Database, runtime: SocialSer
   }
 }
 
-export async function deliverPublication(db: Database, jobId: string, runtime: Runtime) {
+export function deliverPublication(db: Database, jobId: string, runtime: Runtime) {
+  return withRequestCache(() => deliverPublicationRun(db, jobId, runtime));
+}
+
+async function deliverPublicationRun(db: Database, jobId: string, runtime: Runtime) {
   const started = Date.now();
   const scheduleTiming = currentScheduleTiming();
   if (scheduleTiming) markSchedule(scheduleTiming, 'deliverStart');
@@ -300,7 +320,7 @@ export async function deliverPublication(db: Database, jobId: string, runtime: R
       const start = Date.now();
       const permission = await db.transaction(tx => actorCanPublish(tx, claimed));
       if (permission) return { permission, permissionMs: Date.now() - start };
-      const [account] = await db.select().from(socialAccounts).where(eq(socialAccounts.id, claimed.target.accountId));
+      const account = await socialAccountById(db, claimed.target.accountId);
       return { permission, account, permissionMs: Date.now() - start };
     }),
   ]);
@@ -418,10 +438,8 @@ export async function deliverPublication(db: Database, jobId: string, runtime: R
       await finish(tx, locked, { kind: 'failed', reason: denied }, now);
       return false;
     }
-    const [current] = await tx.select({ id: socialAccounts.id }).from(socialAccounts).where(and(
-      eq(socialAccounts.id, account.id), eq(socialAccounts.generation, account.generation), eq(socialAccounts.status, 'connected'),
-    ));
-    if (!current) {
+    const current = await socialAccountById(tx, account.id);
+    if (!current || current.generation !== account.generation || current.status !== 'connected') {
       await finish(tx, locked, { kind: 'failed', reason: 'reauthorization_required' }, now);
       return false;
     }

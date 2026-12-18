@@ -19,6 +19,7 @@ import { connectRealtime, fanoutRealtime, type RealtimeBinding } from '../../pac
 import type { MediaBinding } from '../../packages/media/worker.ts';
 import { warmMediaVariants } from '../../packages/media/normalize.ts';
 import { finalizeScheduleTiming, markSchedule, startScheduleTiming, withScheduleTiming } from '../../packages/database/timing.ts';
+import { recall, withRequestCache } from '../../packages/database/request-cache.ts';
 import { makeApp } from './app.ts';
 export { RealtimeHub } from '../../packages/realtime/worker.ts';
 export { MediaContainer } from '../../packages/media/worker.ts';
@@ -94,6 +95,7 @@ async function backgroundDatabase(config: ReturnType<typeof loadConfig>) {
 
 export default {
   async fetch(request: Request, env: WorkerEnv, context: WorkerContext) {
+    return withRequestCache(async () => {
     const path = new URL(request.url).pathname;
     if (!path.startsWith('/api/') && !path.startsWith('/.well-known/') && !path.startsWith('/webhooks/') && path !== '/oauth/token' && path !== '/mcp') {
       return env.ASSETS.fetch(request);
@@ -137,8 +139,9 @@ export default {
         const realtime = env.REALTIME;
         dispatched = (async () => {
           if (scheduleTiming) markSchedule(scheduleTiming, 'dispatchStart');
+          const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
           const dispatch = () => dispatchImmediate(db, jobId => publishingRuntime(db, vault, config, env, jobId), jobId => queue.send({ jobId }),
-            realtime && (() => fanoutRealtime(db, realtime)));
+            realtime && (() => fanoutRealtime(db, realtime)), known);
           if (scheduleTiming) await withScheduleTiming(scheduleTiming, dispatch);
           else await dispatch();
           if (realtime) await fanoutRealtime(db, realtime);
@@ -158,6 +161,7 @@ export default {
     } finally {
       if (close) context.waitUntil(Promise.allSettled([dispatched, mediaWarm]).finally(close));
     }
+    });
   },
 
   async scheduled(_event: unknown, env: WorkerEnv) {

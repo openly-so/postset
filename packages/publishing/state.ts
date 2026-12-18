@@ -18,21 +18,37 @@ export function derivedStatus(states: readonly TargetStatus[]): PostStatus {
 
 type PostScope = { id: string; workspaceId: string; organizationId: string };
 
-export async function publishEvent(tx: DatabaseTransaction, post: PostScope, type: string, payload: Record<string, unknown> = {}) {
-  await tx.insert(outboxEvents).values({
-    workspaceId: post.workspaceId, organizationId: post.organizationId, subjectId: post.id, type, payload,
-  });
-  const signal = JSON.stringify({ workspaceId: post.workspaceId, organizationId: post.organizationId,
+export type PostEvent = { type: string; payload?: Record<string, unknown> };
+
+function eventSignal(post: PostScope, type: string, payload: Record<string, unknown>) {
+  return JSON.stringify({ workspaceId: post.workspaceId, organizationId: post.organizationId,
     accountId: payload.accountId, inbox: type.startsWith('inbox.') });
-  await tx.execute(sql`select pg_notify('postset_events', ${signal})`);
-  await eventNotice(tx, post, type, payload);
 }
 
-export async function syncPostState(tx: DatabaseTransaction, post: PostScope) {
+export async function publishEvents(tx: DatabaseTransaction, post: PostScope, events: PostEvent[]) {
+  if (!events.length) return;
+  await tx.insert(outboxEvents).values(events.map(event => ({
+    workspaceId: post.workspaceId, organizationId: post.organizationId, subjectId: post.id,
+    type: event.type, payload: event.payload ?? {},
+  })));
+  const primary = events.find(event => typeof event.payload?.accountId === 'string') ?? events[0];
+  const signal = eventSignal(post, primary.type, primary.payload ?? {});
+  await tx.execute(sql`select pg_notify('postset_events', ${signal})`);
+  for (const event of events) await eventNotice(tx, post, event.type, event.payload ?? {});
+}
+
+export async function publishEvent(tx: DatabaseTransaction, post: PostScope, type: string, payload: Record<string, unknown> = {}) {
+  await publishEvents(tx, post, [{ type, payload }]);
+}
+
+export async function syncPostState(tx: DatabaseTransaction, post: PostScope, collect?: (type: string, payload: Record<string, unknown>) => void) {
   const targets = await tx.select({ status: postTargets.status }).from(postTargets).where(eq(postTargets.postId, post.id));
   const status = derivedStatus(targets.map(target => target.status));
   const [changed] = await tx.update(posts).set({ status, updatedAt: new Date() })
     .where(eq(posts.id, post.id)).returning({ id: posts.id });
-  if (changed) await publishEvent(tx, post, 'post.changed', { status });
+  if (changed) {
+    if (collect) collect('post.changed', { status });
+    else await publishEvent(tx, post, 'post.changed', { status });
+  }
   return status;
 }

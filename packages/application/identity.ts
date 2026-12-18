@@ -7,6 +7,7 @@ import * as schema from '../database/schema.ts';
 import type { inviteInput, onboardingInput, workspaceInput } from '../contracts/identity.ts';
 import { syncPostState } from '../publishing/state.ts';
 import { randomToken, tokenHash } from '../auth/secrets.ts';
+import { memoize } from '../database/request-cache.ts';
 
 export class AppError extends Error {
   constructor(public status: 400 | 401 | 403 | 404 | 409 | 429 | 503, message: string, public code = 'request_failed') {
@@ -50,13 +51,15 @@ function slug(name: string) {
 }
 
 export async function organizationFor(db: Database | DatabaseTransaction, human: Human) {
-  const [member] = await db.select({
-    organizationId: memberships.organizationId, role: memberships.role, name: organizations.name,
-    status: organizations.status,
-  }).from(memberships).innerJoin(organizations, eq(memberships.organizationId, organizations.id))
-    .where(eq(memberships.userId, human.id));
-  if (member && member.status !== 'active') throw new AppError(403, 'Organization access is suspended');
-  return member;
+  return memoize(`organization:${human.id}`, async () => {
+    const [member] = await db.select({
+      organizationId: memberships.organizationId, role: memberships.role, name: organizations.name,
+      status: organizations.status,
+    }).from(memberships).innerJoin(organizations, eq(memberships.organizationId, organizations.id))
+      .where(eq(memberships.userId, human.id));
+    if (member && member.status !== 'active') throw new AppError(403, 'Organization access is suspended');
+    return member;
+  });
 }
 
 export async function adminFor(db: Database | DatabaseTransaction, human: Human) {
@@ -87,19 +90,22 @@ async function memberWorkspaces(db: Database | DatabaseTransaction, human: Human
 }
 
 export async function listWorkspaces(db: Database | DatabaseTransaction, human: Human) {
-  const rows = await memberWorkspaces(db, human);
-  const delegation = human.delegation;
-  if (!delegation) return rows;
-  return rows.flatMap(workspace => {
-    const grant = delegation.grants.find(item => item.workspaceId === workspace.id);
-    if (!grant || delegation.organizationId !== workspace.organizationId) return [];
-    const role: WorkspaceRole = workspace.role === 'viewer' || grant.role === 'viewer' ? 'viewer'
-      : workspace.role === 'editor' || grant.role === 'editor' ? 'editor' : 'supervisor';
-    const accountScope = workspace.accountScope === null ? grant.accountScope
-      : workspace.accountScope.filter(id => grant.accountScope === null || grant.accountScope.includes(id));
-    const canSelfApprove = role === 'editor' && (workspace.role !== 'editor' || workspace.canSelfApprove) &&
-      (grant.role !== 'editor' || grant.canSelfApprove);
-    return [{ ...workspace, role, accountScope, canSelfApprove }];
+  const key = `workspaces:${human.id}:${human.delegation?.id ?? ''}:${human.delegation?.familyId ?? ''}:${human.delegation?.organizationId ?? ''}`;
+  return memoize(key, async () => {
+    const rows = await memberWorkspaces(db, human);
+    const delegation = human.delegation;
+    if (!delegation) return rows;
+    return rows.flatMap(workspace => {
+      const grant = delegation.grants.find(item => item.workspaceId === workspace.id);
+      if (!grant || delegation.organizationId !== workspace.organizationId) return [];
+      const role: WorkspaceRole = workspace.role === 'viewer' || grant.role === 'viewer' ? 'viewer'
+        : workspace.role === 'editor' || grant.role === 'editor' ? 'editor' : 'supervisor';
+      const accountScope = workspace.accountScope === null ? grant.accountScope
+        : workspace.accountScope.filter(id => grant.accountScope === null || grant.accountScope.includes(id));
+      const canSelfApprove = role === 'editor' && (workspace.role !== 'editor' || workspace.canSelfApprove) &&
+        (grant.role !== 'editor' || grant.canSelfApprove);
+      return [{ ...workspace, role, accountScope, canSelfApprove }];
+    });
   });
 }
 
