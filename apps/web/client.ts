@@ -38,4 +38,4 @@ export async function request<T>(path: string, body?: unknown): Promise<T> {
   return result as T;
 }
 
-export type PublicConfig = { mode: 'cloud' | 'self-hosted'; emailVerification: boolean; google: boolean; legal: { terms: string; privacy: string } | null; rewrite: boolean; webhookDelivery: boolean; pushKey?: string | null };
+export type PublicConfig = { mode: 'cloud' | 'self-hosted'; emailVerification: boolean; google: boolean; legal: { terms: string; privacy: string } | null; gtm?: string | null; rewrite: boolean; webhookDelivery: boolean; pushKey?: string | null };

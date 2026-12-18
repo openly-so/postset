@@ -1,4 +1,5 @@
 import { setPushKey } from './push.ts';
+import { loadGtm } from './gtm.ts';
 import '@fontsource-variable/manrope';
 import './style.css';
 import './app.css';
@@ -38,7 +39,7 @@ function App() {
         throw reason;
       }),
     ]).then(([settings, human]) => {
-      if (current) { setPushKey(settings.pushKey ?? null); setConfig(settings); setIdentity(human); setError(''); }
+      if (current) { if (settings.gtm) loadGtm(settings.gtm); setPushKey(settings.pushKey ?? null); setConfig(settings); setIdentity(human); setError(''); }
     }).catch(reason => { if (current) setError(reason.message); });
     return () => { current = false; };
   }, [revision]);

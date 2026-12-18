@@ -39,3 +39,12 @@ test('ciphertext authenticates its context and deployment key', async () => {
   await assert.rejects(other.open(data, 'connection:abcdef'));
   assert.notEqual(await vault.seal('stored secret', 'connection:abcdef'), data);
 });
+
+test('Google Tag Manager is optional and strictly validated', () => {
+  assert.equal(loadConfig(base, 'node').gtm, undefined);
+  assert.equal(loadConfig({ ...base, POSTSET_GTM_ID: '' }, 'node').gtm, undefined);
+  assert.equal(loadConfig({ ...base, POSTSET_GTM_ID: 'GTM-ABC1234' }, 'node').gtm, 'GTM-ABC1234');
+  for (const value of ['GTM-abc', 'UA-123', 'GTM-AB"><script>']) {
+    assert.throws(() => loadConfig({ ...base, POSTSET_GTM_ID: value }, 'node'), /Invalid POSTSET_GTM_ID/);
+  }
+});
