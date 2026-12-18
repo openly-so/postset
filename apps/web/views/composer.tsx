@@ -218,8 +218,8 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
   /** Shows each file right away and uploads them in parallel while the rest of the composer stays usable. */
   function addFiles(files: File[]) {
     if (readonly || !files.length) return;
-    const { accepted, rejected } = acceptedFiles(files, maximumDraftAttachments - media.length);
-    setError(rejected.length ? rejectedFileMessage : '');
+    const { accepted, invalid, overflow } = acceptedFiles(files, maximumDraftAttachments - media.length);
+    setError(invalid.length ? rejectedFileMessage : overflow.length ? attachmentLimitMessage : '');
     const items = accepted.map<Item>(file => {
       const preview = URL.createObjectURL(file);
       previews.current.add(preview);
@@ -239,6 +239,7 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
     });
   }
 
+  const attachmentLimitMessage = `You can attach up to ${maximumDraftAttachments} files.`;
   const canDrop = !readonly && !activity && media.length < maximumDraftAttachments;
   const carriesFiles = (event: DragEvent) => event.dataTransfer.types.includes('Files');
   function dragEnter(event: DragEvent) {
@@ -247,7 +248,9 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
     setDropping(true);
   }
   function dragOver(event: DragEvent) {
-    if (canDrop && carriesFiles(event)) event.preventDefault();
+    if (!carriesFiles(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = canDrop ? 'copy' : 'none';
   }
   function dragLeave(event: DragEvent) {
     if (!carriesFiles(event)) return;
@@ -255,10 +258,12 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
     if (!dragDepth.current) setDropping(false);
   }
   function drop(event: DragEvent) {
-    if (!canDrop || !carriesFiles(event)) return;
+    if (!carriesFiles(event)) return;
     event.preventDefault();
     dragDepth.current = 0;
     setDropping(false);
+    if (readonly || activity) return;
+    if (media.length >= maximumDraftAttachments) { setError(attachmentLimitMessage); return; }
     addFiles(Array.from(event.dataTransfer.files));
   }
   function paste(event: ClipboardEvent) {
@@ -269,6 +274,7 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
   }
 
   function finish() {
+    if (uploading) { setError('Wait for the uploads to finish.'); return; }
     if (readonly || (!persisted && !body.trim() && !media.some(item => !item.uploading))) { close?.(); return; }
     void run('Saving draft…', async () => { await save(); onSave(); });
   }
