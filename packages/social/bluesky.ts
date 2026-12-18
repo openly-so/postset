@@ -10,6 +10,7 @@ import { blueskyChat, blueskyChatScopes } from './bluesky-chat.ts';
 import { blueskyImageScope, type BlueskyConfig } from './bluesky-config.ts';
 import { attachmentFormats, attachmentIssue } from '../contracts/publishing-formats.ts';
 import { ProviderError, rejected, type Adapter, type PublishResult } from './provider.ts';
+import { runPhase } from '../database/timing.ts';
 
 const scope = 'repo:app.bsky.feed.post?action=create';
 const publishingScopes = ['atproto', scope];
@@ -60,10 +61,10 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
     return new NodeOAuthClient({
       clientMetadata: blueskyMetadata(config), keyset: [key], fetch: send,
       handleResolver: 'https://public.api.bsky.app',
-      requestLock: (name, action) => db.transaction(async tx => {
+      requestLock: (name, action) => runPhase('bluesky restore lock', () => db.transaction(async tx => {
         await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${flowId + name}, 0))`);
         return action();
-      }),
+      })),
       stateStore: {
         async get(key) {
           const digest = await tokenHash(key);

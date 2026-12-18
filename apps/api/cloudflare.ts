@@ -18,6 +18,7 @@ import { s3Storage } from '../../packages/storage/index.ts';
 import { connectRealtime, fanoutRealtime, type RealtimeBinding } from '../../packages/realtime/worker.ts';
 import type { MediaBinding } from '../../packages/media/worker.ts';
 import { warmMediaVariants } from '../../packages/media/normalize.ts';
+import { finalizeScheduleTiming, markSchedule, startScheduleTiming, withScheduleTiming } from '../../packages/database/timing.ts';
 import { makeApp } from './app.ts';
 export { RealtimeHub } from '../../packages/realtime/worker.ts';
 export { MediaContainer } from '../../packages/media/worker.ts';
@@ -97,6 +98,8 @@ export default {
     if (!path.startsWith('/api/') && !path.startsWith('/.well-known/') && !path.startsWith('/webhooks/') && path !== '/oauth/token' && path !== '/mcp') {
       return env.ASSETS.fetch(request);
     }
+    const schedulePublication = request.method === 'POST' ? /^\/api\/v1\/publications\/([^/]+)\/schedule$/.exec(path)?.[1] : undefined;
+    const scheduleTiming = schedulePublication ? startScheduleTiming(schedulePublication, 'requestStart') : undefined;
     let close: (() => Promise<void>) | undefined;
     let dispatched: Promise<unknown> | undefined;
     let mediaWarm: Promise<unknown> | undefined;
@@ -114,7 +117,7 @@ export default {
       step = 'API';
       const egress = env.WEBHOOK_EGRESS && boundEgress(env.WEBHOOK_EGRESS, env.POSTSET_EGRESS_SECRET);
       const storage = config.storage && s3Storage(config.storage);
-      const response = await makeApp(connection.db, config, vault, storage, adapters, egress, !!env.MEDIA_ENGINE, assetId => {
+      const app = makeApp(connection.db, config, vault, storage, adapters, egress, !!env.MEDIA_ENGINE, assetId => {
         if (!storage || !env.MEDIA_ENGINE) return;
         try {
           const shard = parseInt(assetId[0], 16) % 3 || 0;
@@ -125,16 +128,24 @@ export default {
         } catch (error) {
           console.error('Postset media warm failed', { code: causeCode(error) });
         }
-      }).fetch(request);
+      });
+      const response = await (scheduleTiming ? withScheduleTiming(scheduleTiming, () => app.fetch(request)) : app.fetch(request));
+      if (scheduleTiming) markSchedule(scheduleTiming, 'fetchReturned');
       if (env.PUBLISH_QUEUE && shouldDispatchNow(request.method, path, response.status)) {
         const queue = env.PUBLISH_QUEUE;
         const db = connection.db;
         const realtime = env.REALTIME;
         dispatched = (async () => {
-          await dispatchImmediate(db, jobId => publishingRuntime(db, vault, config, env, jobId), jobId => queue.send({ jobId }),
+          if (scheduleTiming) markSchedule(scheduleTiming, 'dispatchStart');
+          const dispatch = () => dispatchImmediate(db, jobId => publishingRuntime(db, vault, config, env, jobId), jobId => queue.send({ jobId }),
             realtime && (() => fanoutRealtime(db, realtime)));
+          if (scheduleTiming) await withScheduleTiming(scheduleTiming, dispatch);
+          else await dispatch();
           if (realtime) await fanoutRealtime(db, realtime);
-        })().catch(error => console.error('Postset immediate dispatch failed', { code: causeCode(error) }));
+        })().catch(error => console.error('Postset immediate dispatch failed', { code: causeCode(error) }))
+          .finally(() => { if (scheduleTiming) finalizeScheduleTiming(scheduleTiming); });
+      } else if (scheduleTiming) {
+        finalizeScheduleTiming(scheduleTiming);
       }
       return response;
     } catch (error) {

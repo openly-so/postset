@@ -13,6 +13,7 @@ import { publishEvent, syncPostState } from './state.ts';
 import { reconcileCredits, reserveCredits, settleCredits } from '../billing/usage.ts';
 import { providerMediaUrl } from '../media/provider-link.ts';
 import { attachmentFormatFor } from '../contracts/publishing-formats.ts';
+import { currentScheduleTiming, finalizeScheduleTiming, finishPhase, markSchedule, runPhase } from '../database/timing.ts';
 
 type Runtime = SocialServices & {
   storage: Storage; mediaEngine?: MediaEngine; hyperdrive?: boolean;
@@ -26,85 +27,8 @@ const dispatchWindow = 90000;
 const maximumRetries = 5;
 const pendingAtProvider = ['provider_processing', 'provider_inbox_delivered'];
 
-type TimingStep = { name: string; ms: number };
-
 function elapsedMs(start: number) {
   return Math.round((performance.now() - start) * 10) / 10;
-}
-
-function statementName(query: unknown) {
-  try {
-    const compiled = (query as { toSQL?: () => { sql?: string } | string }).toSQL?.();
-    const text = typeof compiled === 'string' ? compiled : compiled?.sql;
-    if (!text) return '';
-    const normalized = text.replace(/\s+/g, ' ').trim();
-    const operation = /^(select|insert|update|delete)\b/i.exec(normalized)?.[1]?.toLowerCase();
-    if (!operation) return normalized.split(' ').slice(0, 2).join(' ').slice(0, 40);
-    if (operation === 'insert') {
-      const table = /\binto\s+"?([a-z0-9_]+)"?/i.exec(normalized)?.[1];
-      return table ? `insert ${table}` : 'insert';
-    }
-    if (operation === 'update') {
-      const table = /\bupdate\s+"?([a-z0-9_]+)"?/i.exec(normalized)?.[1];
-      return table ? `update ${table}` : 'update';
-    }
-    if (operation === 'delete') {
-      const table = /\bfrom\s+"?([a-z0-9_]+)"?/i.exec(normalized)?.[1];
-      return table ? `delete ${table}` : 'delete';
-    }
-    const table = /\bfrom\s+"?([a-z0-9_]+)"?/i.exec(normalized)?.[1];
-    if (table) return `select ${table}`;
-    const fn = /^select\s+([a-z0-9_]+)\s*\(/i.exec(normalized)?.[1];
-    return fn ? `select ${fn}` : 'select';
-  } catch {
-    return '';
-  }
-}
-
-function timedQuery(query: unknown, start: number, fallback: string, record: (name: string, ms: number) => void): unknown {
-  if (!query || (typeof query !== 'object' && typeof query !== 'function') ||
-      typeof (query as { then?: unknown }).then !== 'function') return query;
-  return new Proxy(query as object, {
-    get(target, property) {
-      if (property === 'then') {
-        return (onFulfilled?: (value: unknown) => unknown, onRejected?: (reason: unknown) => unknown) => {
-          const name = statementName(target) || fallback || 'query';
-          return (target as PromiseLike<unknown>).then(
-            value => { record(name, elapsedMs(start)); return onFulfilled ? onFulfilled(value) : value; },
-            error => { record(name, elapsedMs(start)); if (onRejected) return onRejected(error); throw error; },
-          );
-        };
-      }
-      const value = Reflect.get(target, property, target);
-      if (typeof value !== 'function') return value;
-      return (...args: unknown[]) => timedQuery(value.apply(target, args), start, fallback, record);
-    },
-  });
-}
-
-function instrumentTransaction(tx: DatabaseTransaction, steps: TimingStep[]): DatabaseTransaction {
-  const record = (name: string, ms: number) => { steps.push({ name, ms }); };
-  return new Proxy(tx, {
-    get(target, property) {
-      const value = Reflect.get(target, property, target);
-      if (typeof value !== 'function') return value;
-      return (...args: unknown[]) => {
-        const start = performance.now();
-        const result = value.apply(target, args);
-        return timedQuery(result, start, typeof property === 'string' ? property : 'query', record);
-      };
-    },
-  }) as DatabaseTransaction;
-}
-
-async function timedTransaction<T>(db: Database, phase: 'claim' | 'finish' | 'reserve',
-  run: (tx: DatabaseTransaction) => Promise<T>) {
-  const steps: TimingStep[] = [];
-  try {
-    return await db.transaction(tx => run(instrumentTransaction(tx, steps)));
-  } finally {
-    console.log('Postset db timing', { phase, steps });
-  }
 }
 
 async function lockedJob(tx: DatabaseTransaction, jobId: string) {
@@ -147,7 +71,7 @@ async function actorCanPublish(tx: DatabaseTransaction, locked: Locked) {
 }
 
 async function claim(db: Database, jobId: string, now: Date) {
-  return timedTransaction(db, 'claim', async tx => {
+  return db.transaction(async tx => {
     const locked = await lockedJob(tx, jobId);
     if (!locked || locked.job.status !== 'pending' || locked.job.dueAt > now ||
       !['scheduled', 'retrying'].includes(locked.target.status)) return;
@@ -205,7 +129,7 @@ async function finish(tx: DatabaseTransaction, locked: Locked, result: Result, n
 }
 
 async function finishClaim(db: Database, job: Job, result: Result) {
-  await timedTransaction(db, 'finish', async tx => {
+  await runPhase('finish', () => db.transaction(async tx => {
     const locked = await lockedJob(tx, job.id);
     if (!locked) return;
     const active = locked.job.status === 'running' && locked.job.lease === job.lease;
@@ -214,7 +138,7 @@ async function finishClaim(db: Database, job: Job, result: Result) {
       locked.job.attempts === job.attempts && (result.kind === 'published' || result.kind === 'failed');
     if (!active && !recovered) return;
     await finish(tx, { ...locked, job: { ...locked.job, lease: job.lease } }, result, new Date());
-  });
+  }));
 }
 
 export async function recoverPublishing(db: Database, now = new Date()) {
@@ -344,19 +268,32 @@ export async function checkProviderPublications(db: Database, runtime: SocialSer
 
 export async function deliverPublication(db: Database, jobId: string, runtime: Runtime) {
   const started = Date.now();
-  const rttStart = performance.now();
-  await db.execute(sql`select 1`);
-  const rttMs = Math.round(elapsedMs(rttStart));
-  const claimed = await claim(db, jobId, new Date());
+  const scheduleTiming = currentScheduleTiming();
+  if (scheduleTiming) markSchedule(scheduleTiming, 'deliverStart');
+  let rttMs = 0;
+  const claimed = await runPhase('claim', async () => {
+    const rttStart = performance.now();
+    await db.execute(sql`select 1`);
+    rttMs = Math.round(elapsedMs(rttStart));
+    if (scheduleTiming) {
+      markSchedule(scheduleTiming, 'claimBegin');
+      finishPhase(scheduleTiming.phase);
+    }
+    return claim(db, jobId, new Date());
+  });
+  if (scheduleTiming) {
+    markSchedule(scheduleTiming, 'claimEnd');
+    finalizeScheduleTiming(scheduleTiming);
+  }
   if (!claimed) return;
   const claimedAt = Date.now();
   const [enabledResult, accessResult] = await Promise.all([
-    (async () => {
+    runPhase('enabled', async () => {
       const start = Date.now();
       const enabled = await runtime.publishingEnabled(claimed.post.organizationId);
       return { enabled, enabledMs: Date.now() - start };
-    })(),
-    (async (): Promise<{
+    }),
+    runPhase('permission', async (): Promise<{
       permission: 'workspace_inactive' | 'permission_revoked' | undefined;
       account?: typeof socialAccounts.$inferSelect; permissionMs: number;
     }> => {
@@ -365,7 +302,7 @@ export async function deliverPublication(db: Database, jobId: string, runtime: R
       if (permission) return { permission, permissionMs: Date.now() - start };
       const [account] = await db.select().from(socialAccounts).where(eq(socialAccounts.id, claimed.target.accountId));
       return { permission, account, permissionMs: Date.now() - start };
-    })(),
+    }),
   ]);
   const enabledMs = enabledResult.enabledMs;
   const permissionMs = accessResult.permissionMs;
@@ -472,7 +409,7 @@ export async function deliverPublication(db: Database, jobId: string, runtime: R
     return;
   }
   const reserveStart = Date.now();
-  const allowed = await timedTransaction(db, 'reserve', async tx => {
+  const allowed = await runPhase('reserve', () => db.transaction(async tx => {
     const locked = await lockedJob(tx, jobId);
     const now = new Date();
     if (!locked || locked.job.lease !== claimed.lease || !locked.job.leaseUntil || locked.job.leaseUntil <= now) return false;
@@ -499,7 +436,7 @@ export async function deliverPublication(db: Database, jobId: string, runtime: R
     await tx.update(scheduledJobs).set({ leaseUntil: new Date(Date.now() + leaseMs) }).where(eq(scheduledJobs.id, jobId));
     await tx.update(publishAttempts).set({ status: 'request_sent' }).where(eq(publishAttempts.id, claimed.lease));
     return true;
-  });
+  }));
   marks.reserveMs = Date.now() - reserveStart;
   if (!allowed) {
     await settle({ kind: 'not_sent' });
