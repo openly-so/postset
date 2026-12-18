@@ -21,3 +21,26 @@ test('a point is outside only when it is beyond an edge of the dialog', () => {
   assert.equal(outsideRect(rect, 200, 49), true);
   assert.equal(outsideRect(rect, 200, 251), true);
 });
+
+test('request memoization deduplicates within one scope and does not leak across scopes', async () => {
+  const { withRequestCache, memoize, remember, recall } = await import('../packages/database/request-cache.ts');
+  let loads = 0;
+  const load = () => { loads++; return new Promise<number>(resolve => setTimeout(() => resolve(loads), 5)); };
+  const [a, b] = await withRequestCache(async () => {
+    remember('remembered', { ok: true });
+    return Promise.all([memoize('key', load), memoize('key', load)]);
+  });
+  assert.equal(a, 1);
+  assert.equal(b, 1);
+  assert.equal(loads, 1);
+  assert.equal(await withRequestCache(() => memoize('key', load)), 2);
+  assert.deepEqual(await withRequestCache(() => recall('remembered')), undefined);
+  assert.deepEqual(await withRequestCache(async () => { remember('remembered', { ok: true }); return recall('remembered'); }), { ok: true });
+});
+
+test('rate-limit consumption rejects more than four buckets', async () => {
+  const { consumeRateLimits } = await import('../packages/database/rate-limits.ts');
+  await assert.rejects(consumeRateLimits({} as never, [
+    { key: 'a', limit: 1 }, { key: 'b', limit: 1 }, { key: 'c', limit: 1 }, { key: 'd', limit: 1 }, { key: 'e', limit: 1 },
+  ], 60), /at most 4 buckets/);
+});

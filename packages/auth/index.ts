@@ -17,15 +17,34 @@ export function makeAuth(db: Database, config: Config, vault: Vault) {
     });
   }
 
+  const baseAdapter = drizzleAdapter(db, {
+    provider: 'pg', transaction: true,
+    schema: { user: users, session: sessions, account: authAccounts, verification: verifications, rateLimit: authRateLimits, passkey: passkeys, twoFactor: twoFactors },
+  });
+  const database = (options: Parameters<typeof baseAdapter>[0]) => {
+    const adapter = baseAdapter(options);
+    return {
+      ...adapter,
+      async findOne(input: Parameters<typeof adapter.findOne>[0]) {
+        if (input.model === 'session' && input.join?.user) {
+          const token = input.where?.find((condition: { field?: string; value?: unknown }) => condition.field === 'token')?.value;
+          if (typeof token === 'string') {
+            const [row] = await db.select({ session: sessions, user: users }).from(sessions)
+              .innerJoin(users, eq(users.id, sessions.userId)).where(eq(sessions.token, token)).limit(1);
+            return row ? { ...row.session, user: row.user } : null;
+          }
+        }
+        return adapter.findOne(input);
+      },
+    };
+  };
+
   return betterAuth({
     appName: 'Postset',
     baseURL: config.appUrl,
     secret: config.authSecret,
     trustedOrigins: [config.appUrl],
-    database: drizzleAdapter(db, {
-      provider: 'pg', transaction: true,
-      schema: { user: users, session: sessions, account: authAccounts, verification: verifications, rateLimit: authRateLimits, passkey: passkeys, twoFactor: twoFactors },
-    }),
+    database,
     emailAndPassword: {
       enabled: true,
       minPasswordLength: 12,

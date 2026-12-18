@@ -22,11 +22,17 @@ import { entitlement } from '../billing/service.ts';
 import { capabilityFor, onlyHuman, requireScope } from './access.ts';
 import { publishingAvailability, requireConnectionManagement, requireInboxAccess, schedulingCapabilities } from './workspace-capabilities.ts';
 import { AppError, mutableWorkspace, requireWorkspaceOperation, workspaceAccess, type Access, type Human, type WorkspaceAccess } from './identity.ts';
+import { memoize } from '../database/request-cache.ts';
 
 export const canAccessAccount = (access: Access, accountId: string) => access.accountScope === null || access.accountScope.includes(accountId);
 export const supportsPublishing = (adapter: Adapter, client: Client, scopes: string[]) =>
   adapter.permitsPublish ? adapter.permitsPublish(scopes, client) : scopes.includes(adapter.publishScope);
 export type SocialAccount = typeof socialAccounts.$inferSelect;
+
+export function socialAccountById(db: Database | DatabaseTransaction, id: string, options?: { inTransaction?: boolean }) {
+  return memoize(`social-account:${id}`, async () => (await db.select().from(socialAccounts).where(eq(socialAccounts.id, id)))[0],
+    { db, inTransaction: options?.inTransaction });
+}
 export type SocialServices = { adapters: SocialAdapters; config: EnabledSocial; vault: Vault; canNormalize?: boolean };
 
 const followers = sql<number | null>`(select ${accountMetrics.followers} from ${accountMetrics} where ${accountMetrics.accountId} = ${socialAccounts.id} order by ${accountMetrics.day} desc limit 1)`;
@@ -458,7 +464,8 @@ export async function disconnectAccount(db: Database, human: Human, workspaceId:
 
 export type CredentialResult = { kind: 'ready'; credential: Credential } | { kind: 'wait' } | { kind: 'reauthorize' };
 
-export async function credentialFor(db: Database, account: SocialAccount, adapter: Adapter, client: Client, vault: Vault): Promise<CredentialResult> {
+export async function credentialFor(db: Database, account: SocialAccount, adapter: Adapter, client: Client, vault: Vault,
+  options?: { refresh?: boolean }): Promise<CredentialResult> {
   if (account.status !== 'connected' || !account.credentials) return { kind: 'reauthorize' };
   const context = accountContext(account.workspaceId, account.provider, account.externalId);
   const credential = credentialSchema.parse(JSON.parse(await vault.open(account.credentials, context)));
@@ -466,6 +473,7 @@ export async function credentialFor(db: Database, account: SocialAccount, adapte
     adapter.directMessages?.permits(scopes, client, 'read') || adapter.directMessages?.permits(scopes, client, 'send');
   if (!canUse(credential.scopes)) return { kind: 'reauthorize' };
   if (credential.expiresAt > Date.now() + 120000) return { kind: 'ready', credential };
+  if (options?.refresh === false) return { kind: 'wait' };
 
   const claim = crypto.randomUUID();
   const accountVersion = and(eq(socialAccounts.id, account.id), eq(socialAccounts.generation, account.generation), eq(socialAccounts.status, 'connected'));

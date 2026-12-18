@@ -6,6 +6,7 @@ import { type Interval, type Plan, plans } from '../contracts/billing.ts';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
 import { billingCustomers, billingSubscriptions, creditBuckets, creditLedger, planPrices, stripeEvents, workspaces } from '../database/schema.ts';
 import type { StripeConfig } from './config.ts';
+import { memoize } from '../database/request-cache.ts';
 import { stripeClient, type Stripe } from './stripe.ts';
 
 export const stripeEventTypes = [
@@ -39,7 +40,7 @@ export async function registerCatalog(tx: DatabaseTransaction, config: StripeCon
 
 export async function entitlement(db: Store, organizationId: string, mode: 'self-hosted' | 'cloud', meteringConfigured = false) {
   if (mode === 'self-hosted') return { publishing: true, inbox: true, workspaceLimit: null, plan: null, interval: null };
-  const subscription = await currentSubscription(db, organizationId);
+  const subscription = await subscriptionFor(db, organizationId);
   const plan = subscription ? plans[subscription.price.plan] : undefined;
   return { publishing: !!plan && meteringConfigured, inbox: plan?.inbox ?? false, workspaceLimit: plan ? plan.workspaces : 1,
     plan: subscription?.price.plan ?? null, interval: subscription?.price.interval ?? null };
@@ -52,6 +53,10 @@ async function currentSubscription(db: Store, organizationId: string) {
       gt(billingSubscriptions.endsAt, new Date())))
     .orderBy(desc(billingSubscriptions.startsAt)).limit(1);
   return record;
+}
+
+function subscriptionFor(db: Store, organizationId: string, options?: { inTransaction?: boolean }) {
+  return memoize(`subscription:${organizationId}`, () => currentSubscription(db, organizationId), { db, inTransaction: options?.inTransaction });
 }
 
 export async function billingState(db: Database, human: Human) {
@@ -117,7 +122,7 @@ function addMonth(anchor: Date, count: number) {
   return new Date(Temporal.Instant.fromEpochMilliseconds(anchor.getTime()).toZonedDateTimeISO('UTC').add({ months: count }).epochMilliseconds);
 }
 
-async function grantCredits(tx: DatabaseTransaction, organizationId: string, subscription: typeof billingSubscriptions.$inferSelect, price: Price, now: Date) {
+function creditGrant(subscription: typeof billingSubscriptions.$inferSelect, price: Price, now: Date) {
   let startsAt = subscription.startsAt;
   let expiresAt = subscription.endsAt;
   let amount: number = plans[price.plan].credits;
@@ -139,20 +144,34 @@ async function grantCredits(tx: DatabaseTransaction, organizationId: string, sub
   }
   if (startsAt > now || expiresAt <= now || expiresAt <= startsAt) return;
   const key = trial ? 'trial' : `monthly:${subscription.id}:${startsAt.toISOString()}`;
+  return { key, kind: trial ? 'trial' as const : 'standard' as const, granted: amount, available: amount, startsAt, expiresAt,
+    reason: trial ? 'trial' : 'monthly_allocation' };
+}
+
+async function grantCredits(tx: DatabaseTransaction, organizationId: string, subscription: typeof billingSubscriptions.$inferSelect, price: Price, now: Date) {
+  const grant = creditGrant(subscription, price, now);
+  if (!grant) return;
   const [bucket] = await tx.insert(creditBuckets).values({
-    organizationId, key, kind: trial ? 'trial' : 'standard', granted: amount, available: amount, startsAt, expiresAt,
+    organizationId, key: grant.key, kind: grant.kind, granted: grant.granted, available: grant.available, startsAt: grant.startsAt, expiresAt: grant.expiresAt,
   }).onConflictDoNothing().returning();
   if (bucket) await tx.insert(creditLedger).values({
-    organizationId, bucketId: bucket.id, operation: `grant:${key}`, amount, reason: trial ? 'trial' : 'monthly_allocation',
+    organizationId, bucketId: bucket.id, operation: `grant:${grant.key}`, amount: grant.granted, reason: grant.reason,
   });
 }
 
 export async function accrueMonthlyCredits(db: Database, organizationId: string) {
+  const current = await subscriptionFor(db, organizationId);
+  if (!current) return;
+  const grant = creditGrant(current.subscription, current.price, new Date());
+  if (!grant) return;
+  const [existing] = await db.select({ id: creditBuckets.id }).from(creditBuckets)
+    .where(and(eq(creditBuckets.organizationId, organizationId), eq(creditBuckets.key, grant.key))).limit(1);
+  if (existing) return;
   await db.transaction(async tx => {
     const [locked] = await tx.select().from(billingCustomers).where(eq(billingCustomers.organizationId, organizationId)).for('update');
     if (!locked) return;
-    const current = await currentSubscription(tx, organizationId);
-    if (current) await grantCredits(tx, organizationId, current.subscription, current.price, new Date());
+    const latest = await currentSubscription(tx, organizationId);
+    if (latest) await grantCredits(tx, organizationId, latest.subscription, latest.price, new Date());
   });
 }
 

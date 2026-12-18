@@ -1,13 +1,11 @@
-import { eq } from 'drizzle-orm';
-import type { Context, MiddlewareHandler } from 'hono';
+import { Context, type MiddlewareHandler } from 'hono';
 import ipaddr from 'ipaddr.js';
-import { AppError, workspaceAccess, type Human } from '../../packages/application/identity.ts';
+import { AppError, organizationFor, workspaceAccess, type Human } from '../../packages/application/identity.ts';
 import { tokenHash } from '../../packages/auth/secrets.ts';
 import type { Config } from '../../packages/config/index.ts';
 import { id } from '../../packages/contracts/identity.ts';
 import type { Database } from '../../packages/database/index.ts';
-import { consumeRateLimit } from '../../packages/database/rate-limits.ts';
-import { organizationMemberships } from '../../packages/database/schema.ts';
+import { consumeRateLimits, type RateLimitBucket } from '../../packages/database/rate-limits.ts';
 
 const message = 'Too many requests. Try again later.';
 
@@ -49,9 +47,20 @@ function reject(context: Context, retryAfter: number) {
   return context.json({ error: { code: 'rate_limited', message } }, 429, headers);
 }
 
+function hasCredentials(context: Context) {
+  return Boolean(context.req.header('authorization')) ||
+    /(?:^|;\s*)(?:__Secure-)?better-auth\.session_token=/.test(context.req.header('cookie') ?? '');
+}
+
+function defersIngress(context: Context) {
+  const path = context.req.path;
+  return hasCredentials(context) && /^\/api\/v1\//i.test(path) &&
+    !/^\/api\/v1\/(?:health|openapi\.json|maintenance\/reset|media\/[0-9a-f-]+\/agent-(?:read|write))$/i.test(path);
+}
+
 export function requestLimiter(db: Database, config: Config) {
   const limits = config.rateLimit;
-  const consume = (bucket: string, limit: number) => consumeRateLimit(db, bucket, limit, limits.window);
+  const pendingIngress = new WeakMap<Context, RateLimitBucket>();
 
   const ingress: MiddlewareHandler = async (context, next) => {
     const path = context.req.path;
@@ -60,37 +69,52 @@ export function requestLimiter(db: Database, config: Config) {
       : path.startsWith('/api/auth/') ? (isRead(context.req.method) && !path.startsWith('/api/auth/callback/') ? 'authRead' : 'auth')
       : 'ip';
     const network = await tokenHash(clientNetwork(context, config.runtime));
-    const retry = await consume(category + ':network:' + network, limits[category]);
+    const bucket = { key: category + ':network:' + network, limit: limits[category] };
+    if (defersIngress(context)) {
+      pendingIngress.set(context, bucket);
+      return next();
+    }
+    const retry = await consumeRateLimits(db, [bucket], limits.window);
     if (retry) return reject(context, retry);
     await next();
   };
 
+  async function flushIngress(context: Context) {
+    const bucket = pendingIngress.get(context);
+    if (!bucket) return;
+    pendingIngress.delete(context);
+    const retry = await consumeRateLimits(db, [bucket], limits.window);
+    return retry ? reject(context, retry) : undefined;
+  }
+
   async function principal(context: Context, subject: Human, inboxWorkspace?: string) {
+    const pending = pendingIngress.get(context);
+    pendingIngress.delete(context);
     const category = inboxWorkspace === undefined ? endpointClass(context) : 'inbox';
     const limit = limits[category];
     const actor = subject.delegation ? subject.delegation.kind + ':' + subject.delegation.id : 'user:' + subject.id;
-    let retry = await consume(category + ':' + actor, limit);
-    if (retry) return reject(context, retry);
+    const buckets: RateLimitBucket[] = [];
+    if (pending) buckets.push(pending);
+    buckets.push({ key: category + ':' + actor, limit });
 
-    const organization = subject.delegation?.organizationId ?? (await db.select({ id: organizationMemberships.organizationId })
-      .from(organizationMemberships).where(eq(organizationMemberships.userId, subject.id)))[0]?.id;
-    if (!organization) return;
-
+    let organization: string | undefined = subject.delegation?.organizationId;
+    if (!organization) {
+      try { organization = (await organizationFor(db, subject))?.organizationId; }
+      catch (error) { if (!(error instanceof AppError)) throw error; }
+    }
     const workspace = id.safeParse(inboxWorkspace || /^\/api\/v1\/workspaces\/([^/]+)/.exec(context.req.path)?.[1]);
     if (workspace.success) {
       // Only charge a workspace bucket when the principal can access it.
       const access = await workspaceAccess(db, subject, workspace.data).catch(error => {
         if (!(error instanceof AppError)) throw error;
       });
-      if (access) {
-        retry = await consume(category + ':workspace:' + access.id, limit * limits.workspaceMultiplier);
-        if (retry) return reject(context, retry);
-      }
+      if (access) buckets.push({ key: category + ':workspace:' + access.id, limit: limit * limits.workspaceMultiplier });
     }
+    if (organization) buckets.push({ key: category + ':organization:' + organization, limit: limit * limits.organizationMultiplier });
 
-    retry = await consume(category + ':organization:' + organization, limit * limits.organizationMultiplier);
+    const retry = await consumeRateLimits(db, buckets, limits.window);
     if (retry) return reject(context, retry);
   }
 
-  return { ingress, principal };
+  return { ingress, principal, flushIngress };
 }

@@ -2,19 +2,23 @@ import { notifyReconnect } from '../application/notifications.ts';
 import { and, asc, eq, inArray, isNotNull, lte, sql } from 'drizzle-orm';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
 import { posts, postTargets, publishAttempts, scheduledJobs, socialAccounts, users, workspaces } from '../database/schema.ts';
-import { credentialFor, canAccessAccount, requirePublishingFormat, type SocialServices } from '../application/social.ts';
+import { credentialFor, canAccessAccount, requirePublishingFormat, socialAccountById, type SocialServices } from '../application/social.ts';
 import { capabilityFor, needsReview, principalForJob, requireScope } from '../application/access.ts';
 import { AppError, workspaceAccess } from '../application/identity.ts';
 import { MediaRejected, mediaForDestination, type MediaEngine, type MediaSource } from '../media/normalize.ts';
 import type { Storage } from '../storage/index.ts';
 import type { PublishResult } from '../social/provider.ts';
 import { getPostMedia } from './schedule.ts';
-import { publishEvent, syncPostState } from './state.ts';
+import { publishEvents, syncPostState } from './state.ts';
 import { reconcileCredits, reserveCredits, settleCredits } from '../billing/usage.ts';
 import { providerMediaUrl } from '../media/provider-link.ts';
 import { attachmentFormatFor } from '../contracts/publishing-formats.ts';
+import { withDeliveryCache } from '../database/request-cache.ts';
 
-type Runtime = SocialServices & { storage: Storage; mediaEngine?: MediaEngine; publishingEnabled: (organizationId: string) => Promise<boolean> };
+type Runtime = SocialServices & {
+  storage: Storage; mediaEngine?: MediaEngine;
+  publishingEnabled: (organizationId: string) => Promise<boolean>;
+};
 type Job = typeof scheduledJobs.$inferSelect;
 type Result = PublishResult | { kind: 'failed'; reason: 'permission_revoked' | 'workspace_inactive' | 'publishing_disabled' | 'insufficient_credits' };
 
@@ -24,20 +28,19 @@ const maximumRetries = 5;
 const pendingAtProvider = ['provider_processing', 'provider_inbox_delivered'];
 
 async function lockedJob(tx: DatabaseTransaction, jobId: string) {
-  const [refs] = await tx.select({ workspaceId: scheduledJobs.workspaceId, postId: postTargets.postId })
-    .from(scheduledJobs).innerJoin(postTargets, eq(scheduledJobs.targetId, postTargets.id)).where(eq(scheduledJobs.id, jobId));
-  if (!refs) return;
-  const [workspace] = await tx.select().from(workspaces).where(eq(workspaces.id, refs.workspaceId)).for('update');
-  const [post] = await tx.select().from(posts).where(eq(posts.id, refs.postId)).for('update');
-  const [job] = await tx.select().from(scheduledJobs).where(eq(scheduledJobs.id, jobId)).for('update');
-  if (!workspace || !post || !job) return;
-  const [target] = await tx.select().from(postTargets).where(eq(postTargets.id, job.targetId));
-  return target ? { workspace, post, job, target } : undefined;
+  const [row] = await tx.select({ workspace: workspaces, post: posts, job: scheduledJobs, target: postTargets })
+    .from(scheduledJobs)
+    .innerJoin(postTargets, eq(scheduledJobs.targetId, postTargets.id))
+    .innerJoin(posts, eq(postTargets.postId, posts.id))
+    .innerJoin(workspaces, eq(scheduledJobs.workspaceId, workspaces.id))
+    .where(eq(scheduledJobs.id, jobId))
+    .for('update', { of: [workspaces, posts, scheduledJobs] });
+  return row;
 }
 
 type Locked = NonNullable<Awaited<ReturnType<typeof lockedJob>>>;
 
-async function actorCanPublish(tx: DatabaseTransaction, locked: Locked) {
+async function actorCanPublish(tx: DatabaseTransaction, locked: Locked, memoInTransaction = false) {
   const { post, workspace, target } = locked;
   if (workspace.status !== 'active') return 'workspace_inactive';
   const actor = post.submittedCredentialId
@@ -46,13 +49,13 @@ async function actorCanPublish(tx: DatabaseTransaction, locked: Locked) {
   if (!actor) return 'permission_revoked';
   try {
     requireScope(actor, post.immediate ? 'posts:publish' : 'posts:schedule');
-    const access = await workspaceAccess(tx, actor, workspace.id, 'compose');
+    const access = await workspaceAccess(tx, actor, workspace.id, 'compose', { inTransaction: memoInTransaction });
     if (!canAccessAccount(access, target.accountId)) return 'permission_revoked';
     if (post.reviewedBy || needsReview(access)) {
       if (!post.reviewedBy) return 'permission_revoked';
       const [reviewer] = await tx.select().from(users).where(eq(users.id, post.reviewedBy));
       if (!reviewer) return 'permission_revoked';
-      const approval = await workspaceAccess(tx, reviewer, workspace.id, 'approve');
+      const approval = await workspaceAccess(tx, reviewer, workspace.id, 'approve', { inTransaction: memoInTransaction });
       if (!canAccessAccount(approval, target.accountId)) return 'permission_revoked';
     }
     return undefined;
@@ -113,11 +116,13 @@ async function finish(tx: DatabaseTransaction, locked: Locked, result: Result, n
     ));
     await notifyReconnect(tx, target.accountId);
   }
-  const aggregate = await syncPostState(tx, post);
-  await publishEvent(tx, post, 'post.target.changed', { targetId: target.id, accountId: target.accountId, status, failure });
+  const events: { type: string; payload: Record<string, unknown> }[] = [];
+  const aggregate = await syncPostState(tx, post, (type, payload) => events.push({ type, payload }));
+  events.push({ type: 'post.target.changed', payload: { targetId: target.id, accountId: target.accountId, status, failure } });
   if (aggregate === 'published' || aggregate === 'failed') {
-    await publishEvent(tx, post, aggregate === 'published' ? 'post.published' : 'post.failed', { status: aggregate });
+    events.push({ type: aggregate === 'published' ? 'post.published' : 'post.failed', payload: { status: aggregate } });
   }
+  await publishEvents(tx, post, events);
 }
 
 async function finishClaim(db: Database, job: Job, result: Result) {
@@ -190,21 +195,35 @@ export async function hasVideo(db: Database, jobId: string) {
  */
 export async function dispatchImmediate(
   db: Database, runtimeFor: (jobId: string) => Runtime, send: (jobId: string) => Promise<unknown>, afterClaim?: () => Promise<void>,
+  known?: { ids: string[]; createdAt: Date; hasVideo: boolean },
 ) {
   const now = new Date();
   const direct: string[] = [];
-  const queued = await dispatchPublishing(db, async (jobId, job) => {
-    try {
-      if (deliversDirectly({ createdAt: job.createdAt, hasVideo: false }, now) &&
-        deliversDirectly({ createdAt: job.createdAt, hasVideo: await hasVideo(db, jobId) }, now)) {
+  let queued = 0;
+  if (known) {
+    for (const jobId of known.ids) {
+      if (deliversDirectly({ createdAt: known.createdAt, hasVideo: known.hasVideo }, now)) {
         direct.push(jobId);
-        return;
+      } else {
+        await send(jobId);
+        queued++;
       }
-    } catch {
-      // Fall through to the queue when the media lookup fails.
     }
-    await send(jobId);
-  }, now);
+  } else {
+    const result = await dispatchPublishing(db, async (jobId, job) => {
+      try {
+        if (deliversDirectly({ createdAt: job.createdAt, hasVideo: false }, now) &&
+          deliversDirectly({ createdAt: job.createdAt, hasVideo: await hasVideo(db, jobId) }, now)) {
+          direct.push(jobId);
+          return;
+        }
+      } catch {
+        // Fall through to the queue when the media lookup fails.
+      }
+      await send(jobId);
+    }, now);
+    queued = result.sent - direct.length;
+  }
   if (afterClaim) await afterClaim().catch(() => console.error('Postset claim fanout failed'));
   await Promise.allSettled(direct.map(async jobId => {
     try {
@@ -214,7 +233,7 @@ export async function dispatchImmediate(
       await send(jobId);
     }
   }));
-  return { direct: direct.length, queued: queued.sent - direct.length };
+  return { direct: direct.length, queued };
 }
 
 export async function checkProviderPublications(db: Database, runtime: SocialServices, now = new Date()) {
@@ -258,21 +277,30 @@ export async function checkProviderPublications(db: Database, runtime: SocialSer
   }
 }
 
-export async function deliverPublication(db: Database, jobId: string, runtime: Runtime) {
-  const started = Date.now();
+export function deliverPublication(db: Database, jobId: string, runtime: Runtime) {
+  return withDeliveryCache(() => deliverPublicationRun(db, jobId, runtime));
+}
+
+async function deliverPublicationRun(db: Database, jobId: string, runtime: Runtime) {
   const claimed = await claim(db, jobId, new Date());
   if (!claimed) return;
-  const claimedAt = Date.now();
-  if (!await runtime.publishingEnabled(claimed.post.organizationId)) {
+  const [enabled, access] = await Promise.all([
+    runtime.publishingEnabled(claimed.post.organizationId),
+    (async (): Promise<{ permission: 'workspace_inactive' | 'permission_revoked' | undefined; account?: typeof socialAccounts.$inferSelect }> => {
+      const permission = await db.transaction(tx => actorCanPublish(tx, claimed, true));
+      if (permission) return { permission };
+      return { permission, account: await socialAccountById(db, claimed.target.accountId) };
+    })(),
+  ]);
+  if (!enabled) {
     await finishClaim(db, claimed.job, { kind: 'failed', reason: 'publishing_disabled' });
     return;
   }
-  const permission = await db.transaction(tx => actorCanPublish(tx, claimed));
-  if (permission) {
-    await finishClaim(db, claimed.job, { kind: 'failed', reason: permission });
+  if (access.permission) {
+    await finishClaim(db, claimed.job, { kind: 'failed', reason: access.permission });
     return;
   }
-  const [account] = await db.select().from(socialAccounts).where(eq(socialAccounts.id, claimed.target.accountId));
+  const account = access.account;
   const adapter = account && runtime.adapters[account.provider];
   const client = account && runtime.config.social[account.provider];
   if (!account || !client || !adapter || account.generation !== claimed.target.accountGeneration) {
@@ -280,35 +308,25 @@ export async function deliverPublication(db: Database, jobId: string, runtime: R
     await finishClaim(db, claimed.job, { kind: 'failed', reason: 'reauthorization_required' });
     return;
   }
-  const marks: { credentialMs?: number; mediaMs?: number; providerMs?: number } = {};
-  const settle = async (result: Result | { kind: 'not_sent' }) => {
-    if (result.kind !== 'not_sent') await finishClaim(db, claimed.job, result);
-    console.log('Postset publish timing', {
-      provider: account.provider, claimMs: claimedAt - started, credentialMs: marks.credentialMs ?? 0, mediaMs: marks.mediaMs ?? 0,
-      providerMs: marks.providerMs ?? 0, totalMs: Date.now() - started, result: result.kind,
-    });
-  };
   if (['google_business', 'tiktok'].includes(account.provider) && claimed.post.submittedCredentialId) {
-    await settle({ kind: 'failed', reason: 'permission_revoked' });
+    await finishClaim(db, claimed.job, { kind: 'failed', reason: 'permission_revoked' });
     return;
   }
   const policy = runtime.config.policy;
   const cost = policy?.costs[account.provider]?.publish;
   if (runtime.config.mode === 'cloud' && cost === undefined) {
-    await settle({ kind: 'failed', reason: 'publishing_disabled' });
+    await finishClaim(db, claimed.job, { kind: 'failed', reason: 'publishing_disabled' });
     return;
   }
-  const credentialStart = Date.now();
   const token = await credentialFor(db, account, adapter, client, runtime.vault);
-  marks.credentialMs = Date.now() - credentialStart;
   if (token.kind !== 'ready') {
-    await settle(token.kind === 'wait'
+    await finishClaim(db, claimed.job, token.kind === 'wait'
       ? { kind: 'retry', reason: 'provider_unavailable' } : { kind: 'failed', reason: 'reauthorization_required' });
     return;
   }
   const media = claimed.target.includeMedia ? await getPostMedia(db, claimed.post.id) : [];
   if (media.some(asset => asset.status !== 'ready')) {
-    await settle({ kind: 'failed', reason: 'media_unavailable' });
+    await finishClaim(db, claimed.job, { kind: 'failed', reason: 'media_unavailable' });
     return;
   }
   const youtube = claimed.target.youtube ?? undefined;
@@ -319,54 +337,50 @@ export async function deliverPublication(db: Database, jobId: string, runtime: R
   });
   if (!format.allowed) {
     const reason = format.code === 'provider_permission_required' ? 'reauthorization_required' : 'media_unavailable';
-    await settle({ kind: 'failed', reason });
+    await finishClaim(db, claimed.job, { kind: 'failed', reason });
     return;
   }
   if (attachmentFormat && adapter.validate(claimed.target.body, media, token.credential.scopes, youtube, tiktok, client)) {
-    await settle({ kind: 'failed', reason: 'media_unavailable' });
+    await finishClaim(db, claimed.job, { kind: 'failed', reason: 'media_unavailable' });
     return;
   }
   let sources: MediaSource[];
-  const mediaStart = Date.now();
   try {
     sources = await mediaForDestination(db, runtime.storage, account.provider, media, runtime.mediaEngine);
-    marks.mediaMs = Date.now() - mediaStart;
     if (adapter.providerDownloads) {
       for (const [index, source] of sources.entries()) source.publicUrl = await providerMediaUrl(
         runtime.config.appUrl, runtime.vault, claimed.target.id, media[index].id, claimed.lease, account.provider === 'tiktok',
       );
     }
   } catch (error) {
-    marks.mediaMs = Date.now() - mediaStart;
-    await settle({ kind: error instanceof MediaRejected ? 'failed' : 'retry', reason: 'media_unavailable' });
+    await finishClaim(db, claimed.job, { kind: error instanceof MediaRejected ? 'failed' : 'retry', reason: 'media_unavailable' });
     return;
   }
   if ((youtube && youtube.visibility !== 'private' && !client.allowPublicVideo) ||
       adapter.validate(claimed.target.body, sources, token.credential.scopes, youtube, tiktok, client)) {
-    await settle({ kind: 'failed', reason: 'media_unavailable' });
+    await finishClaim(db, claimed.job, { kind: 'failed', reason: 'media_unavailable' });
     return;
   }
   const prepared = await adapter.prepare({
     externalId: account.externalId, credential: token.credential, body: claimed.target.body,
     media: sources, youtube, tiktok, client, providerMediaId: claimed.job.providerMediaId ?? undefined,
+    accountId: account.id, accountGeneration: account.generation, attempt: claimed.job.attempts,
   });
   if (!('request' in prepared)) {
-    await settle(prepared);
+    await finishClaim(db, claimed.job, prepared);
     return;
   }
   const allowed = await db.transaction(async tx => {
     const locked = await lockedJob(tx, jobId);
     const now = new Date();
     if (!locked || locked.job.lease !== claimed.lease || !locked.job.leaseUntil || locked.job.leaseUntil <= now) return false;
-    const denied = await actorCanPublish(tx, locked);
+    const denied = await actorCanPublish(tx, locked, true);
     if (denied) {
       await finish(tx, locked, { kind: 'failed', reason: denied }, now);
       return false;
     }
-    const [current] = await tx.select({ id: socialAccounts.id }).from(socialAccounts).where(and(
-      eq(socialAccounts.id, account.id), eq(socialAccounts.generation, account.generation), eq(socialAccounts.status, 'connected'),
-    ));
-    if (!current) {
+    const current = await socialAccountById(tx, account.id, { inTransaction: true });
+    if (!current || current.generation !== account.generation || current.status !== 'connected') {
       await finish(tx, locked, { kind: 'failed', reason: 'reauthorization_required' }, now);
       return false;
     }
@@ -382,12 +396,7 @@ export async function deliverPublication(db: Database, jobId: string, runtime: R
     await tx.update(publishAttempts).set({ status: 'request_sent' }).where(eq(publishAttempts.id, claimed.lease));
     return true;
   });
-  if (!allowed) {
-    await settle({ kind: 'not_sent' });
-    return;
-  }
-  const requestStart = Date.now();
+  if (!allowed) return;
   const result = await prepared.request();
-  marks.providerMs = Date.now() - requestStart;
-  await settle(result);
+  await finishClaim(db, claimed.job, result);
 }

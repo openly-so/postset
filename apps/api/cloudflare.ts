@@ -2,21 +2,25 @@ import { pruneIdempotencyRequests } from '../../packages/application/idempotency
 import { collectMetrics } from '../../packages/publishing/metrics.ts';
 import { deliverNotificationEmails, deliverPush, pruneNotifications, queueWeeklySummaries } from '../../packages/application/notifications.ts';
 import { pruneRateLimits } from '../../packages/database/rate-limits.ts';
-import { loadConfig } from '../../packages/config/index.ts';
+import { loadConfig, type Config } from '../../packages/config/index.ts';
 import { accrueMonthlyCredits, entitlement } from '../../packages/billing/service.ts';
 import { purgeTrash } from '../../packages/application/workspace-lifecycle.ts';
-import { connect } from '../../packages/database/index.ts';
-import { createVault, validateVault } from '../../packages/auth/secrets.ts';
+import { connect, type Database } from '../../packages/database/index.ts';
+import { createVault, validateVault, type Vault } from '../../packages/auth/secrets.ts';
 import { boundEgress } from '../../packages/webhooks/worker.ts';
 import { deliverWebhook, fanoutEvents } from '../../packages/webhooks/service.ts';
 import { checkProviderPublications, deliverPublication, dispatchImmediate, dispatchPublishing } from '../../packages/publishing/worker.ts';
 import { adapters } from '../../packages/social/index.ts';
 import { blueskyProvider } from '../../packages/social/bluesky.ts';
+import { credentialFor, type SocialAccount } from '../../packages/application/social.ts';
+import type { Adapter } from '../../packages/social/provider.ts';
 import { deliverReply, expireBusinessReviews, syncInbox } from '../../packages/inbox/worker.ts';
 import { boundMail, deliverEmail } from '../../packages/email/index.ts';
-import { s3Storage } from '../../packages/storage/index.ts';
+import { s3Storage, type Storage } from '../../packages/storage/index.ts';
 import { connectRealtime, fanoutRealtime, type RealtimeBinding } from '../../packages/realtime/worker.ts';
 import type { MediaBinding } from '../../packages/media/worker.ts';
+import { mediaForDestination, warmMediaVariants, type MediaEngine } from '../../packages/media/normalize.ts';
+import { recall, withDeliveryCache, withRequestCache } from '../../packages/database/request-cache.ts';
 import { makeApp } from './app.ts';
 export { RealtimeHub } from '../../packages/realtime/worker.ts';
 export { MediaContainer } from '../../packages/media/worker.ts';
@@ -65,6 +69,26 @@ function publishingRuntime(
   };
 }
 
+type DirectPublish = { accounts: SocialAccount[]; media: Parameters<typeof mediaForDestination>[3]; jobId: string };
+
+/** Starts the Bluesky blob upload while the request's publish work is still running. */
+export async function preuploadDirectPublish(db: Database, vault: Vault, config: Config, storage: Storage,
+  engine: MediaEngine | undefined, direct: DirectPublish, injected?: Adapter) {
+  if (!config.bluesky || !config.social.bluesky) return;
+  const adapter = injected ?? blueskyProvider(db, vault, config.bluesky).adapter;
+  if (!adapter.preupload) return;
+  const client = config.social.bluesky;
+  const sources = await mediaForDestination(db, storage, 'bluesky', direct.media, engine);
+  for (const account of direct.accounts) {
+    if (account.status !== 'connected') continue;
+    // Pre-upload is opportunistic: never refresh or claim credentials from this background path.
+    const credential = await credentialFor(db, account, adapter, client, vault, { refresh: false });
+    if (credential.kind !== 'ready') continue;
+    await adapter.preupload({ accountId: account.id, accountGeneration: account.generation,
+      externalId: account.externalId, credential: credential.credential, media: sources });
+  }
+}
+
 async function backgroundDatabase(config: ReturnType<typeof loadConfig>) {
   const vault = await createVault(config.encryptionKey, config.previousEncryptionKey);
   for (let attempt = 0; ; attempt++) {
@@ -83,12 +107,15 @@ async function backgroundDatabase(config: ReturnType<typeof loadConfig>) {
 
 export default {
   async fetch(request: Request, env: WorkerEnv, context: WorkerContext) {
+    return withRequestCache(async () => {
     const path = new URL(request.url).pathname;
     if (!path.startsWith('/api/') && !path.startsWith('/.well-known/') && !path.startsWith('/webhooks/') && path !== '/oauth/token' && path !== '/mcp') {
       return env.ASSETS.fetch(request);
     }
     let close: (() => Promise<void>) | undefined;
     let dispatched: Promise<unknown> | undefined;
+    let mediaWarm: Promise<unknown> | undefined;
+    let preupload: Promise<unknown> | undefined;
     let step = 'configuration';
     try {
       const config = loadConfig(env, 'worker');
@@ -102,14 +129,45 @@ export default {
       if (path === '/api/realtime') return await connectRealtime(request, connection.db, config, vault, env.REALTIME);
       step = 'API';
       const egress = env.WEBHOOK_EGRESS && boundEgress(env.WEBHOOK_EGRESS, env.POSTSET_EGRESS_SECRET);
-      const response = await makeApp(connection.db, config, vault, config.storage && s3Storage(config.storage), adapters, egress, !!env.MEDIA_ENGINE).fetch(request);
+      const storage = config.storage && s3Storage(config.storage);
+      const app = makeApp(connection.db, config, vault, storage, adapters, egress, !!env.MEDIA_ENGINE, assetId => {
+        if (!storage || !env.MEDIA_ENGINE) return;
+        try {
+          const shard = parseInt(assetId[0], 16) % 3 || 0;
+          const engine = env.MEDIA_ENGINE.getByName('media-' + shard);
+          mediaWarm = warmMediaVariants(connection.db, storage, engine, assetId)
+            .catch(error => console.error('Postset media warm failed', { code: causeCode(error) }));
+          context.waitUntil(mediaWarm);
+        } catch (error) {
+          console.error('Postset media warm failed', { code: causeCode(error) });
+        }
+      });
+      const response = await app.fetch(request);
+      const direct = await recall<DirectPublish>('direct-publish');
+      if (direct && storage && env.MEDIA_ENGINE) {
+        try {
+          const shard = parseInt(direct.jobId[0], 16) % 3 || 0;
+          const engine = env.MEDIA_ENGINE.getByName('media-' + shard);
+          preupload = withDeliveryCache(async () => {
+            try {
+              await preuploadDirectPublish(connection.db, vault, config, storage, engine, direct);
+            } catch (error) {
+              console.error('Postset bluesky preupload failed', { code: causeCode(error) });
+            }
+          });
+          context.waitUntil(preupload);
+        } catch (error) {
+          console.error('Postset bluesky preupload failed', { code: causeCode(error) });
+        }
+      }
       if (env.PUBLISH_QUEUE && shouldDispatchNow(request.method, path, response.status)) {
         const queue = env.PUBLISH_QUEUE;
         const db = connection.db;
         const realtime = env.REALTIME;
         dispatched = (async () => {
+          const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
           await dispatchImmediate(db, jobId => publishingRuntime(db, vault, config, env, jobId), jobId => queue.send({ jobId }),
-            realtime && (() => fanoutRealtime(db, realtime)));
+            realtime && (() => fanoutRealtime(db, realtime)), known);
           if (realtime) await fanoutRealtime(db, realtime);
         })().catch(error => console.error('Postset immediate dispatch failed', { code: causeCode(error) }));
       }
@@ -122,8 +180,9 @@ export default {
       console.error('Postset Worker unavailable', { step, code, issue });
       return Response.json({ error: { code: 'unavailable', message: 'Service unavailable' } }, { status: 503 });
     } finally {
-      if (close) context.waitUntil((dispatched ?? Promise.resolve()).finally(close));
+      if (close) context.waitUntil(Promise.allSettled([dispatched, mediaWarm, preupload]).finally(close));
     }
+    });
   },
 
   async scheduled(_event: unknown, env: WorkerEnv) {

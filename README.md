@@ -49,6 +49,8 @@ Wrangler may ask you to create an empty Worker when uploading secrets to a new n
 
 Set `POSTSET_MEDIA_CONTAINERS=true` when you want the Worker to normalize oversized supported images. Wrangler uses Docker to build the media image. Compatible originals work directly with the supported providers.
 
+Set `POSTSET_PLACEMENT_REGION` to a cloud region hint in `provider:region` form (for example `gcp:northamerica-northeast1`) to emit targeted placement in the generated Worker configuration. Leave it unset for no placement.
+
 To enable outbound webhooks and OAuth client metadata discovery on Workers, run `apps/worker/egress.ts` on a private host accessible through a Workers VPC HTTP service. Put its service ID in `POSTSET_EGRESS_VPC_SERVICE_ID` and give the relay and Worker the same `POSTSET_EGRESS_SECRET`. The relay validates public HTTPS destinations and connects to the validated address.
 
 If Workers cannot reach your SMTP server directly, set `POSTSET_MAIL_VIA_RELAY=true` in the Worker deployment configuration. Supply the SMTP settings and HTTPS `APP_URL` to the private relay as well. You can verify SMTP authentication from the Worker through the relay without sending a message.

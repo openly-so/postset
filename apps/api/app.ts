@@ -30,6 +30,7 @@ import type { SocialAdapters } from '../../packages/social/provider.ts';
 import { rewriteDraft, rewriteStyles, type RewriteStyle } from '../../packages/ai/index.ts';
 import { requestLimiter } from './rate-limit.ts';
 import { makeAuth } from '../../packages/auth/index.ts';
+import { withRequestCache } from '../../packages/database/request-cache.ts';
 import type { Vault } from '../../packages/auth/secrets.ts';
 import type { Config } from '../../packages/config/index.ts';
 import type { Database } from '../../packages/database/index.ts';
@@ -62,7 +63,8 @@ async function input<T>(context: Context, schema: z.ZodType<T>) {
   return parsed.data;
 }
 
-export function makeApp(db: Database, config: Config, vault: Vault, storage?: Storage, social: SocialAdapters = adapters, egress?: Egress, canNormalize = false) {
+export function makeApp(db: Database, config: Config, vault: Vault, storage?: Storage, social: SocialAdapters = adapters,
+  egress?: Egress, canNormalize = false, onMediaReady?: (assetId: string) => void) {
   const app = new OpenAPIHono<{ Variables: { human: Human } }>({
     defaultHook(result, context) {
       if (!result.success) return context.json({ error: {
@@ -72,6 +74,7 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
   });
   const auth = makeAuth(db, config, vault);
   const limiter = requestLimiter(db, config);
+  app.use('*', async (_context, next) => { await withRequestCache(() => next()); });
   for (const path of ['/api/*', '/mcp', '/oauth/token',
     '/.well-known/oauth-authorization-server', '/.well-known/oauth-protected-resource/mcp']) {
     app.use(path, limiter.ingress);
@@ -146,6 +149,8 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
     const method = context.req.method;
     const usingKey = bearer(context.req.header('authorization'))?.startsWith('psk_');
     if (!usingKey && method !== 'GET' && method !== 'HEAD' && context.req.header('origin') !== config.appUrl) {
+      const limited = await limiter.flushIngress(context);
+      if (limited) return limited;
       throw new AppError(403, 'Invalid request origin');
     }
     await next();
@@ -157,36 +162,42 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
     return context.body(null, 204);
   });
   app.use('/api/v1/*', async (context, next) => {
-    const token = bearer(context.req.header('authorization'));
-    if (context.req.header('authorization')) {
-      const principal = token ? await principalForKey(db, token) : null;
-      if (!principal) throw new AppError(401, 'Invalid API key.');
-      const limited = await limiter.principal(context, principal);
-      if (limited) return limited;
-      await recordCredentialUse(db, principal.delegation.id);
-      const { method, path } = context.req;
-      const allowed = /^\/api\/v1\/(drafts(?:\/[0-9a-f-]+)?|publications(?:\/[0-9a-f-]+\/(?:schedule|cancel|reschedule))?|inbox(?:\/[0-9a-f-]+(?:\/(?:assignees|resolve|reply|assign))?)?|workspaces(?:\/[0-9a-f-]+\/accounts)?|media(?:\/intents|\/[0-9a-f-]+\/(?:content|complete)))$/i.test(path);
-      const resourceRead = /^\/api\/v1\/workspaces\/[0-9a-f-]+(?:\/posts\/[0-9a-f-]+|\/social-accounts\/[0-9a-f-]+\/capabilities)?$/i.test(path);
-      const catalogRead = /^(?:\/api\/v1\/social-providers|\/api\/v1\/workspaces\/[0-9a-f-]+\/(?:posts|social-accounts(?:\/[0-9a-f-]+)?|media\/[0-9a-f-]+))$/i.test(path);
-      const catalogWrite = /^\/api\/v1\/workspaces\/[0-9a-f-]+\/(?:posts(?:\/[0-9a-f-]+\/(?:schedule|publish|cancel))?|media\/uploads(?:\/[0-9a-f-]+\/complete)?)$/i.test(path);
-      const catalogUpdate = /^\/api\/v1\/workspaces\/[0-9a-f-]+\/posts\/[0-9a-f-]+$/i.test(path);
-      const inboxRead = /^\/api\/v1\/workspaces\/[0-9a-f-]+\/conversations(?:\/[0-9a-f-]+(?:\/messages)?)?$/i.test(path);
-      const inboxWrite = /^\/api\/v1\/workspaces\/[0-9a-f-]+\/conversations\/[0-9a-f-]+\/(?:messages|assign|resolve)$/i.test(path);
-      const catalog = (method === 'GET' && (catalogRead || inboxRead)) || (method === 'POST' && (catalogWrite || inboxWrite)) ||
-        (method === 'PATCH' && catalogUpdate);
-      if (!(allowed || catalog || (method === 'GET' && resourceRead)) || (method !== 'GET' && /\/(?:workspaces|accounts)$/.test(path))) {
-        throw new AppError(403, 'This endpoint requires a human session.');
+    try {
+      const token = bearer(context.req.header('authorization'));
+      if (context.req.header('authorization')) {
+        const principal = token ? await principalForKey(db, token) : null;
+        if (!principal) throw new AppError(401, 'Invalid API key.');
+        const limited = await limiter.principal(context, principal);
+        if (limited) return limited;
+        await recordCredentialUse(db, principal.delegation.id);
+        const { method, path } = context.req;
+        const allowed = /^\/api\/v1\/(drafts(?:\/[0-9a-f-]+)?|publications(?:\/[0-9a-f-]+\/(?:schedule|cancel|reschedule))?|inbox(?:\/[0-9a-f-]+(?:\/(?:assignees|resolve|reply|assign))?)?|workspaces(?:\/[0-9a-f-]+\/accounts)?|media(?:\/intents|\/[0-9a-f-]+\/(?:content|complete)))$/i.test(path);
+        const resourceRead = /^\/api\/v1\/workspaces\/[0-9a-f-]+(?:\/posts\/[0-9a-f-]+|\/social-accounts\/[0-9a-f-]+\/capabilities)?$/i.test(path);
+        const catalogRead = /^(?:\/api\/v1\/social-providers|\/api\/v1\/workspaces\/[0-9a-f-]+\/(?:posts|social-accounts(?:\/[0-9a-f-]+)?|media\/[0-9a-f-]+))$/i.test(path);
+        const catalogWrite = /^\/api\/v1\/workspaces\/[0-9a-f-]+\/(?:posts(?:\/[0-9a-f-]+\/(?:schedule|publish|cancel))?|media\/uploads(?:\/[0-9a-f-]+\/complete)?)$/i.test(path);
+        const catalogUpdate = /^\/api\/v1\/workspaces\/[0-9a-f-]+\/posts\/[0-9a-f-]+$/i.test(path);
+        const inboxRead = /^\/api\/v1\/workspaces\/[0-9a-f-]+\/conversations(?:\/[0-9a-f-]+(?:\/messages)?)?$/i.test(path);
+        const inboxWrite = /^\/api\/v1\/workspaces\/[0-9a-f-]+\/conversations\/[0-9a-f-]+\/(?:messages|assign|resolve)$/i.test(path);
+        const catalog = (method === 'GET' && (catalogRead || inboxRead)) || (method === 'POST' && (catalogWrite || inboxWrite)) ||
+          (method === 'PATCH' && catalogUpdate);
+        if (!(allowed || catalog || (method === 'GET' && resourceRead)) || (method !== 'GET' && /\/(?:workspaces|accounts)$/.test(path))) {
+          throw new AppError(403, 'This endpoint requires a human session.');
+        }
+        context.set('human', principal);
+        return next();
       }
-      context.set('human', principal);
-      return next();
+      const session = await auth.api.getSession({ headers: context.req.raw.headers });
+      if (!session) throw new AppError(401, 'Sign in to continue');
+      if (config.smtp && !session.user.emailVerified) throw new AppError(403, 'Verify your email first');
+      const limited = await limiter.principal(context, session.user);
+      if (limited) return limited;
+      context.set('human', session.user);
+      await next();
+    } catch (error) {
+      const limited = await limiter.flushIngress(context);
+      if (limited) return limited;
+      throw error;
     }
-    const session = await auth.api.getSession({ headers: context.req.raw.headers });
-    if (!session) throw new AppError(401, 'Sign in to continue');
-    if (config.smtp && !session.user.emailVerified) throw new AppError(403, 'Verify your email first');
-    const limited = await limiter.principal(context, session.user);
-    if (limited) return limited;
-    context.set('human', session.user);
-    await next();
   });
   app.get('/api/v1/me', async context => {
     const human = context.get('human');
@@ -409,10 +420,12 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
         await restIdempotency(context, true, workspaceId));
       return context.json({ id: item.id, uploadUrl: `/api/v1/media/${item.id}/content` }, 201);
     });
-    app.post('/api/v1/workspaces/:id/media/uploads/:mediaId/complete', async context => context.json(
-      await completeMedia(db, context.get('human'), mediaId(context.req.param('mediaId')), await restIdempotency(context, true),
-        mediaId(context.req.param('id'))),
-    ));
+    app.post('/api/v1/workspaces/:id/media/uploads/:mediaId/complete', async context => {
+      const result = await completeMedia(db, context.get('human'), mediaId(context.req.param('mediaId')), await restIdempotency(context, true),
+        mediaId(context.req.param('id')));
+      try { onMediaReady?.(result.id); } catch { console.error('Postset media warm failed'); }
+      return context.json(result);
+    });
     app.get('/api/v1/workspaces/:id/media/:mediaId', async context => context.json(
       await mediaMetadata(db, context.get('human'), mediaId(context.req.param('id')), mediaId(context.req.param('mediaId'))),
     ));
@@ -430,7 +443,9 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
     app.post('/api/v1/media/:id/complete', async context => {
       const asset = id.safeParse(context.req.param('id'));
       if (!asset.success) throw new AppError(404, 'Media not found');
-      return context.json(await completeMedia(db, context.get('human'), asset.data, await restIdempotency(context)));
+      const result = await completeMedia(db, context.get('human'), asset.data, await restIdempotency(context));
+      try { onMediaReady?.(result.id); } catch { console.error('Postset media warm failed'); }
+      return context.json(result);
     });
     app.get('/api/v1/media/:id/content', async context => {
       requireScope(context.get('human'), 'media:read');

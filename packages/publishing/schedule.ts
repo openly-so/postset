@@ -16,6 +16,7 @@ import { publishingAvailability } from '../application/workspace-capabilities.ts
 import type { Database, DatabaseTransaction } from '../database/index.ts';
 import { accessCredentials, auditLogs, mediaAssets, posts, postApprovals, postMedia, postTargets, publishAttempts, scheduledJobs, socialAccounts, users } from '../database/schema.ts';
 import { derivedStatus, publishEvent, syncPostState } from './state.ts';
+import { remember } from '../database/request-cache.ts';
 
 type Post = typeof posts.$inferSelect;
 type Target = typeof postTargets.$inferSelect;
@@ -48,9 +49,9 @@ export async function getPostMedia(db: Database | DatabaseTransaction, postId: s
 
 async function enqueue(db: DatabaseTransaction, targets: Pick<Target, 'id' | 'workspaceId' | 'organizationId'>[], dueAt: Date) {
   if (!targets.length) throw new AppError(409, 'This post has no destinations.');
-  await db.insert(scheduledJobs).values(targets.map(target => ({
+  return db.insert(scheduledJobs).values(targets.map(target => ({
     targetId: target.id, workspaceId: target.workspaceId, organizationId: target.organizationId, dueAt,
-  })));
+  }))).returning({ id: scheduledJobs.id });
 }
 
 type PublicationRequest = { workspaceId?: string; availability: Capability };
@@ -64,7 +65,11 @@ export function publishPost(db: Database, human: Human, postId: string, input: z
 export async function schedulePost(db: Database, human: Human, postId: string, request: z.infer<typeof scheduleInput>,
   services: SocialServices, idempotency?: Idempotency, options?: PublicationRequest & { direct?: boolean }) {
   requireScheduleScope(human, request.when.type === 'now');
-  return db.transaction(async tx => {
+  let created: {
+    accounts: (typeof socialAccounts.$inferSelect)[]; preuploadAccounts: (typeof socialAccounts.$inferSelect)[];
+    media: (typeof mediaAssets.$inferSelect)[]; jobs: { id: string }[]; createdAt: Date; hasVideo: boolean;
+  } | undefined;
+  const result = await db.transaction(async tx => {
     const { workspace, post } = await scheduledPost(tx, human, postId, 'compose', options?.workspaceId);
     if (options?.direct) requireDirectPublication(workspace);
     if (options) requireCapability(options.availability);
@@ -111,7 +116,13 @@ export async function schedulePost(db: Database, human: Human, postId: string, r
         revision: post.revision + 1, updatedAt: now,
       }).where(eq(posts.id, postId)).returning({ id: posts.id, status: posts.status, scheduledAt: posts.scheduledAt });
       const targets = await tx.insert(postTargets).values(inputs).returning();
-      if (!review) await enqueue(tx, targets, dueAt);
+      const jobs = review ? [] : await enqueue(tx, targets, dueAt);
+      const hasVideo = media.some(asset => asset.mimeType.startsWith('video/'));
+      const preuploadAccounts = request.when.type === 'now' && !review && media.length
+        ? accounts.filter(account => account.provider === 'bluesky' &&
+          inputs.some(input => input.accountId === account.id && input.includeMedia))
+        : [];
+      created = { accounts, preuploadAccounts, media, jobs, createdAt: now, hasVideo };
       if (human.delegation) await tx.insert(auditLogs).values({
         organizationId: workspace.organizationId, actorId: human.id, credentialId: human.delegation.id,
         action: 'post.scheduled', subjectId: post.id,
@@ -120,6 +131,14 @@ export async function schedulePost(db: Database, human: Human, postId: string, r
       return updated[0];
     });
   });
+  if (created) {
+    for (const account of created.accounts) remember(`social-account:${account.id}`, account);
+    remember('scheduled-jobs', { ids: created.jobs.map(job => job.id), createdAt: created.createdAt, hasVideo: created.hasVideo });
+    if (created.jobs.length && !created.hasVideo && created.preuploadAccounts.length) {
+      remember('direct-publish', { accounts: created.preuploadAccounts, media: created.media, jobId: created.jobs[0].id });
+    }
+  }
+  return result;
 }
 
 type Destination = Pick<Target, 'id' | 'accountId' | 'status'>;

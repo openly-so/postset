@@ -150,6 +150,11 @@ test('rate limits share PostgreSQL state across instances and recover after the 
   });
   assert.equal((await workerRead('192.0.2.2', '192.0.2.3')).status, 401);
   assertLimited(await workerRead('192.0.2.2', '192.0.2.4'));
+  const invalidCookieRead = (ip: string) => workerApp.request(origin + '/api/v1/workspaces', {
+    headers: { 'cf-connecting-ip': ip, cookie: 'better-auth.session_token=invalid' },
+  });
+  assert.equal((await invalidCookieRead('192.0.2.5')).status, 401);
+  assertLimited(await invalidCookieRead('192.0.2.5'));
 
   // Keep the burst assertions independent of CPU load, then let PostgreSQL expire the buckets.
   await db.update(requestRateLimits).set({ expiresAt: sql`statement_timestamp() + interval '1 second'` });

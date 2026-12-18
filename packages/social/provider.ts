@@ -26,6 +26,8 @@ export type PublishResult =
   | { kind: 'outcome_unknown'; externalId?: string; reason?: 'provider_processing' | 'provider_inbox_delivered' };
 export type Delivery = { request: () => Promise<PublishResult> };
 export type Preparation = Delivery | Exclude<PublishResult, { kind: 'published' | 'outcome_unknown' }>;
+export type PrepareMedia = MediaInfo & { read: () => Promise<ArrayBuffer>; publicUrl?: string; cacheKey?: string };
+export type PreuploadInput = { accountId: string; accountGeneration: number; externalId: string; credential: Credential; media: PrepareMedia[] };
 export type Client = { id: string; secret: string; inboxPermissions?: boolean; messagingPermissions?: boolean; configurationId?: string; sandbox?: boolean; allowPublicVideo?: boolean;
   imagePermissions?: boolean; pinterestVideo?: boolean;
   tiktok?: { direct: boolean; upload: boolean; audited: boolean } };
@@ -68,9 +70,11 @@ export type Adapter = {
   refresh(client: Client, credential: Credential): Promise<Credential>;
   identity(credential: Credential): Promise<{ externalId: string; label: string; username?: string }>;
   validate(body: string, media: MediaInfo[], scopes: string[], youtube?: YoutubeOptions, tiktok?: TiktokOptions, client?: Client): string | null;
+  preupload?(input: PreuploadInput): Promise<void>;
   prepare(input: {
-    body: string; externalId: string; credential: Credential; media: (MediaInfo & { read: () => Promise<ArrayBuffer>; publicUrl?: string })[];
+    body: string; externalId: string; credential: Credential; media: PrepareMedia[];
     youtube?: YoutubeOptions; tiktok?: TiktokOptions; client?: Client; providerMediaId?: string;
+    accountId?: string; accountGeneration?: number; attempt?: number;
   }): Promise<Preparation>;
 };
 export type SocialAdapters = Partial<Record<string, Adapter>>;
