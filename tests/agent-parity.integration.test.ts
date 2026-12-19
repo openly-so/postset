@@ -126,6 +126,7 @@ test('agents can review, retry, delete drafts, label conversations, manage saved
     ['workspaces:read', 'posts:read', 'posts:write', 'posts:schedule', 'posts:publish', 'inbox:read', 'inbox:reply', 'inbox:resolve']);
   const secondEditor = await agent('Second Editor', 'editor', ['workspaces:read', 'posts:read', 'posts:write']);
   const limited = await agent('Limited Agent', 'supervisor', ['workspaces:read', 'posts:read', 'posts:write']);
+  const inboxReader = await agent('Inbox Reader', 'editor', ['workspaces:read', 'inbox:read']);
 
   await t.test('Supervisor agents review human and agent submissions, record their credential and cannot review their own', async () => {
     const humanDraft = (await expect(call(`${api}/workspaces/${workspace.id}/posts`, humanEditor,
@@ -262,6 +263,8 @@ test('agents can review, retry, delete drafts, label conversations, manage saved
     const listed = await editor.ok('list_saved_replies', { workspaceId: workspace.id });
     assert.ok(Array.isArray(listed));
     assert.ok(listed.some((item: { id: string }) => item.id === reply.id));
+    await inboxReader.fail('create_saved_reply', { workspaceId: workspace.id, title: 'No scope', body: 'Not allowed' }, 'insufficient_scope');
+    await inboxReader.fail('delete_saved_reply', { workspaceId: workspace.id, replyId: reply.id }, 'insufficient_scope');
     await editor.fail('delete_saved_reply', { workspaceId: workspace.id, replyId: reply.id }, 'insufficient_role');
     assert.ok((await editor.ok('list_saved_replies', { workspaceId: workspace.id })).some((item: { id: string }) => item.id === reply.id));
     assert.deepEqual(await supervisor.ok('delete_saved_reply', { workspaceId: workspace.id, replyId: reply.id }), { deleted: true });

@@ -476,6 +476,7 @@ export async function listSavedReplies(db: Database, human: Human, workspaceId: 
 }
 
 export async function saveReply(db: Database, human: Human, workspaceId: string, input: { title: string; body: string }, mode: Mode) {
+  requireScope(human, 'inbox:reply');
   await access(db, human, workspaceId, mode, true);
   return db.transaction(async tx => {
     const workspace = await mutableWorkspace(tx, human, workspaceId, 'compose');
@@ -487,6 +488,7 @@ export async function saveReply(db: Database, human: Human, workspaceId: string,
 
 /** Authors remove their own saved replies; Supervisors and Admins may remove any. */
 export async function deleteSavedReply(db: Database, human: Human, workspaceId: string, replyId: string, mode: Mode) {
+  requireScope(human, 'inbox:reply');
   await access(db, human, workspaceId, mode, true);
   await db.transaction(async tx => {
     const [row] = await tx.select({ createdBy: savedReplies.createdBy }).from(savedReplies)
