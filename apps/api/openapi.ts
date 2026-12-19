@@ -160,8 +160,8 @@ export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], opti
     { params: byPost, body: publishPostInput, idempotency: 'required' }, scopedSecurity, 'posts:publish', ['postset.publish_post_now']);
   add('post', workspacePosts + '/{postId}/cancel', 'cancelPost', 'Cancel the remaining scheduled destinations', 200, mutation,
     { params: byPost, idempotency: 'required' }, scopedSecurity, 'posts:schedule', ['postset.cancel_post']);
-  add('post', workspacePosts + '/{postId}/targets/{targetId}/retry', 'retryPostTarget', 'Retry a confirmed failure using a human session', 202,
-    mutation, { params: byPost.extend({ targetId: id }), idempotency: 'required' }, human);
+  add('post', workspacePosts + '/{postId}/targets/{targetId}/retry', 'retryPostTarget', 'Retry a confirmed failed publication destination', 202,
+    mutation, { params: byPost.extend({ targetId: id }), idempotency: 'required' }, scopedSecurity, 'posts:publish', ['postset.retry_post_target']);
   add('get', workspacePosts + '/{postId}', 'getPost', 'Read a post and its available actions', 200,
     z.object({ post: z.union([draftRead.extend({ status: z.literal('draft') }), post]) }), { params: byPost }, scopedSecurity, 'posts:read', ['postset.get_post', 'postset.get_publish_status']);
   add('get', '/api/v1/workspaces/{id}/social-accounts/{accountId}/capabilities', 'getSocialCapabilities',

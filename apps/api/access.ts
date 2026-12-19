@@ -4,6 +4,7 @@ import type { Vault } from '../../packages/auth/secrets.ts';
 import { OpenAPIHono } from '@hono/zod-openapi';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
+import { eq } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Capability } from '../../packages/contracts/capabilities.ts';
 import { workspacesWithCapabilities } from '../../packages/application/workspace-capabilities.ts';
@@ -15,18 +16,21 @@ import { mediaIntent } from '../../packages/contracts/media.ts';
 import { beginUpload, completeMedia, getMedia } from '../../packages/application/media.ts';
 import type { requestLimiter } from './rate-limit.ts';
 import { mediaTransfer } from './media-transfer.ts';
-import { assignConversationInput, commentReplyInput, conversationPageInput, directMessageInput, inboxFilters, replyInput,
-  resolveConversationInput } from '../../packages/contracts/inbox.ts';
-import { assignThread, getConversation, inboxAssignees, listConversations, listInbox, listMessages, readThread, queueReply, resolveThread } from '../../packages/inbox/service.ts';
-import { pageInput, publicationPageInput, publishPostInput, rescheduleInput, scheduleInput } from '../../packages/contracts/publishing.ts';
+import { assignConversationInput, commentReplyInput, conversationPageInput, directMessageInput, inboxFilters, inboxLabels, replyInput,
+  resolveConversationInput, savedReplyInput } from '../../packages/contracts/inbox.ts';
+import { assignThread, deleteSavedReply, getConversation, inboxAssignees, labelThread, listConversations, listInbox, listMessages,
+  listSavedReplies, readThread, queueReply, resolveThread, saveReply } from '../../packages/inbox/service.ts';
+import { approvalInput, pageInput, publicationPageInput, publishPostInput, rescheduleInput, scheduleInput } from '../../packages/contracts/publishing.ts';
 import { AppError, listWorkspaces, type Human } from '../../packages/application/identity.ts';
 import { listCredentials, makeCredential, principalForAgentToken, recordCredentialUse, requireScope, revokeCredential } from '../../packages/application/access.ts';
 import { authorizationConsent, authorizationQuery, getOAuthTokens, oauthAuthorize, tokenInput,
   verifyClientDocument, type ClientDocumentReader } from '../../packages/application/oauth.ts';
-import { createDraft, updateDraft } from '../../packages/application/drafts.ts';
+import { createDraft, deleteDraft, updateDraft } from '../../packages/application/drafts.ts';
+import { campaignInput, createCampaign, listCampaigns } from '../../packages/application/campaigns.ts';
 import { listAccounts, socialCapabilities, type SocialServices } from '../../packages/application/social.ts';
-import { cancelScheduledPost, publishPost, reschedulePost, schedulePost } from '../../packages/publishing/schedule.ts';
+import { cancelScheduledPost, publishPost, reschedulePost, retryTarget, reviewPost, schedulePost } from '../../packages/publishing/schedule.ts';
 import type { Database } from '../../packages/database/index.ts';
+import { posts } from '../../packages/database/schema.ts';
 import type { Storage } from '../../packages/storage/index.ts';
 
 export function bearer(value?: string) {
@@ -88,6 +92,10 @@ export function publicAccessRoutes(
     const mcp = new McpServer({ name: 'postset', version: '0.1.0' });
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     const output = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }] });
+    async function requirePostWorkspace(workspaceId: string, postId: string, message = 'Post not found') {
+      const [entry] = await db.select({ workspaceId: posts.workspaceId }).from(posts).where(eq(posts.id, postId));
+      if (!entry || entry.workspaceId !== workspaceId) throw new AppError(404, message, 'not_found');
+    }
     function tool<Input extends Record<string, z.ZodType>>(name: string, description: string, input: Input,
       handle: (args: { [K in keyof Input]: z.infer<Input[K]> }, agent: Human) => Promise<unknown>) {
       mcp.registerTool(name, { description, inputSchema: z.object(input) }, async (args: unknown) => {
@@ -172,6 +180,30 @@ export function publicAccessRoutes(
     tool('postset.reschedule_post', 'Change the scheduled time of an accessible post', {
       postId: z.uuid(), ...rescheduleInput.shape, idempotencyKey: optionalKey,
     }, async ({ postId, idempotencyKey: key, ...args }, agent) => reschedulePost(db, agent, postId, args.local, await mutation(key, args)));
+    tool('postset.review_post', 'Approve, reject or request changes on a post awaiting approval', {
+      workspaceId: z.uuid(), postId: z.uuid(), ...approvalInput.shape, idempotencyKey,
+    }, async ({ workspaceId, postId, idempotencyKey: key, ...args }, agent) => {
+      const parsed = approvalInput.safeParse(args);
+      if (!parsed.success) throw new AppError(400, parsed.error.issues[0]?.message ?? 'Invalid request', 'invalid_input');
+      await requirePostWorkspace(workspaceId, postId);
+      return reviewPost(db, agent, postId, parsed.data, services, await fingerprintRequest(key, parsed.data));
+    });
+    tool('postset.retry_post_target', 'Retry a confirmed failed destination of an accessible post', {
+      workspaceId: z.uuid(), postId: z.uuid(), targetId: z.uuid(), idempotencyKey,
+    }, async ({ workspaceId, postId, targetId, idempotencyKey: key }, agent) =>
+      retryTarget(db, agent, postId, targetId, services, await fingerprintRequest(key, { targetId }),
+        { workspaceId, availability: await publishing(agent) }));
+    tool('postset.delete_draft', 'Delete an editable draft in a granted workspace', {
+      workspaceId: z.uuid(), postId: z.uuid(),
+    }, async ({ workspaceId, postId }, agent) => {
+      await requirePostWorkspace(workspaceId, postId, 'Draft not found');
+      await deleteDraft(db, agent, postId);
+      return { deleted: true };
+    });
+    tool('postset.list_campaigns', 'List campaigns in a workspace', { workspaceId: z.uuid() },
+      ({ workspaceId }, agent) => listCampaigns(db, agent, workspaceId));
+    tool('postset.create_campaign', 'Create a campaign in a workspace', { workspaceId: z.uuid(), ...campaignInput.shape },
+      ({ workspaceId, ...args }, agent) => createCampaign(db, agent, workspaceId, args));
     if (storage) {
       tool('postset.create_media_upload', 'Create an intent and temporary authorization for a media upload', {
         ...mediaIntent.shape, idempotencyKey,
@@ -238,6 +270,26 @@ export function publicAccessRoutes(
       await resolveThread(db, agent, conversationId, resolved, mode, await fingerprintRequest(key, { resolved }), workspaceId);
       return { resolved };
     });
+    tool('postset.label_conversation', 'Set or clear the label of an Inbox conversation', {
+      ...conversation, label: z.enum(inboxLabels).nullable(),
+    }, async ({ workspaceId, conversationId, label }, agent) => {
+      await limitInbox(agent, workspaceId);
+      await labelThread(db, agent, conversationId, label, mode, workspaceId);
+      return { label };
+    });
+    tool('postset.list_saved_replies', 'List saved replies in a workspace', { workspaceId: z.uuid() },
+      ({ workspaceId }, agent) => listSavedReplies(db, agent, workspaceId, mode));
+    tool('postset.create_saved_reply', 'Create a saved reply in a workspace', { workspaceId: z.uuid(), ...savedReplyInput.shape },
+      async ({ workspaceId, ...args }, agent) => {
+        await limitInbox(agent, workspaceId);
+        return saveReply(db, agent, workspaceId, args, mode);
+      });
+    tool('postset.delete_saved_reply', 'Delete a saved reply in a workspace', { workspaceId: z.uuid(), replyId: z.uuid() },
+      async ({ workspaceId, replyId }, agent) => {
+        await limitInbox(agent, workspaceId);
+        await deleteSavedReply(db, agent, workspaceId, replyId, mode);
+        return { deleted: true };
+      });
     tool('postset.list_inbox_threads', 'List Inbox conversations available to this agent', inboxFilters.shape,
       (args, agent) => listInbox(db, agent, args, mode));
     tool('postset.read_inbox_thread', 'Read visible messages in one Inbox conversation',

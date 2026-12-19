@@ -3,11 +3,11 @@ import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
 import { publishEvent } from '../publishing/state.ts';
-import { capabilityFor, onlyHuman, requireScope } from './access.ts';
+import { capabilityFor, requireScope } from './access.ts';
 import type { Capability } from '../contracts/capabilities.ts';
 import { publishingAvailability, schedulingCapabilities } from './workspace-capabilities.ts';
 import { tokenHash } from '../auth/secrets.ts';
-import { auditLogs, mediaAssets, postApprovals, postMedia, posts, users } from '../database/schema.ts';
+import { accessCredentials, auditLogs, mediaAssets, postApprovals, postMedia, posts, users } from '../database/schema.ts';
 import type { draftCreate, draftUpdate } from '../contracts/posts.ts';
 import { AppError, listWorkspaces, mutableWorkspace, requireWorkspaceOperation, type Human, type WorkspaceAccess } from './identity.ts';
 import { checkCampaign } from './campaigns.ts';
@@ -47,8 +47,17 @@ async function replaceMedia(tx: DatabaseTransaction, postId: string, workspaceId
   }
 }
 
-function discardOperation(human: Human, createdBy: string) {
+function discardOperation(human: Human, createdBy: string, agentCreated = false) {
+  if (human.delegation) return agentCreated ? 'compose' : 'approve';
   return createdBy === human.id ? 'compose' : 'approve';
+}
+
+async function agentCreatedDrafts(db: Database | DatabaseTransaction, human: Human, postIds: string[]) {
+  if (!human.delegation || !postIds.length) return new Set<string>();
+  const rows = await db.select({ subjectId: auditLogs.subjectId }).from(auditLogs).where(and(
+    eq(auditLogs.action, 'draft.created'), eq(auditLogs.credentialId, human.delegation.id), inArray(auditLogs.subjectId, postIds),
+  ));
+  return new Set(rows.flatMap(row => row.subjectId ? [row.subjectId] : []));
 }
 
 export async function listDrafts(db: Database, human: Human, options?: { workspaceId?: string; postId?: string; availability: Capability }) {
@@ -66,9 +75,15 @@ export async function listDrafts(db: Database, human: Human, options?: { workspa
 export async function draftViews(db: Database, human: Human, workspaces: WorkspaceAccess[],
   visible: Pick<typeof posts.$inferSelect, keyof typeof columns>[], availability: Capability) {
   const media = await attachments(db, visible.map(draft => draft.id));
-  const reviews = visible.length ? await db.select({ postId: postApprovals.postId, decision: postApprovals.decision, note: postApprovals.note,
-    createdAt: postApprovals.createdAt, reviewer: users.name }).from(postApprovals).innerJoin(users, eq(postApprovals.reviewerId, users.id))
-    .where(inArray(postApprovals.postId, visible.map(draft => draft.id))).orderBy(desc(postApprovals.createdAt)) : [];
+  const [reviews, agentCreated] = await Promise.all([
+    visible.length ? db.select({ postId: postApprovals.postId, decision: postApprovals.decision, note: postApprovals.note,
+      createdAt: postApprovals.createdAt, reviewer: sql<string>`coalesce(${accessCredentials.name}, ${users.name})` })
+      .from(postApprovals)
+      .leftJoin(accessCredentials, eq(postApprovals.credentialId, accessCredentials.id))
+      .leftJoin(users, eq(postApprovals.reviewerId, users.id))
+      .where(inArray(postApprovals.postId, visible.map(draft => draft.id))).orderBy(desc(postApprovals.createdAt)) : [],
+    agentCreatedDrafts(db, human, visible.map(draft => draft.id)),
+  ]);
   return visible.map(({ id, workspaceId, body, revision, updatedAt, createdBy, campaignId, plannedAt }) => {
     const workspace = workspaces.find(space => space.id === workspaceId)!;
     return {
@@ -77,9 +92,8 @@ export async function draftViews(db: Database, human: Human, workspaces: Workspa
       capabilities: {
         edit: capabilityFor(() => { requireScope(human, 'posts:write'); requireWorkspaceOperation(workspace, 'compose'); }),
         delete: capabilityFor(() => {
-          onlyHuman(human);
           requireScope(human, 'posts:write');
-          requireWorkspaceOperation(workspace, discardOperation(human, createdBy));
+          requireWorkspaceOperation(workspace, discardOperation(human, createdBy, agentCreated.has(id)));
         }),
         ...schedulingCapabilities(human, workspace, availability),
       },
@@ -142,12 +156,12 @@ export async function updateDraft(db: Database, human: Human, postId: string, in
 
 /** Discards a draft. Authors may discard their own drafts; Supervisors and Admins may discard any. */
 export async function deleteDraft(db: Database, human: Human, postId: string) {
-  onlyHuman(human);
   requireScope(human, 'posts:write');
   return db.transaction(async tx => {
     const [entry] = await tx.select({ workspaceId: posts.workspaceId, createdBy: posts.createdBy }).from(posts).where(and(eq(posts.id, postId), eq(posts.status, 'draft')));
     if (!entry) throw new AppError(404, 'Draft not found');
-    const workspace = await mutableWorkspace(tx, human, entry.workspaceId, discardOperation(human, entry.createdBy));
+    const agentCreated = human.delegation ? (await agentCreatedDrafts(tx, human, [postId])).has(postId) : false;
+    const workspace = await mutableWorkspace(tx, human, entry.workspaceId, discardOperation(human, entry.createdBy, agentCreated));
     const [removed] = await tx.delete(posts).where(and(
       eq(posts.id, postId), eq(posts.workspaceId, workspace.id), eq(posts.organizationId, workspace.organizationId), eq(posts.status, 'draft'),
     )).returning({ id: posts.id });

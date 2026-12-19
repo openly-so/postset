@@ -521,7 +521,7 @@ test('external MCP client uses scoped OAuth with PKCE and immediate revocation',
       assert.equal(await db.$count(scheduledJobs, eq(scheduledJobs.targetId, agentTarget.id)), 1);
 
       const retryPath = immediatePath + '/targets/' + (await read(rest('GET', immediatePath))).post.targets[0].id + '/retry';
-      assert.equal((await rest('POST', retryPath)).status, 403);
+      await read(rest('POST', retryPath), 409);
       await read(rest('POST', retryPath, undefined, null, true), 400);
       await read(rest('POST', retryPath, undefined, 'retry-catalog', true), 409);
       const [retryTarget] = await db.select().from(postTargets).where(eq(postTargets.postId, restImmediate.draft.id));
