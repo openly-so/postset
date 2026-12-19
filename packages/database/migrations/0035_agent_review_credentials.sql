@@ -1,0 +1,2 @@
+ALTER TABLE "post_approvals" ADD COLUMN "credential_id" uuid;--> statement-breakpoint
+ALTER TABLE "post_approvals" ADD CONSTRAINT "post_approvals_credential_id_access_credentials_id_fk" FOREIGN KEY ("credential_id") REFERENCES "public"."access_credentials"("id") ON DELETE set null ON UPDATE no action;
