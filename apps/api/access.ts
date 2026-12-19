@@ -8,6 +8,7 @@ import { z } from 'zod';
 import type { Capability } from '../../packages/contracts/capabilities.ts';
 import { workspacesWithCapabilities } from '../../packages/application/workspace-capabilities.ts';
 import { getPost, listPosts } from '../../packages/application/posts.ts';
+import { workspaceAnalytics, workspacePulse } from '../../packages/application/analytics.ts';
 import { createAccessInput, scopes } from '../../packages/contracts/access.ts';
 import { draftCreate, draftUpdate } from '../../packages/contracts/posts.ts';
 import { mediaIntent } from '../../packages/contracts/media.ts';
@@ -130,6 +131,17 @@ export function publicAccessRoutes(
     tool('postset.list_posts', 'Read visible drafts and page through publications. Filter scheduled times with inclusive from and exclusive to.', {
       workspaceId: z.uuid().optional(), ...publicationPageInput.shape,
     }, async (args, agent) => listPosts(db, agent, args.workspaceId, args, await publishing(agent), services, 'separate'));
+    tool('postset.get_analytics', 'Read workspace analytics for the last 7, 30 or 90 days: KPIs with change versus the previous period, daily series, per-account and per-network breakdown, top posts and best posting times', {
+      workspaceId: z.uuid(), days: z.union([z.literal(7), z.literal(30), z.literal(90)]).default(30),
+    }, async ({ workspaceId, days }, agent) => {
+      const report = await workspaceAnalytics(db, agent, workspaceId, days);
+      const { allPosts: _unused, ...rest } = report;
+      void _unused;
+      return rest;
+    });
+    tool('postset.get_analytics_pulse', "Read yesterday's key metrics and the best post of the last 7 days", {
+      workspaceId: z.uuid(),
+    }, (args, agent) => workspacePulse(db, agent, args.workspaceId));
     const optionalKey = idempotencyKey.optional();
     const mutation = (key: string | undefined, args: unknown) => key ? fingerprintRequest(key, args) : undefined;
     for (const name of ['postset.create_post', 'postset.create_draft']) {
