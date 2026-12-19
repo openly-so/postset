@@ -720,6 +720,8 @@ export const inboxThreads = pgTable('inbox_threads', {
   /** The published destination this conversation replies to, when Postset published it. */
   postTargetId: uuid('post_target_id').references(() => postTargets.id, { onDelete: 'set null' }),
   assignedTo: text('assigned_to'),
+  /** An authorized agent the conversation is assigned to, instead of a member. */
+  assignedAgentId: uuid('assigned_agent_id').references(() => accessCredentials.id, { onDelete: 'set null' }),
   resolvedAt: time('resolved_at'),
   updatedAt: updated(),
   createdAt: created(),
@@ -729,6 +731,7 @@ export const inboxThreads = pgTable('inbox_threads', {
   unique().on(t.id, t.accountId, t.workspaceId, t.organizationId),
   unique().on(t.accountId, t.externalId),
   index('inbox_thread_org_updated').on(t.organizationId, t.updatedAt),
+  check('inbox_thread_single_assignee', sql`${t.assignedTo} is null or ${t.assignedAgentId} is null`),
 ]);
 
 export const inboxMessages = pgTable('inbox_messages', {

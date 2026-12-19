@@ -1,6 +1,6 @@
 import type { z } from 'zod';
 import type { inboxCapabilities } from '../../../packages/contracts/capabilities.ts';
-import { ArrowDownWideNarrow, ArrowUpNarrowWide, Bookmark, Inbox as InboxIcon, Link2, Search, Sparkles, Trash2, X } from 'lucide-react';
+import { ArrowDownWideNarrow, ArrowUpNarrowWide, Bookmark, Bot, Inbox as InboxIcon, Link2, Search, Sparkles, Trash2, X } from 'lucide-react';
 import { useEffect, useEffectEvent, useRef, useState, type FormEvent } from 'react';
 import { request, type Identity, type Workspace } from '../client.ts';
 import { realtimeEvent } from '../realtime.ts';
@@ -14,7 +14,7 @@ type Kind = 'comment' | 'mention' | 'message' | 'review';
 type View = 'open' | 'mine' | 'unassigned' | 'leads' | 'done';
 type Thread = {
   id: string; accountId: string; workspaceId: string; externalId: string; author: string; snippet: string; provider: string;
-  account: string; updatedAt: string; resolvedAt: string | null; assignedTo: string | null; unread?: boolean; kind: Kind; label: Label | null;
+  account: string; updatedAt: string; resolvedAt: string | null; assignedTo: string | null; assignedAgentId: string | null; unread?: boolean; kind: Kind; label: Label | null;
 };
 type Counts = Record<View, number> & { unread: number };
 type Message = { id: string; author: string; text: string; direction: 'inbound' | 'outbound'; status: string; failure: string | null; createdAt: string };
@@ -24,6 +24,7 @@ type Detail = {
   messages: Message[]; capabilities: z.infer<typeof inboxCapabilities>; canSuggest: boolean;
 };
 type Saved = { id: string; title: string; body: string };
+type Assignee = { id: string; name: string; type: 'member' | 'agent' };
 
 const views: [View, string][] = [['open', 'All open'], ['mine', 'Assigned to me'], ['unassigned', 'Unassigned'], ['leads', 'Leads'], ['done', 'Done']];
 const labels: [Label, string][] = [['question', 'Question'], ['lead', 'Lead'], ['praise', 'Praise'], ['complaint', 'Complaint']];
@@ -69,7 +70,7 @@ export function InboxView({ workspace, identity, openPost }: { workspace: Worksp
   const [hidden, setHidden] = useState<Set<string>>(new Set());
   const [activeId, setActiveId] = useState('');
   const [detail, setDetail] = useState<Detail>();
-  const [people, setPeople] = useState<{ id: string; name: string }[]>([]);
+  const [people, setPeople] = useState<Assignee[]>([]);
   const [revision, setRevision] = useState(0);
   const [reply, setReply] = useState('');
   const [suggested, setSuggested] = useState(false);
@@ -94,6 +95,15 @@ export function InboxView({ workspace, identity, openPost }: { workspace: Worksp
   const direct = shown?.conversation.kind === 'message';
   const replyTo = inbound?.author ?? shown?.conversation.author;
   const external = shown && !direct && postUrl(provider, shown.post?.externalId ?? shown.conversation.externalId);
+  const members = people.filter(person => person.type !== 'agent');
+  const agents = people.filter(person => person.type === 'agent');
+  const assignedValue = shown?.conversation.assignedTo ? `user:${shown.conversation.assignedTo}`
+    : shown?.conversation.assignedAgentId ? `agent:${shown.conversation.assignedAgentId}` : '';
+  const assigneeBadge = !shown?.conversation.assignee ? null : shown.conversation.assignedAgentId
+    ? <span aria-hidden="true" className="ib-assign-bot"><Bot size={13} /></span>
+    : <Avatar name={shown.conversation.assignee} size={20} plain />;
+  const assignBody = (value: string) => value.startsWith('agent:') ? { agentId: value.slice(6) }
+    : value.startsWith('user:') ? { userId: value.slice(5) } : { userId: null };
 
   useEffect(() => {
     const refresh = () => setRevision(value => value + 1);
@@ -235,11 +245,13 @@ export function InboxView({ workspace, identity, openPost }: { workspace: Worksp
                 <option value="">Add label</option>{labels.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label></span>
             <small>{kinds[shown.conversation.kind]} on {networkName(provider)} · {active.account} · {shown.conversation.authorThreads} {shown.conversation.authorThreads === 1 ? 'conversation' : 'conversations'}</small></div>
           <span className="page-spacer" />
-          {shown.capabilities.assign.allowed ? <label className="ib-assign">{shown.conversation.assignee && <Avatar name={shown.conversation.assignee} size={20} plain />}
+          {shown.capabilities.assign.allowed ? <label className="ib-assign">{assigneeBadge}
             <span className="sr-only">Assignee</span>
-            <select value={shown.conversation.assignedTo ?? ''} disabled={busy} onChange={event => void act('assign', { userId: event.target.value || null })}>
-              <option value="">Unassigned</option>{people.map(member => <option key={member.id} value={member.id}>{member.id === identity.user.id ? 'Assigned to me' : member.name}</option>)}</select></label>
-            : shown.conversation.assignee && <span className="ib-assign static"><Avatar name={shown.conversation.assignee} size={20} plain />
+            <select value={assignedValue} disabled={busy} onChange={event => void act('assign', assignBody(event.target.value))}>
+              <option value="">Unassigned</option>
+              <optgroup label="People">{members.map(member => <option key={member.id} value={`user:${member.id}`}>{member.id === identity.user.id ? 'Assigned to me' : member.name}</option>)}</optgroup>
+              {agents.length > 0 && <optgroup label="Agents">{agents.map(agent => <option key={agent.id} value={`agent:${agent.id}`}>{agent.name}</option>)}</optgroup>}</select></label>
+            : shown.conversation.assignee && <span className="ib-assign static">{assigneeBadge}
               {shown.conversation.assignedTo === identity.user.id ? 'Assigned to me' : shown.conversation.assignee}</span>}
           {shown.capabilities.resolve.allowed && <button type="button" className="btn btn-dark tall" disabled={busy} onClick={() => void act('resolve', { resolved: !shown.conversation.resolvedAt })}>
             {shown.conversation.resolvedAt ? 'Reopen' : 'Mark done'}</button>}

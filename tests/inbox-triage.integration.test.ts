@@ -60,7 +60,7 @@ test('Inbox links comments to published posts, counts saved views, and keeps sav
     assert.equal(detail.post?.externalId, '500');
 
     await labelThread(db, editor, comment.id, 'lead', 'self-hosted');
-    await assignThread(db, owner, comment.id, editor.id, 'self-hosted');
+    await assignThread(db, owner, comment.id, { userId: editor.id }, 'self-hosted');
     const leads = await listInbox(db, editor, { status: 'open', sort: 'latest', view: 'leads', workspaceId: workspace.id }, 'self-hosted');
     assert.deepEqual(leads.threads.map(thread => thread.id), [comment.id]);
     const mine = await listInbox(db, editor, { status: 'open', sort: 'latest', view: 'mine', workspaceId: workspace.id }, 'self-hosted');

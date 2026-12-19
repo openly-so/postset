@@ -56,7 +56,7 @@ async function removeAccess(tx: DatabaseTransaction, workspace: Workspace) {
   await tx.delete(webhookEndpoints).where(eq(webhookEndpoints.workspaceId, workspace.id));
   await tx.delete(schema.inboxReadMarks).where(inArray(schema.inboxReadMarks.threadId,
     tx.select({ id: inboxThreads.id }).from(inboxThreads).where(eq(inboxThreads.workspaceId, workspace.id))));
-  await tx.update(inboxThreads).set({ assignedTo: null }).where(eq(inboxThreads.workspaceId, workspace.id));
+  await tx.update(inboxThreads).set({ assignedTo: null, assignedAgentId: null }).where(eq(inboxThreads.workspaceId, workspace.id));
 }
 
 /**

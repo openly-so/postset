@@ -1,0 +1,3 @@
+ALTER TABLE "inbox_threads" ADD COLUMN "assigned_agent_id" uuid;--> statement-breakpoint
+ALTER TABLE "inbox_threads" ADD CONSTRAINT "inbox_threads_assigned_agent_id_access_credentials_id_fk" FOREIGN KEY ("assigned_agent_id") REFERENCES "public"."access_credentials"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "inbox_threads" ADD CONSTRAINT "inbox_thread_single_assignee" CHECK ("inbox_threads"."assigned_to" is null or "inbox_threads"."assigned_agent_id" is null);

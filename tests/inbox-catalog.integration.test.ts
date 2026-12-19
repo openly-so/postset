@@ -436,12 +436,147 @@ test('workspace Inbox catalog delivers private messages and enforces REST and MC
     } finally { await external.close(); }
   });
 
+  await t.test('conversations are assigned to members or authorized agents, and "mine" means the caller', async () => {
+    const redirect = 'http://127.0.0.1:8391/callback';
+    const resource = origin + '/mcp';
+    type Grant = { workspaceId: string; role: string; accountScope: string[] | null };
+    async function agent(name: string, workspaces: Grant[], allowed = scopes) {
+      return expect(call(api + '/agents', owner, { name, scopes: allowed, workspaces, redirectUri: redirect }), 201) as Promise<
+        { id: string; clientId: string; name: string }>;
+    }
+    const studio = (role = 'supervisor', accountScope: string[] | null = null) => [{ workspaceId: workspace.id, role, accountScope }];
+    async function connectAgent(registered: { id: string; clientId: string }) {
+      const verifier = randomToken(48);
+      const { nonce } = await expect(call(api + '/agents/consent', owner, {
+        response_type: 'code', client_id: registered.clientId, redirect_uri: redirect, resource, code_challenge_method: 'S256',
+        code_challenge: Buffer.from(await tokenHash(verifier), 'hex').toString('base64url'), scope: scopes.join(' '),
+      }));
+      const consent = await expect(call(api + '/agents/' + registered.id + '/authorize', owner, { nonce }));
+      const token = await expect(app.request(origin + '/oauth/token', { method: 'POST', body: new URLSearchParams({
+        client_id: registered.clientId, redirect_uri: redirect, resource, grant_type: 'authorization_code', code_verifier: verifier,
+        code: new URL(consent.url).searchParams.get('code')!,
+      }) }));
+      const client = new Client({ name: 'assign-fixture', version: '1.0.0' });
+      await client.connect(new StreamableHTTPClientTransport(new URL(resource), {
+        async fetch(input, init) {
+          const headers = new Headers(init?.headers);
+          headers.set('authorization', 'Bearer ' + token.access_token);
+          return app.fetch(new Request(input, { ...init, headers }));
+        },
+      }));
+      async function tool(name: string, args: Record<string, unknown>, error?: string) {
+        const result = await client.callTool({ name: 'postset.' + name, arguments: args });
+        assert.ok(Array.isArray(result.content));
+        const first = result.content[0];
+        assert.equal(first.type, 'text');
+        const value = JSON.parse(first.text);
+        assert.equal(!!result.isError, !!error, JSON.stringify(value));
+        if (error) assert.equal(value.error, error);
+        return value;
+      }
+      return { tool, close: () => client.close() };
+    }
+    const thread = async (id = dm.id) => (await db.select().from(inboxThreads).where(eq(inboxThreads.id, id)))[0];
+    const publicPath = conversations + '/' + publicThread.id;
+    await expect(call(dmPath + '/resolve', owner, { resolved: false }), 204);
+
+    const triage = await agent('Triage bot', studio());
+    const editorBot = await agent('Editor bot', studio('editor'));
+    const revoked = await agent('Revoked bot', studio());
+    const viewerBot = await agent('Viewer bot', studio('viewer'), ['inbox:read']);
+    const elsewhere = await agent('Elsewhere bot', [{ workspaceId: other.id, role: 'supervisor', accountScope: null }]);
+    const scoped = await agent('Scoped bot', studio('editor', [publicAccount.id]));
+    const blind = await agent('Blind bot', studio('supervisor'), ['inbox:assign', 'inbox:resolve']);
+    await expect(call(api + '/agents/' + revoked.id + '/revoke', owner, {}), 204);
+
+    const listed = await expect(call(dmPath + '/assignees', operator));
+    const agentNames = listed.assignees.filter((item: { type: string }) => item.type === 'agent').map((item: { name: string }) => item.name);
+    // The agent from the MCP catalog test is also granted this workspace and both accounts.
+    assert.deepEqual(agentNames, ['Editor bot', 'Inbox integration', 'Triage bot']);
+    assert.deepEqual(listed.assignees.map((item: { type: string }) => item.type), ['member', 'agent', 'agent', 'agent']);
+    assert.deepEqual(listed.assignees[0], { id: owner.id, name: 'Owner', type: 'member' });
+    assert.deepEqual((await expect(call(api + '/inbox/' + dm.id + '/assignees', owner))).members, listed.assignees);
+    assert.deepEqual((await expect(call(publicPath + '/assignees', operator))).assignees.map((item: { name: string }) => item.name),
+      ['Owner', 'Editor bot', 'Inbox integration', 'Scoped bot', 'Triage bot']);
+    await expect(call(dmPath + '/assignees', restricted), 403);
+    await expect(call(dmPath + '/assignees', noRead), 403);
+
+    await expect(call(dmPath + '/assign', operator, { agentId: triage.id }), 204);
+    let row = await thread();
+    assert.equal(row.assignedAgentId, triage.id);
+    assert.equal(row.assignedTo, null);
+    const view = (await expect(call(dmPath, operator))).conversation;
+    assert.equal(view.assignedAgentId, triage.id);
+    assert.equal(view.assignedTo, null);
+    assert.equal((await expect(call(api + '/inbox/' + dm.id, owner))).conversation.assignee, 'Triage bot');
+    await expect(call(dmPath + '/assign', operator, { userId: owner.id }), 204);
+    row = await thread();
+    assert.deepEqual([row.assignedTo, row.assignedAgentId], [owner.id, null]);
+    await expect(call(api + '/inbox/' + dm.id + '/assign', owner, { agentId: editorBot.id }, null), 204);
+    assert.deepEqual([(await thread()).assignedTo, (await thread()).assignedAgentId], [null, editorBot.id]);
+    await expect(call(dmPath + '/assign', operator, { userId: null }), 204);
+    row = await thread();
+    assert.deepEqual([row.assignedTo, row.assignedAgentId], [null, null]);
+    await expect(call(dmPath + '/assign', operator, { userId: owner.id, agentId: triage.id }), 400);
+    await expect(call(dmPath + '/assign', operator, {}), 400);
+    for (const ineligible of [revoked, viewerBot, elsewhere, scoped, blind]) {
+      const denied = await expect(call(dmPath + '/assign', operator, { agentId: ineligible.id }), 409);
+      assert.equal(denied.error.message, 'That agent cannot access this conversation.');
+    }
+    await expect(call(dmPath + '/assign', operator, { agentId: owner.id }), 400);
+    await expect(call(dmPath + '/assign', operator, { agentId: crypto.randomUUID() }), 409);
+    await expect(call(dmPath + '/assign', operator, { userId: triage.id }), 409);
+    await expect(call(publicPath + '/assign', operator, { agentId: scoped.id }), 204);
+    assert.equal((await thread(publicThread.id)).assignedAgentId, scoped.id);
+
+    const { tool, close } = await connectAgent(triage);
+    try {
+      const mcpAssignees = await tool('list_assignees', { workspaceId: workspace.id, conversationId: dm.id });
+      assert.deepEqual(mcpAssignees.assignees, listed.assignees);
+      await tool('list_assignees', { workspaceId: other.id, conversationId: dm.id }, 'request_failed');
+      const args = { workspaceId: workspace.id, conversationId: dm.id };
+      await tool('assign_conversation', { ...args, userId: owner.id, agentId: triage.id, idempotencyKey: 'both' }, 'invalid_input');
+      await tool('assign_conversation', { ...args, agentId: blind.id, idempotencyKey: 'blind' }, 'request_failed');
+      await tool('assign_conversation', { ...args, agentId: triage.id, idempotencyKey: 'self' });
+      assert.deepEqual([(await thread()).assignedTo, (await thread()).assignedAgentId], [null, triage.id]);
+      await tool('assign_conversation', { ...args, userId: owner.id, idempotencyKey: 'self' }, 'idempotency_key_conflict');
+      await tool('assign_inbox_thread', { threadId: publicThread.id, userId: owner.id });
+      assert.deepEqual([(await thread(publicThread.id)).assignedTo, (await thread(publicThread.id)).assignedAgentId], [owner.id, null]);
+
+      // The agent acts for its owner, but its own assignments are not the owner's.
+      const mine = await tool('list_conversations', { workspaceId: workspace.id, assignee: 'me' });
+      assert.deepEqual(mine.conversations.map((item: { id: string }) => item.id), [dm.id]);
+      assert.equal(mine.conversations[0].assignedAgentId, triage.id);
+      const open = await tool('list_conversations', { workspaceId: workspace.id, assignee: 'unassigned' });
+      assert.ok(!open.conversations.some((item: { id: string }) => item.id === dm.id || item.id === publicThread.id));
+      const inbox = await tool('list_inbox_threads', { workspaceId: workspace.id, view: 'mine' });
+      assert.deepEqual(inbox.threads.map((item: { id: string }) => item.id), [dm.id]);
+      assert.equal(inbox.counts.mine, 1);
+      const ownerMine = await expect(call(api + '/inbox?view=mine&workspaceId=' + workspace.id, owner));
+      assert.deepEqual(ownerMine.threads.map((item: { id: string }) => item.id), [publicThread.id]);
+      assert.equal(ownerMine.counts.mine, 1);
+      assert.deepEqual((await expect(call(conversations + '?assignee=me', operator))).conversations.map((item: { id: string }) => item.id),
+        [publicThread.id]);
+      await tool('assign_conversation', { ...args, agentId: null, idempotencyKey: 'unassign' });
+      assert.deepEqual((await tool('list_conversations', { workspaceId: workspace.id, assignee: 'me' })).conversations, []);
+    } finally { await close(); }
+
+    await expect(call(dmPath + '/assign', operator, { agentId: editorBot.id }), 204);
+    await expect(call(api + '/agents/' + editorBot.id + '/revoke', owner, {}), 204);
+    assert.equal((await thread()).assignedAgentId, null);
+    assert.ok(!(await expect(call(dmPath + '/assignees', operator))).assignees.some((item: { id: string }) => item.id === editorBot.id));
+  });
+
   const spec = await expect(app.request(origin + api + '/openapi.json'));
   const openapi = api + '/workspaces/{id}/conversations';
   const contracts = [spec.paths[openapi].get, spec.paths[openapi + '/{conversationId}'].get,
     ...['messages', 'assign', 'resolve'].flatMap(segment => Object.values(spec.paths[openapi + '/{conversationId}/' + segment]))];
   assert.equal(contracts.length, 6);
   assert.equal(new Set(contracts.flatMap(contract => contract['x-mcp-tools'])).size, 7);
+  const assignees = spec.paths[openapi + '/{conversationId}/assignees'].get;
+  assert.deepEqual(assignees['x-mcp-tools'], ['postset.list_assignees']);
+  assert.equal(assignees['x-required-scope'], 'inbox:assign');
+  assert.ok(spec.paths[openapi + '/{conversationId}'].get.responses['200'].content['application/json'].schema.properties.conversation.properties.assignedAgentId);
   for (const contract of contracts.filter(contract => contract['x-required-scope'] !== 'inbox:read')) {
     assert.ok(contract.parameters.some((parameter: { name: string; required: boolean }) => parameter.name === 'Idempotency-Key' && parameter.required));
   }

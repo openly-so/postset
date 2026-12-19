@@ -8,7 +8,7 @@ import { scopes, type Scope, type createAccessInput } from '../contracts/access.
 import type { agentUpdate } from '../contracts/admin-catalog.ts';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
 import {
-  accessCredentials, accessWorkspaceGrants, auditLogs, inboxMessages, oauthCodes, oauthFamilies, oauthInteractions, oauthTokens, organizationMemberships,
+  accessCredentials, accessWorkspaceGrants, auditLogs, inboxMessages, inboxThreads, oauthCodes, oauthFamilies, oauthInteractions, oauthTokens, organizationMemberships,
   socialAccounts, users, workspaces,
 } from '../database/schema.ts';
 import type { Capability } from '../contracts/capabilities.ts';
@@ -249,7 +249,10 @@ export async function revokeCredential(db: Database, human: Human, id: string, i
         eq(accessCredentials.id, id), eq(accessCredentials.organizationId, admin.organizationId), isNull(accessCredentials.revokedAt),
       )).returning({ id: accessCredentials.id, kind: accessCredentials.kind });
       if (!credential) throw new AppError(404, 'Active credential not found.', 'not_found');
-      if (credential.kind === 'agent') await invalidateAgentAuthorization(tx, credential.id, now);
+      if (credential.kind === 'agent') {
+        await invalidateAgentAuthorization(tx, credential.id, now);
+        await tx.update(inboxThreads).set({ assignedAgentId: null }).where(eq(inboxThreads.assignedAgentId, credential.id));
+      }
       await tx.insert(auditLogs).values({ organizationId: admin.organizationId, actorId: human.id, action: 'access.revoked',
         subjectId: credential.id, credentialId: credential.id });
     });
