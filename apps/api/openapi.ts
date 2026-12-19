@@ -64,6 +64,27 @@ const workspaceMemberList = z.object({
 });
 const createdMedia = z.object({ id, uploadUrl: z.string() });
 const finalMedia = z.object({ id, mimeType: z.string(), size: z.number().int() });
+const analyticsKpi = z.object({ value: z.number().nullable(), display: z.string(), change: z.string().nullable(), series: z.array(z.number()) });
+const analyticsReport = z.object({
+  range: z.object({ from: z.string(), to: z.string(), days: z.number().int() }),
+  measured: z.boolean(),
+  kpis: z.object({ impressions: analyticsKpi, engagementRate: analyticsKpi, followers: analyticsKpi, firstReply: analyticsKpi }),
+  providers: z.array(z.string()),
+  perDay: z.array(z.record(z.string(), z.union([z.string(), z.number()]))),
+  breakdown: z.array(z.object({ id, provider: z.string(), label: z.string(), engagements: z.number(),
+    change: z.string().nullable(), followers: z.number().nullable(), reconnect: z.boolean() })),
+  byNetwork: z.array(z.object({ provider: z.string(), engagements: z.number(), change: z.string().nullable() })),
+  topPosts: z.array(z.object({ id, postId: id, body: z.string(), provider: z.string(), account: z.string(),
+    publishedAt: z.string(), impressions: z.number(), engagements: z.number(), rate: z.number() })),
+  bestTimes: z.array(z.array(z.number())),
+  insight: z.string().nullable(),
+});
+const analyticsPulse = z.object({
+  metrics: z.array(z.object({ label: z.string(), value: z.number().nullable(), display: z.string(),
+    change: z.string().nullable(), series: z.array(z.number()) })),
+  topPost: z.object({ id, body: z.string(), provider: z.string(), account: z.string(), publishedAt: z.string(),
+    impressions: z.string(), engagements: z.string(), rate: z.string() }).nullable(),
+});
 
 export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], options: { media: boolean; webhooks: boolean }) {
   registry.registerComponent('securitySchemes', 'apiKey', { type: 'http', scheme: 'bearer', bearerFormat: 'Postset API key' });
@@ -147,6 +168,13 @@ export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], opti
     'Read account actions, provider availability and publishing formats with denial reasons', 200, socialCapabilityResponse, { params: byAccount }, scopedSecurity, 'social_accounts:read', ['postset.get_social_capabilities']);
   add('get', '/api/v1/workspaces/{id}/accounts', 'listAccounts', 'List accessible social accounts', 200,
     z.object({ accounts: z.array(account), canSchedule: z.boolean() }), { params: byId });
+  add('get', '/api/v1/workspaces/{id}/analytics', 'getAnalytics',
+    'Read workspace analytics with KPIs, daily series, breakdowns, top posts and best posting times', 200,
+    analyticsReport, { params: byId, query: z.object({ days: z.enum(['7', '30', '90']).optional() }) },
+    scopedSecurity, 'posts:read', ['postset.get_analytics']);
+  add('get', '/api/v1/workspaces/{id}/analytics/pulse', 'getAnalyticsPulse',
+    "Read yesterday's key metrics and the best post of the last 7 days", 200,
+    analyticsPulse, { params: byId }, scopedSecurity, 'posts:read', ['postset.get_analytics_pulse']);
   add('get', '/api/v1/publications', 'listPublications', 'List visible publications and destination status', 200,
     z.object({ posts: z.array(post), pagination }), { query: publicationQuery });
   add('post', '/api/v1/publications/{id}/schedule', 'schedulePublication', 'Queue a draft for publication or approval', 202,
