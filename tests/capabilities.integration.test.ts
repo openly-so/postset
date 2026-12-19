@@ -267,7 +267,7 @@ test('REST, app sessions and MCP report effective capabilities from PostgreSQL',
     }
     const agentSpaces = await tool('postset.list_workspaces');
     assert.equal(agentSpaces.workspaces[0].capabilities.publish.code, 'approval_required');
-    assert.equal(agentSpaces.workspaces[0].capabilities.reviewPosts.code, 'human_session_required');
+    assert.equal(agentSpaces.workspaces[0].capabilities.reviewPosts.code, 'insufficient_role');
     const agentAccount = await tool('postset.get_social_capabilities', { workspaceId: workspace.id, accountId: connected.id });
     assert.equal(agentAccount.capabilities.requestApproval.allowed, true);
     assert.equal(agentAccount.capabilities.reconnect.code, 'insufficient_role');
@@ -277,7 +277,7 @@ test('REST, app sessions and MCP report effective capabilities from PostgreSQL',
     assert.deepEqual(await tool('postset.create_draft', draftArgs), agentWrite);
     const agentDraft = await tool('postset.get_post', { workspaceId: workspace.id, postId: agentWrite.id });
     assert.equal(agentDraft.post.capabilities.edit.allowed, true);
-    assert.equal(agentDraft.post.capabilities.delete.code, 'human_session_required');
+    assert.equal(agentDraft.post.capabilities.delete.allowed, true);
     assert.doesNotMatch(JSON.stringify([agentSpaces.workspaces[0].capabilities, agentAccount.capabilities, agentDraft.post.capabilities]), noCommercialReason);
 
     const agentSchedule = { ...schedule, postId: agentWrite.id, revision: agentWrite.revision, idempotencyKey: 'agent-schedule' };

@@ -1,7 +1,7 @@
 import type { Capability } from '../contracts/capabilities.ts';
 import { entitlement } from '../billing/service.ts';
 import type { Database } from '../database/index.ts';
-import { capabilityFor, needsReview, onlyHuman, requireCapability, requireDirectPublication, requireScheduleScope, requireScope } from './access.ts';
+import { capabilityFor, needsReview, requireCapability, requireDirectPublication, requireScheduleScope, requireScope } from './access.ts';
 import { AppError, requireActiveWorkspace, requireWorkspaceOperation, type Human, type WorkspaceAccess } from './identity.ts';
 
 export function publishingAvailability(available: boolean, entitled: boolean) {
@@ -48,7 +48,7 @@ export async function workspacesWithCapabilities(db: Database, human: Human, wor
     ...workspace,
     capabilities: {
       createDraft: capabilityFor(() => { requireScope(human, 'posts:write'); requireWorkspaceOperation(workspace, 'compose'); }),
-      reviewPosts: capabilityFor(() => { onlyHuman(human); requireWorkspaceOperation(workspace, 'approve'); }),
+      reviewPosts: capabilityFor(() => { requireScope(human, 'posts:schedule'); requireWorkspaceOperation(workspace, 'approve'); }),
       manage: capabilityFor(() => requireWorkspaceOperation(workspace, 'manage')),
       connectAccount: capabilityFor(() => requireConnectionManagement(workspace)),
       inbox: capabilityFor(() => { requireScope(human, 'inbox:read'); requireInboxAccess(workspace, inbox); }),

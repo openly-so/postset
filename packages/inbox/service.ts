@@ -458,10 +458,10 @@ export async function assignThread(db: Database, human: Human, threadId: string,
   });
 }
 
-export async function labelThread(db: Database, human: Human, threadId: string, label: typeof inboxThreads.$inferSelect['label'], mode: Mode) {
+export async function labelThread(db: Database, human: Human, threadId: string, label: typeof inboxThreads.$inferSelect['label'], mode: Mode, workspaceId?: string) {
   requireScope(human, 'inbox:resolve');
   await db.transaction(async tx => {
-    const { thread } = await threadAccess(tx, human, threadId, mode, false);
+    const { thread } = await threadAccess(tx, human, threadId, mode, false, workspaceId);
     await mutableWorkspace(tx, human, thread.workspaceId, 'compose');
     await tx.update(inboxThreads).set({ label }).where(eq(inboxThreads.id, thread.id));
     await publishEvent(tx, thread, 'inbox.conversation.labeled', { accountId: thread.accountId });
@@ -476,7 +476,7 @@ export async function listSavedReplies(db: Database, human: Human, workspaceId: 
 }
 
 export async function saveReply(db: Database, human: Human, workspaceId: string, input: { title: string; body: string }, mode: Mode) {
-  onlyHuman(human);
+  requireScope(human, 'inbox:reply');
   await access(db, human, workspaceId, mode, true);
   return db.transaction(async tx => {
     const workspace = await mutableWorkspace(tx, human, workspaceId, 'compose');
@@ -488,13 +488,14 @@ export async function saveReply(db: Database, human: Human, workspaceId: string,
 
 /** Authors remove their own saved replies; Supervisors and Admins may remove any. */
 export async function deleteSavedReply(db: Database, human: Human, workspaceId: string, replyId: string, mode: Mode) {
-  onlyHuman(human);
+  requireScope(human, 'inbox:reply');
   await access(db, human, workspaceId, mode, true);
   await db.transaction(async tx => {
     const [row] = await tx.select({ createdBy: savedReplies.createdBy }).from(savedReplies)
       .where(and(eq(savedReplies.id, replyId), eq(savedReplies.workspaceId, workspaceId)));
     if (!row) throw new AppError(404, 'Saved reply not found.');
-    const workspace = await mutableWorkspace(tx, human, workspaceId, row.createdBy === human.id ? 'compose' : 'approve');
+    const operation = human.delegation ? 'approve' : row.createdBy === human.id ? 'compose' : 'approve';
+    const workspace = await mutableWorkspace(tx, human, workspaceId, operation);
     await tx.delete(savedReplies).where(and(eq(savedReplies.id, replyId), eq(savedReplies.workspaceId, workspace.id)));
   });
 }

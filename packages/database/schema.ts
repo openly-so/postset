@@ -475,6 +475,7 @@ export const postApprovals = pgTable('post_approvals', {
   id: uuid('id').primaryKey().defaultRandom(),
   postId: uuid('post_id').notNull().references(() => posts.id, { onDelete: 'cascade' }),
   reviewerId: text('reviewer_id').notNull().references(() => users.id),
+  credentialId: uuid('credential_id').references(() => accessCredentials.id, { onDelete: 'set null' }),
   decision: text('decision', { enum: ['approve', 'reject', 'request_changes'] }).notNull(),
   note: text('note'),
   createdAt: created(),

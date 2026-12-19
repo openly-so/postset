@@ -214,9 +214,12 @@ function cancelableDestinations<T extends Destination>(targets: T[], safeJobs: {
 const providerManaged = ['provider_processing', 'provider_inbox_delivered'];
 
 export async function reviewPost(db: Database, human: Human, postId: string, input: z.infer<typeof approvalInput>, services: SocialServices, idempotency?: Idempotency) {
-  onlyHuman(human);
+  requireScope(human, 'posts:schedule');
   return db.transaction(async tx => {
     const { post, workspace } = await scheduledPost(tx, human, postId, 'approve');
+    if (human.delegation && post.submittedCredentialId === human.delegation.id) {
+      throw new AppError(403, 'An agent cannot review its own submission.', 'insufficient_role');
+    }
     const targets = await tx.select().from(postTargets).where(eq(postTargets.postId, postId));
     requireEveryDestination(workspace, targets);
     return writeOnce(tx, human, workspace.organizationId, `POST /api/v1/publications/${postId.toLowerCase()}/review`, idempotency, async () => {
@@ -242,7 +245,13 @@ export async function reviewPost(db: Database, human: Human, postId: string, inp
         }
       }
       const dueAt = post.immediate ? now : time;
-      await tx.insert(postApprovals).values({ postId, reviewerId: human.id, decision: input.decision, note: input.note });
+      await tx.insert(postApprovals).values({
+        postId, reviewerId: human.id, credentialId: human.delegation?.id ?? null, decision: input.decision, note: input.note,
+      });
+      await tx.insert(auditLogs).values({
+        organizationId: workspace.organizationId, actorId: human.id, credentialId: human.delegation?.id ?? null,
+        action: 'post.reviewed', subjectId: postId, data: { decision: input.decision },
+      });
       if (accepted) {
         await tx.update(postTargets).set({ status: 'scheduled', updatedAt: now }).where(eq(postTargets.postId, postId));
         await enqueue(tx, targets, dueAt);
@@ -314,7 +323,7 @@ export async function reschedulePost(db: Database, human: Human, postId: string,
 }
 
 export async function retryTarget(db: Database, human: Human, postId: string, targetId: string, services: SocialServices, idempotency?: Idempotency, options?: PublicationRequest) {
-  onlyHuman(human);
+  requireScope(human, 'posts:publish');
   return db.transaction(async tx => {
     const { post, workspace } = await scheduledPost(tx, human, postId, 'compose', options?.workspaceId);
     const [target] = await tx.select().from(postTargets).where(and(eq(postTargets.id, targetId), eq(postTargets.postId, postId)));
@@ -410,7 +419,9 @@ export async function publicationList(db: Database, human: Human, vault: Vault, 
     agents.length ? db.select({ id: accessCredentials.id, name: accessCredentials.name }).from(accessCredentials)
       .where(inArray(accessCredentials.id, agents)) : [],
     db.select({ postId: postApprovals.postId, decision: postApprovals.decision, note: postApprovals.note, createdAt: postApprovals.createdAt,
-      reviewer: users.name }).from(postApprovals).innerJoin(users, eq(postApprovals.reviewerId, users.id))
+      reviewer: sql<string>`coalesce(${accessCredentials.name}, ${users.name})` }).from(postApprovals)
+      .leftJoin(accessCredentials, eq(postApprovals.credentialId, accessCredentials.id))
+      .leftJoin(users, eq(postApprovals.reviewerId, users.id))
       .where(inArray(postApprovals.postId, visiblePosts.map(post => post.id))).orderBy(desc(postApprovals.createdAt)),
   ]);
   const nameOf = (id: string) => names.find(person => person.id === id)?.name ?? '';
@@ -431,8 +442,11 @@ export async function publicationList(db: Database, human: Human, vault: Vault, 
     const scoped = destinations.filter(target => accountVisible(access, human, target.accountId, target.provider));
     if (!scoped.length) return [];
     function review(approve: boolean) {
-      onlyHuman(human);
+      requireScope(human, 'posts:schedule');
       requireWorkspaceOperation(access, 'approve');
+      if (human.delegation && post.submittedCredentialId === human.delegation.id) {
+        throw new AppError(403, 'An agent cannot review its own submission.', 'insufficient_role');
+      }
       const time = requireAwaitingReview(post);
       requireEveryDestination(access, destinations);
       if (approve) {
@@ -462,7 +476,7 @@ export async function publicationList(db: Database, human: Human, vault: Vault, 
       ...target,
       capabilities: {
         retry: capabilityFor(() => {
-          onlyHuman(human);
+          requireScope(human, 'posts:publish');
           requireWorkspaceOperation(access, 'compose');
           requireFailedTarget(target);
           requireRetry(post, access, human);
