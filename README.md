@@ -82,6 +82,8 @@ Set `PINTEREST_VIDEO_PINS=true` to request `pins:read` alongside the existing pu
 
 Run `npm run db:migrate` before updating the Worker or Node services to this release. The new nullable column lets the worker resume checking an uploaded video after a retry. Docker Compose applies the migration through its `migrate` service. [Migration 0033](packages/database/migrations/0033_provider_media_upload.sql)
 
+Run `npm run db:migrate` before updating the Worker or Node services to this release. Inbox conversations can now be assigned to an authorized agent as well as to a workspace member, from the app, the REST API and MCP. The new nullable column holds the assigned agent and is cleared when that agent is revoked. Docker Compose applies the migration through its `migrate` service. To roll back, stop processes running this version and apply its rollback SQL while it is the latest applied migration. [Migration 0034](packages/database/migrations/0034_inbox_agent_assignee.sql) · [Rollback](packages/database/migrations/rollback/0034_inbox_agent_assignee.sql)
+
 For TikTok, verify ownership of the HTTPS origin or the `<APP_URL>/api/provider-media/` URL prefix in TikTok for Developers. Enable the operations approved for your app. Set `TIKTOK_PUBLIC_POSTS=true` once the app passes the Direct Post audit. A signed-in person confirms each video. Drafts uploaded to TikTok show as sent to the TikTok inbox until TikTok confirms publication. Google Business Profile requires the self-hosted operator’s approved Google project and a signed-in person for updates and replies.
 
 ## API, agents, and webhooks

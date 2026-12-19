@@ -17,7 +17,7 @@ import type { requestLimiter } from './rate-limit.ts';
 import { mediaTransfer } from './media-transfer.ts';
 import { assignConversationInput, commentReplyInput, conversationPageInput, directMessageInput, inboxFilters, replyInput,
   resolveConversationInput } from '../../packages/contracts/inbox.ts';
-import { assignThread, getConversation, listConversations, listInbox, listMessages, readThread, queueReply, resolveThread } from '../../packages/inbox/service.ts';
+import { assignThread, getConversation, inboxAssignees, listConversations, listInbox, listMessages, readThread, queueReply, resolveThread } from '../../packages/inbox/service.ts';
 import { pageInput, publicationPageInput, publishPostInput, rescheduleInput, scheduleInput } from '../../packages/contracts/publishing.ts';
 import { AppError, listWorkspaces, type Human } from '../../packages/application/identity.ts';
 import { listCredentials, makeCredential, principalForAgentToken, recordCredentialUse, requireScope, revokeCredential } from '../../packages/application/access.ts';
@@ -216,11 +216,19 @@ export function publicAccessRoutes(
       return queueReply(db, agent, conversationId, { ...args, requestId: crypto.randomUUID() }, mode, services,
         await fingerprintRequest(key, args), { workspaceId, kind: 'direct' });
     });
-    tool('postset.assign_conversation', 'Assign an Inbox conversation to a workspace member', {
+    function assigneeInput(value: { userId?: string | null; agentId?: string | null }) {
+      const parsed = assignConversationInput.safeParse(value);
+      if (!parsed.success) throw new AppError(400, parsed.error.issues[0]?.message ?? 'Invalid assignee.', 'invalid_input');
+      return parsed.data;
+    }
+    tool('postset.list_assignees', 'List the workspace members and authorized agents an Inbox conversation can be assigned to', conversation,
+      async ({ workspaceId, conversationId }, agent) => ({ assignees: await inboxAssignees(db, agent, conversationId, mode, workspaceId) }));
+    tool('postset.assign_conversation', 'Assign an Inbox conversation to a workspace member or an authorized agent, or unassign it', {
       ...conversation, ...assignConversationInput.shape, idempotencyKey,
-    }, async ({ workspaceId, conversationId, userId, idempotencyKey: key }, agent) => {
+    }, async ({ workspaceId, conversationId, idempotencyKey: key, ...args }, agent) => {
+      const assignee = assigneeInput(args);
       await limitInbox(agent, workspaceId);
-      await assignThread(db, agent, conversationId, userId, mode, await fingerprintRequest(key, { userId }), workspaceId);
+      await assignThread(db, agent, conversationId, assignee, mode, await fingerprintRequest(key, assignee), workspaceId);
       return { assigned: true };
     });
     tool('postset.resolve_conversation', 'Resolve or reopen an Inbox conversation', {
@@ -240,11 +248,12 @@ export function publicAccessRoutes(
       await limitInbox(agent);
       return queueReply(db, agent, threadId, args, mode, services, await fingerprintRequest(key, args));
     });
-    tool('postset.assign_inbox_thread', 'Assign a conversation to a workspace member', {
-      threadId: z.uuid(), userId: z.string().max(200).nullable(), idempotencyKey: optionalKey,
-    }, async ({ threadId, userId, idempotencyKey: key }, agent) => {
+    tool('postset.assign_inbox_thread', 'Assign an Inbox conversation to a workspace member or an authorized agent, or unassign it', {
+      threadId: z.uuid(), ...assignConversationInput.shape, idempotencyKey: optionalKey,
+    }, async ({ threadId, idempotencyKey: key, ...args }, agent) => {
+      const assignee = assigneeInput(args);
       await limitInbox(agent);
-      await assignThread(db, agent, threadId, userId, mode, await mutation(key, { userId }));
+      await assignThread(db, agent, threadId, assignee, mode, await mutation(key, assignee));
       return { assigned: true };
     });
     tool('postset.resolve_inbox_thread', 'Mark a conversation done or reopen it', {

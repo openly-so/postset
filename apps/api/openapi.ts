@@ -36,7 +36,7 @@ const post = z.object({ id, workspaceId: id, status: z.enum(postStates), body: z
 const mutation = z.object({ post: z.object({ id, status: z.enum(postStates) }) });
 const queuedPost = z.object({ post: mutation.shape.post.extend({ scheduledAt: z.iso.datetime({ offset: true }) }) });
 const thread = z.object({ id, accountId: id, workspaceId: id, author: z.string(), snippet: z.string(),
-  updatedAt: z.iso.datetime({ offset: true }), resolvedAt: nullableTime, assignedTo: z.string().nullable() });
+  updatedAt: z.iso.datetime({ offset: true }), resolvedAt: nullableTime, assignedTo: z.string().nullable(), assignedAgentId: id.nullable() });
 const endpoint = z.object({ id, url: z.string().url(), workspaceId: id.nullable(), events: z.array(z.enum(publicEvents)),
   createdAt: z.iso.datetime({ offset: true }), disabledAt: nullableTime });
 const delivery = z.object({ id, eventId: id, type: z.string(), status: z.enum(['pending', 'sending', 'delivered', 'failed']),
@@ -250,7 +250,12 @@ export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], opti
       replyTo: conversationMessageInput.shape.replyTo.describe('Incoming message ID. Required for public comments, replies and reviews.'),
     }), idempotency: 'required' },
     scopedSecurity, 'inbox:reply', ['postset.reply_to_comment', 'postset.send_message']);
-  add('post', conversations + '/{conversationId}/assign', 'assignConversation', 'Assign a conversation to a workspace member', 204,
+  add('get', conversations + '/{conversationId}/assignees', 'listConversationAssignees',
+    'List the workspace members and authorized agents a conversation can be assigned to', 200,
+    z.object({ assignees: z.array(z.object({ id: z.string(), name: z.string(), type: z.enum(['member', 'agent']) })) }),
+    { params: byConversation }, scopedSecurity, 'inbox:assign', ['postset.list_assignees']);
+  add('post', conversations + '/{conversationId}/assign', 'assignConversation',
+    'Assign an Inbox conversation to a workspace member or an authorized agent, or unassign it', 204,
     undefined, { params: byConversation, body: assignConversationInput, idempotency: 'required' },
     scopedSecurity, 'inbox:assign', ['postset.assign_conversation']);
   add('post', conversations + '/{conversationId}/resolve', 'resolveConversation', 'Resolve or reopen a workspace Inbox conversation', 204,
@@ -263,8 +268,8 @@ export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], opti
       author: z.string(), direction: z.enum(['inbound', 'outbound']), createdAt: z.iso.datetime({ offset: true }) })) }), { params: byId });
   add('post', '/api/v1/inbox/{id}/reply', 'queueReply', 'Queue a reply to an incoming message', 202,
     z.object({ id, status: z.string() }), { params: byId, body: replyInput, idempotency: 'required' });
-  add('post', '/api/v1/inbox/{id}/assign', 'assignInbox', 'Assign a conversation to a workspace member', 204,
-    undefined, { params: byId, body: z.object({ userId: z.string().max(200).nullable() }), idempotency: 'optional' });
+  add('post', '/api/v1/inbox/{id}/assign', 'assignInbox', 'Assign an Inbox conversation to a workspace member or an authorized agent, or unassign it', 204,
+    undefined, { params: byId, body: assignConversationInput, idempotency: 'optional' });
   add('post', '/api/v1/inbox/{id}/resolve', 'resolveInbox', 'Resolve or reopen a conversation', 204,
     undefined, { params: byId, body: z.object({ resolved: z.boolean() }), idempotency: 'optional' });
   if (options.media) {

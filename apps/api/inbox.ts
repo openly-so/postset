@@ -47,10 +47,14 @@ export function inboxRoutes(
     return context.json(await queueReply(db, context.get('human'), id(context.req.param('conversationId')),
       { ...body, requestId: crypto.randomUUID() }, mode, services, await restIdempotency(context, true, workspaceId), { workspaceId }), 202);
   });
+  app.get(`${conversations}/:conversationId/assignees`, async context => {
+    const workspaceId = id(context.req.param('id'));
+    return context.json({ assignees: await inboxAssignees(db, context.get('human'), id(context.req.param('conversationId')), mode, workspaceId) });
+  });
   app.post(`${conversations}/:conversationId/assign`, async context => {
     const workspaceId = id(context.req.param('id'));
-    const { userId } = await input(context, assignConversationInput);
-    await assignThread(db, context.get('human'), id(context.req.param('conversationId')), userId, mode,
+    const assignee = await input(context, assignConversationInput);
+    await assignThread(db, context.get('human'), id(context.req.param('conversationId')), assignee, mode,
       await restIdempotency(context, true, workspaceId), workspaceId);
     return context.body(null, 204);
   });
@@ -122,8 +126,8 @@ export function inboxRoutes(
     return context.body(null, 204);
   });
   app.post('/api/v1/inbox/:id/assign', async context => {
-    const { userId } = await input(context, assignConversationInput);
-    await assignThread(db, context.get('human'), id(context.req.param('id')), userId, mode, await restIdempotency(context));
+    const assignee = await input(context, assignConversationInput);
+    await assignThread(db, context.get('human'), id(context.req.param('id')), assignee, mode, await restIdempotency(context));
     return context.body(null, 204);
   });
   app.post('/api/v1/workspaces/:id/accounts/:accountId/inbox', async context => {

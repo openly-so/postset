@@ -239,6 +239,13 @@
       "when": 1797542971811,
       "tag": "0033_provider_media_upload",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1797642438280,
+      "tag": "0034_inbox_agent_assignee",
+      "breakpoints": true
     }
   ]
 }

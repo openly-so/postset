@@ -21,13 +21,23 @@ export const replyInput = z.object({ replyTo: id.optional(), text: messageText, 
 export const conversationMessageInput = z.object({ replyTo: id.optional(), text: messageText });
 export const commentReplyInput = conversationMessageInput.required({ replyTo: true });
 export const directMessageInput = conversationMessageInput.pick({ text: true });
-export const assignConversationInput = z.object({ userId: z.string().max(200).nullable() });
+/**
+ * Assign a conversation to one member (`userId`) or one authorized agent (`agentId`). Assigning one clears the other;
+ * sending either as null unassigns the conversation.
+ */
+export const assignConversationInput = z.object({
+  userId: z.string().max(200).nullable().optional(),
+  agentId: z.uuid().nullable().optional(),
+}).refine(value => value.userId == null || value.agentId == null, { message: 'Assign a member or an agent, not both.' })
+  .refine(value => value.userId !== undefined || value.agentId !== undefined, { message: 'Send userId or agentId.' });
 export const resolveConversationInput = z.object({ resolved: z.boolean() });
 
 export const conversationTypes = ['comment_thread', 'direct_message', 'review', 'reply_thread'] as const;
 const conversationFilters = {
   accountId: id.optional(), type: z.enum(conversationTypes).optional(),
   status: inboxFilters.shape.status.removeDefault().default('all'),
+  /** `me` is the caller: the agent itself for an agent, otherwise the signed-in member or key owner. */
+  assignee: z.enum(['me', 'unassigned']).optional(),
 };
 export const conversationPageInput = pageInput.extend(conversationFilters);
 export const conversationPageQuery = pageQuery.extend(conversationFilters);

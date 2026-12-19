@@ -12,7 +12,7 @@ import { reconcileCredits } from '../billing/usage.ts';
 import type { conversationPageInput, inboxFilters, replyInput } from '../contracts/inbox.ts';
 import type { reconcileInput } from '../contracts/publishing.ts';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
-import { auditLogs, inboxMessages, inboxReadMarks, inboxSync, inboxThreads, mediaAssets, organizationMemberships, postMedia, postTargets, posts, savedReplies, socialAccounts, users, workspaces } from '../database/schema.ts';
+import { accessCredentials, accessWorkspaceGrants, auditLogs, inboxMessages, inboxReadMarks, inboxSync, inboxThreads, mediaAssets, organizationMemberships, postMedia, postTargets, posts, savedReplies, socialAccounts, users, workspaces } from '../database/schema.ts';
 import { publishEvent } from '../publishing/state.ts';
 import { dmId } from '../social/direct-messages.ts';
 import type { DirectMessage, InboundMessage } from '../social/provider.ts';
@@ -20,6 +20,15 @@ import type { DirectMessage, InboundMessage } from '../social/provider.ts';
 type Mode = 'self-hosted' | 'cloud';
 type Store = Database | DatabaseTransaction;
 type Account = typeof socialAccounts.$inferSelect;
+
+/** Conversations assigned to the caller: an agent's own assignments, or the signed-in member's (an API key acts as its owner). */
+function assignedToCaller(human: Human) {
+  return human.delegation?.kind === 'agent'
+    ? eq(inboxThreads.assignedAgentId, human.delegation.id)
+    : eq(inboxThreads.assignedTo, human.id);
+}
+
+const unassignedThread = and(isNull(inboxThreads.assignedTo), isNull(inboxThreads.assignedAgentId));
 
 async function access(db: Store, human: Human, workspaceId: string, mode: Mode, write: boolean) {
   const role = await workspaceAccess(db, human, workspaceId, write ? 'compose' : 'read');
@@ -49,15 +58,15 @@ export async function listInbox(db: Database, human: Human, filter: z.infer<type
       filter.accountId ? eq(inboxThreads.accountId, filter.accountId) : undefined,
       view === 'done' || (!view && filter.status === 'resolved') ? isNotNull(inboxThreads.resolvedAt)
         : view || filter.status === 'open' ? isNull(inboxThreads.resolvedAt) : undefined,
-      view === 'mine' ? eq(inboxThreads.assignedTo, human.id) : view === 'unassigned' ? isNull(inboxThreads.assignedTo) : undefined,
+      view === 'mine' ? assignedToCaller(human) : view === 'unassigned' ? unassignedThread : undefined,
       view === 'leads' ? eq(inboxThreads.label, 'lead') : undefined,
       matches ? or(ilike(inboxThreads.author, matches), ilike(inboxThreads.snippet, matches)) : undefined,
     )).orderBy(filter.sort === 'oldest' ? asc(inboxThreads.updatedAt) : desc(inboxThreads.updatedAt)).limit(150);
   const tallies = await db.select({
     accountId: inboxThreads.accountId,
     open: sql<number>`count(*) filter (where ${inboxThreads.resolvedAt} is null)::int`,
-    mine: sql<number>`count(*) filter (where ${inboxThreads.resolvedAt} is null and ${inboxThreads.assignedTo} = ${human.id})::int`,
-    unassigned: sql<number>`count(*) filter (where ${inboxThreads.resolvedAt} is null and ${inboxThreads.assignedTo} is null)::int`,
+    mine: sql<number>`count(*) filter (where ${inboxThreads.resolvedAt} is null and ${assignedToCaller(human)})::int`,
+    unassigned: sql<number>`count(*) filter (where ${inboxThreads.resolvedAt} is null and ${unassignedThread})::int`,
     leads: sql<number>`count(*) filter (where ${inboxThreads.resolvedAt} is null and ${inboxThreads.label} = 'lead')::int`,
     done: sql<number>`count(*) filter (where ${inboxThreads.resolvedAt} is not null)::int`,
     unread: sql<number>`count(*) filter (where ${inboxThreads.resolvedAt} is null and ${unread})::int`,
@@ -160,8 +169,8 @@ const conversationKinds = {
 const conversationType = { comment: 'comment_thread', message: 'direct_message', review: 'review', mention: 'reply_thread' } as const;
 
 function conversationView(thread: typeof inboxThreads.$inferSelect, provider: string, account: string) {
-  const { id, workspaceId, accountId, kind, author, snippet, assignedTo, resolvedAt, updatedAt } = thread;
-  return { id, workspaceId, accountId, provider, account, type: conversationType[kind], author, snippet, assignedTo, resolvedAt, updatedAt };
+  const { id, workspaceId, accountId, kind, author, snippet, assignedTo, assignedAgentId, resolvedAt, updatedAt } = thread;
+  return { id, workspaceId, accountId, provider, account, type: conversationType[kind], author, snippet, assignedTo, assignedAgentId, resolvedAt, updatedAt };
 }
 
 export async function listConversations(db: Database, human: Human, workspaceId: string, filter: z.infer<typeof conversationPageInput>,
@@ -169,7 +178,7 @@ export async function listConversations(db: Database, human: Human, workspaceId:
   requireScope(human, 'inbox:read');
   const workspace = await access(db, human, workspaceId, mode, false);
   const page = await adminPage(services.vault, ['inbox-conversations', workspace.id, human.id, human.delegation?.id ?? '',
-    filter.accountId ?? '', filter.type ?? '', filter.status], filter, inboxThreads.updatedAt, inboxThreads.id);
+    filter.accountId ?? '', filter.type ?? '', filter.status, filter.assignee ?? ''], filter, inboxThreads.updatedAt, inboxThreads.id);
   const rows = await db.select({ thread: inboxThreads, provider: socialAccounts.provider, account: socialAccounts.label, cursorTime: page.cursorTime })
     .from(inboxThreads).innerJoin(socialAccounts, eq(inboxThreads.accountId, socialAccounts.id))
     .where(and(eq(inboxThreads.organizationId, workspace.organizationId), eq(inboxThreads.workspaceId, workspace.id),
@@ -178,6 +187,7 @@ export async function listConversations(db: Database, human: Human, workspaceId:
       filter.accountId ? eq(inboxThreads.accountId, filter.accountId) : undefined,
       filter.type ? eq(inboxThreads.kind, conversationKinds[filter.type]) : undefined,
       filter.status === 'open' ? isNull(inboxThreads.resolvedAt) : filter.status === 'resolved' ? isNotNull(inboxThreads.resolvedAt) : undefined,
+      filter.assignee === 'me' ? assignedToCaller(human) : filter.assignee === 'unassigned' ? unassignedThread : undefined,
       page.where)).orderBy(...page.sort).limit(page.fetchLimit);
   const { items, pagination } = await page.finish(rows.map(({ thread, provider, account, cursorTime }) =>
     ({ ...conversationView(thread, provider, account), cursorTime })));
@@ -227,7 +237,9 @@ export async function readThread(db: Database, human: Human, threadId: string, m
     db.select({ total: sql<number>`count(*)::int` }).from(inboxThreads)
       .where(and(eq(inboxThreads.workspaceId, thread.workspaceId), eq(inboxThreads.author, thread.author),
         thread.kind === 'message' ? eq(inboxThreads.accountId, thread.accountId) : undefined)),
-    thread.assignedTo ? db.select({ name: users.name }).from(users).where(eq(users.id, thread.assignedTo)) : Promise.resolve([]),
+    thread.assignedTo ? db.select({ name: users.name }).from(users).where(eq(users.id, thread.assignedTo))
+      : thread.assignedAgentId ? db.select({ name: accessCredentials.name }).from(accessCredentials).where(eq(accessCredentials.id, thread.assignedAgentId))
+        : Promise.resolve([]),
   ]);
   const media = post ? await db.select({ id: mediaAssets.id, mimeType: mediaAssets.mimeType }).from(postMedia)
     .innerJoin(mediaAssets, eq(mediaAssets.id, postMedia.mediaId)).where(eq(postMedia.postId, post.id)).orderBy(postMedia.position).limit(4) : [];
@@ -392,36 +404,55 @@ export async function resolveThread(db: Database, human: Human, threadId: string
   });
 }
 
-export async function inboxAssignees(db: Store, human: Human, threadId: string, mode: Mode) {
+export async function inboxAssignees(db: Store, human: Human, threadId: string, mode: Mode, workspaceId?: string) {
   requireScope(human, 'inbox:assign');
-  const { thread, workspace } = await threadAccess(db, human, threadId, mode, false);
+  const { thread, workspace } = await threadAccess(db, human, threadId, mode, false, workspaceId);
   requireWorkspaceOperation(workspace, 'approve');
   const people = await db.select({ user: users }).from(users).innerJoin(organizationMemberships, eq(users.id, organizationMemberships.userId))
     .where(eq(organizationMemberships.organizationId, thread.organizationId));
-  const result = [];
+  const members: Assignee[] = [];
   for (const { user } of people) {
     try {
       const current = await workspaceAccess(db, user, thread.workspaceId, 'compose');
-      if (canAccessAccount(current, thread.accountId)) result.push({ id: user.id, name: user.name });
+      if (canAccessAccount(current, thread.accountId)) members.push({ id: user.id, name: user.name, type: 'member' });
     } catch (error) {
       if (!(error instanceof AppError)) throw error;
     }
   }
-  return result;
+  // Agents that can work this conversation: active, granted this workspace as editor or supervisor, allowed to read the
+  // Inbox, and not limited to other accounts.
+  const agents = await db.select({ id: accessCredentials.id, name: accessCredentials.name }).from(accessCredentials)
+    .innerJoin(accessWorkspaceGrants, eq(accessWorkspaceGrants.credentialId, accessCredentials.id))
+    .where(and(eq(accessCredentials.organizationId, thread.organizationId), eq(accessCredentials.kind, 'agent'),
+      isNull(accessCredentials.revokedAt), eq(accessWorkspaceGrants.workspaceId, thread.workspaceId),
+      inArray(accessWorkspaceGrants.role, ['editor', 'supervisor']),
+      sql`'inbox:read' = any(${accessCredentials.scopes})`,
+      or(isNull(accessWorkspaceGrants.accountScope), sql`${thread.accountId}::uuid = any(${accessWorkspaceGrants.accountScope})`)));
+  const byName = (a: Assignee, b: Assignee) => a.name.localeCompare(b.name);
+  return [...members.sort(byName), ...agents.map(agent => ({ ...agent, type: 'agent' as const })).sort(byName)];
 }
 
-export async function assignThread(db: Database, human: Human, threadId: string, userId: string | null, mode: Mode, idempotency?: Idempotency, workspaceId?: string) {
+type Assignee = { id: string; name: string; type: 'member' | 'agent' };
+
+export async function assignThread(db: Database, human: Human, threadId: string, assignee: { userId?: string | null; agentId?: string | null },
+  mode: Mode, idempotency?: Idempotency, workspaceId?: string) {
   requireScope(human, 'inbox:assign');
+  if (assignee.userId && assignee.agentId) throw new AppError(400, 'Assign a member or an agent, not both.');
+  const userId = assignee.userId || null;
+  const agentId = assignee.agentId?.toLowerCase() || null;
   await db.transaction(async tx => {
     const { thread } = await threadAccess(tx, human, threadId, mode, false, workspaceId);
     const workspace = await mutableThreadWorkspace(tx, human, thread, 'approve');
     return writeOnce(tx, human, workspace.organizationId, workspaceId ? `POST /api/v1/workspaces/${thread.workspaceId}/conversations/${thread.id}/assign`
       : `POST /api/v1/inbox/${thread.id}/assign`, idempotency, async () => {
-      if (userId) {
+      if (userId || agentId) {
         const eligible = await inboxAssignees(tx, human, threadId, mode);
-        if (!eligible.some(user => user.id === userId)) throw new AppError(409, 'That member cannot access this conversation.');
+        const wanted = userId ? { id: userId, type: 'member' } : { id: agentId, type: 'agent' };
+        if (!eligible.some(item => item.id === wanted.id && item.type === wanted.type)) {
+          throw new AppError(409, userId ? 'That member cannot access this conversation.' : 'That agent cannot access this conversation.');
+        }
       }
-      await tx.update(inboxThreads).set({ assignedTo: userId }).where(eq(inboxThreads.id, thread.id));
+      await tx.update(inboxThreads).set({ assignedTo: userId, assignedAgentId: agentId }).where(eq(inboxThreads.id, thread.id));
       await publishEvent(tx, thread, 'inbox.conversation.assigned', { accountId: thread.accountId });
     });
   });
