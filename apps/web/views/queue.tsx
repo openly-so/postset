@@ -2,11 +2,12 @@ import { FileText, ListOrdered, MoreHorizontal, PenLine, Play, Plus, Send } from
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { request, type Workspace } from '../client.ts';
 import { EmptyState, NetworkStack, PageHeader, Segmented, networkName, relativeTime } from '../ui.tsx';
-import { clock } from './calendar.tsx';
+import { AccountFilter, RailSlot, clock } from './calendar.tsx';
 import type { Draft } from './composer.tsx';
 import { Modal } from './dashboard.tsx';
 import { dateKey, type Publication } from './publications.tsx';
 import { dayLabel, groupByDay, splitQueue } from './queue-groups.ts';
+import { useAccounts } from './social.tsx';
 import { PostStatus, title } from './today.tsx';
 
 type Tab = 'queue' | 'drafts' | 'sent';
@@ -24,9 +25,19 @@ export function QueuePage({ workspace, posts, drafts, hour12, edit, viewPost, ne
   const [menu, setMenu] = useState<string>();
   const [action, setAction] = useState<Action>();
   const trigger = useRef<HTMLElement | null>(null);
+  const [hidden, setHidden] = useState<Set<string>>(() => new Set(JSON.parse(localStorage.getItem(`postset.hidden.${workspace.id}`) ?? '[]')));
+  const [showAll, setShowAll] = useState(false);
+  const accounts = useAccounts(workspace.id)?.result?.accounts ?? [];
+  useEffect(() => { localStorage.setItem(`postset.hidden.${workspace.id}`, JSON.stringify([...hidden])); }, [hidden, workspace.id]);
   const now = new Date();
   const todayKey = dateKey(now, zone);
-  const { queued, attention, sent } = splitQueue(posts, now);
+  const all = splitQueue(posts, now);
+  const { queued, attention, sent } = splitQueue(posts.filter(post => !post.targets.length || post.targets.some(target => !hidden.has(target.accountId))), now);
+  // Counted before filtering, so an unchecked account still shows how many posts it has in this tab.
+  const counts = new Map<string, number>();
+  for (const post of tab === 'sent' ? all.sent : [...all.queued, ...all.attention]) {
+    for (const id of new Set(post.targets.map(target => target.accountId))) counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
   const sortedDrafts = [...drafts].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
   const shortDate = (value: string) => new Intl.DateTimeFormat('en-US', {
     timeZone: zone, month: 'short', day: 'numeric', year: dateKey(value, zone).slice(0, 4) === todayKey.slice(0, 4) ? undefined : 'numeric',
@@ -37,6 +48,11 @@ export function QueuePage({ workspace, posts, drafts, hour12, edit, viewPost, ne
   function ask(next: Action) {
     trigger.current = document.activeElement as HTMLElement | null;
     setAction(next);
+  }
+  function toggleAccount(id: string) {
+    setHidden(previous => { const next = new Set(previous); if (next.has(id)) next.delete(id); else next.add(id); return next; });
+    setLimit(sentStep);
+    setMenu(undefined);
   }
   function close() {
     setAction(undefined);
@@ -70,8 +86,19 @@ export function QueuePage({ workspace, posts, drafts, hour12, edit, viewPost, ne
   const days = (list: Publication[]) => groupByDay(list, value => dateKey(value, zone))
     .map(group => <Group key={group.key} heading={dayLabel(group.key, todayKey)}>{group.posts.map(post => postRow(post))}</Group>);
   const empty = (icon: ReactNode, heading: string, text: string) => <div className="q-empty"><EmptyState icon={icon} title={heading} text={text} /></div>;
+  const filtered = (icon: ReactNode) => empty(icon, 'No posts for these accounts', 'Turn on more accounts in the sidebar to see their posts.');
+  const queueEmpty = () => {
+    if (queued.length) return null;
+    if (!attention.length && (all.queued.length || all.attention.length)) return filtered(<ListOrdered size={17} />);
+    // Needs attention is on screen and only the filter emptied the days below it.
+    if (attention.length && all.queued.length) return null;
+    return empty(<ListOrdered size={17} />, 'Nothing in the queue', 'Scheduled posts show up here, day by day.');
+  };
 
   return <>
+    <RailSlot>{accounts.length > 0 && <AccountFilter accounts={showAll ? accounts : accounts.slice(0, 6)} total={accounts.length} hidden={hidden}
+      counts={counts} label="Posts" workspace={workspace.name} toggle={toggleAccount}
+      more={accounts.length > 6 && !showAll ? () => setShowAll(true) : undefined} />}</RailSlot>
     <PageHeader title="Queue" subtitle={`Times in ${zone}`}>
       <div className="q-actions">
         <Segmented<Tab> label="Queue view" value={tab} onChange={next => { setMenu(undefined); setTab(next); }} options={[
@@ -86,13 +113,13 @@ export function QueuePage({ workspace, posts, drafts, hour12, edit, viewPost, ne
       {tab === 'queue' && <>
         {attention.length > 0 && <Group heading="Needs attention">{attention.map(post => postRow(post, true))}</Group>}
         {days(queued)}
-        {!queued.length && empty(<ListOrdered size={17} />, 'Nothing in the queue', 'Scheduled posts show up here, day by day.')}
+        {queueEmpty()}
       </>}
       {tab === 'drafts' && (sortedDrafts.length ? <ul className="q-list" aria-label="Drafts">{sortedDrafts.map(draftRow)}</ul>
         : empty(<PenLine size={17} />, 'No drafts', 'Ideas you save without a date show up here.'))}
       {tab === 'sent' && <>
         {days(sent.slice(0, limit))}
-        {!sent.length && empty(<Send size={17} />, 'Nothing sent yet', 'Published posts show up here.')}
+        {!sent.length && (all.sent.length ? filtered(<Send size={17} />) : empty(<Send size={17} />, 'Nothing sent yet', 'Published posts show up here.'))}
         {sent.length > limit && <button type="button" className="btn q-more" onClick={() => setLimit(value => value + sentStep)}>Show more</button>}
       </>}
     </div>
