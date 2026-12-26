@@ -50,7 +50,7 @@ const keyOf = (date: Date) => date.toISOString().slice(0, 10);
 const addDays = (date: Date, days: number) => new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + days));
 const fmt = (options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', ...options });
 const pad = (value: number) => String(value).padStart(2, '0');
-function clock(at: Date, timezone: string, hour12: boolean) {
+export function clock(at: Date, timezone: string, hour12: boolean) {
   const { h, min } = zoned(at, timezone);
   if (!hour12) return `${pad(h)}:${pad(min)}`;
   return `${h % 12 || 12}:${pad(min)}${h < 12 ? 'a' : 'p'}`;
