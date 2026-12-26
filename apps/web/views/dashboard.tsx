@@ -1,6 +1,6 @@
 import { Temporal } from '@js-temporal/polyfill';
 import {
-  CalendarDays, ChartColumn, Check, ChevronsUpDown, CircleCheck, Inbox, LogOut, Plus, Search, SlidersVertical, Sun,
+  CalendarDays, ChartColumn, Check, ChevronsUpDown, CircleCheck, Inbox, ListOrdered, LogOut, Plus, Search, SlidersVertical, Sun,
   User, UserPlus, X,
 } from 'lucide-react';
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
@@ -21,8 +21,10 @@ import { setupKey } from './accounts.tsx';
 import { Settings, settingsSections, type Section } from './settings.tsx';
 import { LifecycleForm } from './workspace-lifecycle.tsx';
 import { AnalyticsPage } from './analytics-page.tsx';
+import { QueuePage } from './queue.tsx';
+import { splitQueue } from './queue-groups.ts';
 
-type Page = 'today' | 'calendar' | 'inbox' | 'approvals' | 'analytics' | 'settings';
+type Page = 'today' | 'calendar' | 'queue' | 'inbox' | 'approvals' | 'analytics' | 'settings';
 const sectionKey = (name: string) => name.toLowerCase().replaceAll(' ', '-');
 
 export function Modal({ title, children, onClose, onDismiss = onClose, dismissOnBackdrop, wide, className = '' }: {
@@ -106,7 +108,7 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
   const [selected, setSelected] = useState(params.get('workspace') ?? localStorage.getItem('postset.workspace') ?? '');
   const requested = settingsSections.flatMap(group => group.items).find(name => sectionKey(name) === params.get('settings'));
   const initialSection = requested === 'Billing' && !cloud ? 'Profile' : requested;
-  const linked = (['today', 'calendar', 'inbox', 'approvals', 'analytics'] as const).find(name => name === params.get('view'));
+  const linked = (['today', 'calendar', 'queue', 'inbox', 'approvals', 'analytics'] as const).find(name => name === params.get('view'));
   const [page, setPage] = useState<Page>(initialSection ? 'settings' : linked ?? 'today');
   const [section, setSection] = useState<Section>(initialSection ?? 'Profile');
   const [calendarRange, setCalendarRange] = useState<{ start: string; days: number }>();
@@ -221,11 +223,12 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
   const nav = [
     { id: 'today', title: 'Today', icon: Sun },
     { id: 'calendar', title: 'Calendar', icon: CalendarDays },
+    { id: 'queue', title: 'Queue', icon: ListOrdered, badge: splitQueue(publications, new Date()).queued.length, quiet: true },
     ...(inbox ? [{ id: 'inbox', title: 'Inbox', icon: Inbox, badge: counts.unread }] : []),
     ...(workspace?.capabilities.reviewPosts.allowed ? [{ id: 'approvals', title: 'Approvals', icon: CircleCheck, badge: reviewCount }] : []),
     { id: 'analytics', title: 'Analytics', icon: ChartColumn },
     { id: 'settings', title: 'Settings', icon: SlidersVertical },
-  ] as { id: Page; title: string; icon: typeof Sun; badge?: number }[];
+  ] as { id: Page; title: string; icon: typeof Sun; badge?: number; quiet?: boolean }[];
 
   if (!workspace) {
     return <main className="waiting"><Logo /><p role={message ? 'alert' : 'status'}>{message || 'Loading your workspace…'}</p></main>;
@@ -239,8 +242,8 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
           <div className="rail-brand"><Logo /><span className="ws-pill">{shortName}</span></div>
           {canWrite && <button className="new-post" onClick={() => edit(resumable())}><Plus size={16} strokeWidth={2.4} />New post</button>}
           <nav aria-label="Main" className="main-nav">
-            {nav.map(({ id, title, icon: Icon, badge }) => <button key={id} aria-current={page === id ? 'page' : undefined} onClick={() => go(id)}>
-              <Icon size={18} strokeWidth={2} />{title}{!!badge && <span className="nav-badge">{badge}</span>}
+            {nav.map(({ id, title, icon: Icon, badge, quiet }) => <button key={id} aria-current={page === id ? 'page' : undefined} onClick={() => go(id)}>
+              <Icon size={18} strokeWidth={2} />{title}{!!badge && <span className={quiet ? 'nav-badge quiet' : 'nav-badge'}>{badge}</span>}
             </button>)}
           </nav>
         </div>
@@ -273,6 +276,8 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
         organizationAdmin={organizationAdmin} inbox={inbox} go={go} newPost={() => edit(resumable())} edit={edit} viewPost={viewPost} invite={openInvite} />}
       {page === 'calendar' && <CalendarPage key={workspace.id} onRange={setCalendarRange} workspace={workspace} drafts={visibleDrafts} posts={publications} edit={edit}
         viewPost={viewPost} sunday={sunday} hour12={hour12} newPost={() => edit(resumable())} />}
+      {page === 'queue' && <QueuePage key={workspace.id} workspace={workspace} posts={publications} drafts={visibleDrafts} hour12={hour12} edit={edit}
+        viewPost={viewPost} newPost={canWrite ? () => edit(resumable()) : undefined} changed={() => setRevision(value => value + 1)} />}
       {page === 'inbox' && !inbox && (cloud && workspace.capabilities.inbox.code === 'inbox_unavailable'
         ? <InboxLocked key={workspace.id} workspace={workspace} identity={me} go={go} />
         : <p className="notice page-message">{workspace.capabilities.inbox.reason}</p>)}

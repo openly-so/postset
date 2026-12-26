@@ -13,7 +13,7 @@ import { usePulse } from './analytics.tsx';
 
 type Thread = { id: string; author: string; snippet: string; provider: string; updatedAt: string; assignedTo: string | null; resolvedAt: string | null };
 type Activity = { agent: string; text: string; at: string };
-export type Go = (page: 'today' | 'calendar' | 'inbox' | 'approvals' | 'analytics' | 'settings', section?: string) => void;
+export type Go = (page: 'today' | 'calendar' | 'queue' | 'inbox' | 'approvals' | 'analytics' | 'settings', section?: string) => void;
 
 const statusPill: Record<string, [Tone, string]> = {
   published: ['green', 'Published'], partially_published: ['orange', 'Partly published'], pending_approval: ['orange', 'Waiting approval'],
