@@ -187,8 +187,10 @@ export function makeApp(db: Database, config: Config, vault: Vault, storage?: St
         context.set('human', principal);
         return next();
       }
-      const session = await auth.api.getSession({ headers: context.req.raw.headers });
+      const { headers: renewed, response: session } = await auth.api.getSession({ headers: context.req.raw.headers, returnHeaders: true });
       if (!session) throw new AppError(401, 'Sign in to continue');
+      // The renewed cookie has to reach the browser, not only the database row.
+      for (const cookie of renewed.getSetCookie()) context.header('Set-Cookie', cookie, { append: true });
       if (config.smtp && !session.user.emailVerified) throw new AppError(403, 'Verify your email first');
       const limited = await limiter.principal(context, session.user);
       if (limited) return limited;

@@ -11,7 +11,8 @@ export type Signal = { workspaceId: string; accountId?: string; inbox: boolean }
 
 export async function subscribe(db: Database, config: Config, vault: Vault, headers: Headers): Promise<Subscription | undefined> {
   if (headers.get('origin') !== config.appUrl || headers.get('upgrade')?.toLowerCase() !== 'websocket') return;
-  const session = await makeAuth(db, config, vault).api.getSession({ headers });
+  // A WebSocket handshake can't hand the renewed cookie to the browser, so it must not use up the renewal.
+  const session = await makeAuth(db, config, vault).api.getSession({ headers, query: { disableRefresh: true } });
   if (!session || (config.smtp && !session.user.emailVerified)) return;
   try {
     const member = await organizationFor(db, session.user);
