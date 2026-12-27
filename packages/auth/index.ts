@@ -62,7 +62,12 @@ export function makeAuth(db: Database, config: Config, vault: Vault) {
     } : undefined,
     account: { accountLinking: { enabled: true, trustedProviders: ['google'] } },
     rateLimit: { enabled: true, storage: 'database', window: config.rateLimit.window, max: config.rateLimit.authRead },
-    session: { additionalFields: { location: { type: 'string', required: false, input: false } } },
+    session: {
+      // 400 days is the longest cookie life browsers and Better Auth accept; it renews with use, at most once a day.
+      expiresIn: 60 * 60 * 24 * 400,
+      updateAge: 60 * 60 * 24,
+      additionalFields: { location: { type: 'string', required: false, input: false } },
+    },
     databaseHooks: {
       session: {
         create: {
