@@ -64,7 +64,7 @@ export function SocialSettings({ workspace, notice }: { workspace: Workspace; no
         <Network provider={account.provider} />
         <div><strong>{account.label}</strong><p>{account.username ? `@${account.username}` : account.provider}</p></div>
         <span className="pill">{account.canPublish ? 'Connected' : account.status === 'disconnected' ? 'Disconnected' : 'Reconnect to publish'}</span>
-        {(account.inboxEnabled ? account.capabilities.disableInbox.allowed : account.capabilities.enableInbox.allowed) && <button className="secondary" disabled={!!busy}
+        {workspace.capabilities.inbox.allowed && (account.inboxEnabled ? account.capabilities.disableInbox.allowed : account.capabilities.enableInbox.allowed) && <button className="secondary" disabled={!!busy}
           onClick={() => void act(account.id, async () => {
             await request(`/api/v1/workspaces/${workspace.id}/accounts/${account.id}/inbox`, { enabled: !account.inboxEnabled });
             update(value => value + 1);

@@ -35,7 +35,7 @@ function AccountMenu({ account, workspace, changed, fail }: { account: Account; 
   return <span className="sec-menu-wrap"><button type="button" className="sec-more" aria-label={`Options for ${account.label}`} aria-expanded={open} onClick={() => setOpen(!open)}>
     <MoreHorizontal size={16} /></button>
     {open && <span className="sec-menu" role="menu">
-      {inbox.allowed && <button type="button" role="menuitem" onClick={() => void run(() =>
+      {workspace.capabilities.inbox.allowed && inbox.allowed && <button type="button" role="menuitem" onClick={() => void run(() =>
         request(`/api/v1/workspaces/${workspace.id}/accounts/${account.id}/inbox`, { enabled: !account.inboxEnabled }))}>
         {account.inboxEnabled ? 'Pause inbox' : 'Turn on inbox'}</button>}
       {account.capabilities.disconnect.allowed && <button type="button" role="menuitem" className="danger" onClick={() => {
@@ -106,7 +106,8 @@ export function AccountGroups({ workspace, setup = false, onCount, chooser = fal
               <small>{[account.username ? `@${account.username.replace(/^@/, '')}` : provider === 'linkedin' ? 'Company page' : networkName(provider),
                 account.followers != null ? `${compact(account.followers)} followers` : ''].filter(Boolean).join(' · ')}</small></span>
             <span className="acc-usage">{usage(account)}</span>
-            {provider === 'x' && !setup && canEdit && <XChat account={account} workspaceId={workspace.id} />}
+            {!setup && workspace.capabilities.inbox.allowed && account.capabilities.manageXChat.allowed &&
+              <XChat account={account} workspaceId={workspace.id} />}
             {reconnect ? <span className="pill pill-red">Reconnect needed</span> : <span className="pill pill-green"><Check size={12} strokeWidth={3} />Connected</span>}
             {(reconnect || account.needsMediaReconnect) && account.capabilities.reconnect.allowed &&
               <button type="button" className="btn btn-dark btn-sm" disabled={!!busy} onClick={() => void connect(provider)}>

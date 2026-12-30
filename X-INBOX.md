@@ -5,7 +5,7 @@
 Use one installation per X app and webhook. Keep the existing OAuth client (`X_CLIENT_ID`, `X_CLIENT_SECRET`), redirect `<APP_URL>/api/v1/social/callback/x`, and signed `<APP_URL>/webhooks/x` including CRC. Do not recreate the webhook or provision keys during this upgrade. Run `npm ci` and `npm run db:migrate` before starting the new API and workers. [0036](packages/database/migrations/0036_x_inbox.sql) does not activate Chat for existing accounts.
 
 - **Self-hosted:** follow the [Docker or Worker instructions](README.md). Run both Node services, or the Worker with its scheduled handler. No Stripe setup, plan or credits required. Supply server settings to both processes; for Workers use secret bindings. Keep the deployment encryption key stable and follow the README rotation procedure, including the private inbox and cancellation envelopes.
-- **Cloud:** keep Chat disabled until the gates below are met. Starter, Pro and Agency include X DMs while an active or trialing subscription has a known price and has not ended. Starter does not include public Inbox or other providers' messages. An explicit `costs.x.publish` in `POSTSET_CREDIT_POLICY` is required. Each received DM costs one X publication per organization per external account and message, even if nobody replies. Every manual reply sent by Postset costs one X publication in its originating organization. External sends and echoes are free. This is separate from [X Activity pricing](https://docs.x.com/x-api/activity/event-pricing).
+- **Cloud:** keep Chat disabled until the gates below are met. X DMs require a current plan with Social Inbox (Pro or Agency), active or trialing with a known price. Starter can publish on X but has no Inbox. Downgrading ends the organization's consent periods and removes its references. Shared subscriptions stay in place for other authorized organizations. Upgrading again requires fresh consent. An explicit `costs.x.publish` in `POSTSET_CREDIT_POLICY` is required. Each received DM costs one X publication per organization per external account and message, even if nobody replies. Every manual reply sent by Postset costs one X publication in its originating organization. External sends and echoes are free. This is separate from [X Activity pricing](https://docs.x.com/x-api/activity/event-pricing).
 
 | Setting | Source |
 | --- | --- |
@@ -69,7 +69,7 @@ Apply [0037](packages/database/migrations/0037_x_delivery.sql) after 0036. It ad
 
 Use `?reply=failed`, `lost`, `lost-before`, `delayed`, `uncertain` or `sentinel` to exercise reply recovery and pagination in the fixture. The browser only clears the draft on confirmed delivery. A status check uses the original attempt and never sends to X.
 
-Use `/starter?view=inbox` and `/starter?settings=accounts` to check the Starter admin flow with synthetic consent and no external connections.
+Use `/starter?view=inbox` and `/starter?settings=accounts&xChat=studio` to check the locked view and absence of DM controls. Replace `starter` with `pro` or `agency` to check account consent. These fixtures have no external connections.
 
 Open `/recovery` on the same local fixture to inspect organization recovery. `tests/x-connected-fixture.ts` uses fresh receiver sessions and a simulated server envelope following the [XDK delivery fixture](https://github.com/xdevplatform/chat-xdk/blob/main/crates/wasm/js/tests/frame.mjs). Both the Node and Worker checks use the production key resolvers against synthetic records. No registration or live service is required.
 

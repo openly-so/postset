@@ -14,12 +14,15 @@ const js = await build({ loader: { '.html': 'text' }, jsx: 'automatic', bundle: 
     const scenario=new URLSearchParams(location.search).get('reply');
     const requests=[];
     let receipt, sends=0;
-    const starter = location.pathname === '/starter';
+    const plan = location.pathname.slice(1);
+    const dashboard = ['starter','pro','agency'].includes(plan);
+    const starter = plan === 'starter';
     const yes={allowed:true}, no={allowed:false,code:'inbox_unavailable'};
+    const inbox = starter ? no : yes;
     const workspace={id:'demo',role:'admin',name:'Studio',status:'active',timezone:'UTC',
-      capabilities:{inbox:no,xChat:yes,connectAccount:yes,manage:yes,reviewPosts:yes,createDraft:yes}};
+      capabilities:{inbox,connectAccount:yes,manage:yes,reviewPosts:yes,createDraft:yes,schedule:yes,publish:yes,requestApproval:no}};
     const identity={user:{id:'demo',name:'Manager',email:'manager@fixture.invalid'},organization:{role:'admin',name:'Studio',organizationId:'demo'},
-      plan:{id:'starter',interval:'month',inbox:false}};
+      plan:{id:plan,interval:'month',inbox:inbox.allowed}};
     let optedIn=false;
     window.replyFixture={requests, get sends(){return sends}, finish:()=>release?.()};
     window.addEventListener('keydown', e=>{
@@ -29,21 +32,24 @@ const js = await build({ loader: { '.html': 'text' }, jsx: 'automatic', bundle: 
     const incoming=(id,text)=>({id,direction:'inbound',status:'received',text,createdAt:'2026-03-20T10:00:00Z'});
     window.fetch=async (url, opts)=>{
       const input=opts?.body ? JSON.parse(opts.body):{};
-      if(starter){
+      if(dashboard){
+        if(starter && (url.includes('/x-chat') || url.includes('/api/v1/inbox'))){
+          requests.push(url);throw Error('Inbox not allowed');
+        }
         if(url.endsWith('/workspaces'))return Response.json({workspaces:[workspace]});
         if(url.endsWith('/drafts'))return Response.json({drafts:[]});
         if(url.startsWith('/api/v1/publications?'))return Response.json({posts:[],pagination:{next_cursor:null}});
         if(url.endsWith('/accounts'))return Response.json({providers:[{id:'x',label:'X'}],accounts:[
           {id:'studio',provider:'x',label:'Studio',status:'connected',canPublish:true,needsMediaReconnect:true,
-            capabilities:{enableInbox:no,disconnect:yes,reconnect:yes}},
+            capabilities:{enableInbox:inbox,manageXChat:inbox,disconnect:yes,reconnect:yes,schedule:yes,publish:yes,requestApproval:no}},
           {id:'other',provider:'facebook',label:'Other network',status:'connected',canPublish:true,
-            capabilities:{enableInbox:no,disconnect:yes,reconnect:yes}}]});
+            capabilities:{enableInbox:inbox,manageXChat:no,disconnect:yes,reconnect:yes,schedule:yes,publish:yes,requestApproval:no}}]});
         if(url.endsWith('/studio/x-chat')){
           if(input.action==='enable' && input.consent==='fixture')optedIn=true;
           return Response.json({state:optedIn?'active':'off',period:'current',sync:optedIn?'active':'off',cost:3,configured:true,
             canManage:true,canReply:optedIn,consent:'fixture'});
         }
-        if(url.includes('/api/v1/inbox')){requests.push('public-inbox');throw Error('Public Inbox not allowed');}
+        if(url.startsWith('/api/v1/inbox?'))return Response.json({threads:[],counts:{open:0,unread:0},accounts:{}});
       }
       if(url.endsWith('/conversations'))return Response.json(choices);
       if(url.endsWith('/messages')){
@@ -81,7 +87,7 @@ const js = await build({ loader: { '.html': 'text' }, jsx: 'automatic', bundle: 
       const paused=url.includes('/design/');
       return Response.json({state:paused?'paused':'active',period:'current',sync:paused?'off':'active',cost:3,configured:true,canManage:true,canReply:!paused,consent:'fixture'});
     };
-    createRoot(document.querySelector('main')).render(starter
+    createRoot(document.querySelector('main')).render(dashboard
       ? <Dashboard identity={identity} cloud /> : location.pathname === '/recovery'
       ? <WorkspaceRecovery organizationId="example" revision={0} changed={()=>{}} />
       : <section className="ib-list card"><header><h1>Inbox</h1></header><div className="ib-rows">

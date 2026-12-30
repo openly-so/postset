@@ -23,7 +23,7 @@ import { pinterestVideoScope } from '../social/pinterest.ts';
 import { entitlement } from '../billing/service.ts';
 import { capabilityFor, onlyHuman, requireScope } from './access.ts';
 import { publishingAvailability, requireConnectionManagement, requireInboxAccess, schedulingCapabilities } from './workspace-capabilities.ts';
-import { AppError, mutableWorkspace, requireWorkspaceOperation, workspaceAccess, type Access, type Human, type WorkspaceAccess } from './identity.ts';
+import { AppError, mutableWorkspace, requireActiveWorkspace, requireWorkspaceOperation, workspaceAccess, type Access, type Human, type WorkspaceAccess } from './identity.ts';
 import { memoize } from '../database/request-cache.ts';
 
 export const canAccessAccount = (access: Access, accountId: string) => access.accountScope === null || access.accountScope.includes(accountId);
@@ -168,6 +168,8 @@ function accountActions(account: AccountState & { inboxEnabled: boolean }, human
       if (account.provider !== 'x') throw new AppError(409, 'Use an X account.', 'provider_unavailable');
       requireScope(human, 'inbox:x_manage');
       requireWorkspaceOperation(workspace, human.delegation ? 'approve' : 'manage');
+      requireActiveWorkspace(workspace);
+      requireInboxAccess(workspace, inboxEntitled);
     }),
     readDirectMessages: capabilityFor(() => {
       requireScope(human, 'inbox:read');

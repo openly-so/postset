@@ -35,9 +35,8 @@ async function scoped(tx: DatabaseTransaction, human: Human, ids: Ids, action: '
     eq(socialAccounts.organizationId, workspace.organizationId), eq(socialAccounts.workspaceId, workspace.id), eq(socialAccounts.provider, 'x'))).for('update');
   if (!account) throw new AppError(404, 'Account unavailable.');
   const [chat] = await tx.select().from(access).where(eq(access.accountId, ids.accountId)).for('update');
-  const entitled = (await entitlement(tx, workspace.organizationId, services.config.mode ?? 'self-hosted')).xChat;
-  if (action !== 'manage' && workspace.role !== 'admin') requireInboxAccess(workspace, entitled);
-  const connected = account.status === 'connected' && entitled;
+  requireInboxAccess(workspace, (await entitlement(tx, workspace.organizationId, services.config.mode ?? 'self-hosted')).inbox);
+  const connected = account.status === 'connected';
   return { account, workspace, chat, connected };
 }
 
@@ -255,15 +254,15 @@ export async function replyChat(db: Database, human: Human, ids: Ids, input: Rep
     await lockUsage(tx, organizationId);
     const [prior] = await tx.select().from(operations).where(and(eq(operations.organizationId, organizationId),
       eq(operations.operation, 'x_send'), eq(operations.messageId, input.requestId)));
-    if (prior) {
+    if (prior || input.checkOnly) {
       const current = await scoped(tx, human, ids, 'compose', services);
+      if (!prior) return { prior: { status: 'not_found' as const } };
       if (prior.actor !== human.id || !prior.requestDigest || prior.period !== current.chat?.period ||
         await services.vault.open(prior.requestDigest, `x-request:${organizationId}:${prior.id}`) !== digest) {
         throw new AppError(409, 'This request identifier was used for another reply.');
       }
       return { prior: { id: prior.id, status: prior.status } };
     }
-    if (input.checkOnly) return { prior: { status: 'not_found' as const } };
     const { account, target } = await replyTarget(tx, human, ids, services, input.id);
     if (target.request && !target.accepted) throw new AppError(409, 'Accept this request before replying.');
     const id = crypto.randomUUID();

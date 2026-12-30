@@ -30,7 +30,7 @@ export async function affordable(tx: DatabaseTransaction, organizationId: string
 export async function mayActivate(tx: DatabaseTransaction, organizationId: string, config: EnabledSocial) {
   const cost = costOfDM(config);
   if (cost === undefined || !consentVersion(config)) throw new AppError(409, 'X Chat is not configured.');
-  if (!(await entitlement(tx, organizationId, config.mode ?? 'self-hosted')).xChat) throw new AppError(403, 'X direct messages require an active plan.');
+  if (!(await entitlement(tx, organizationId, config.mode ?? 'self-hosted')).inbox) throw new AppError(403, 'Your Cloud plan does not include Inbox.', 'inbox_unavailable');
   if (!await affordable(tx, organizationId, cost)) throw new AppError(409, 'Add credits before enabling X direct messages.');
   return cost;
 }

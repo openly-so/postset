@@ -535,10 +535,14 @@ test('workspace Inbox catalog delivers private messages and enforces REST and MC
     } finally { await settings.close(); }
 
     const cloud = { ...config, mode: 'cloud' as const, encryptionKey: randomToken(), policy: { version: 'test', costs: { x: { publish: 3 } } } };
-    const cloudApp = makeApp(db, cloud, vault, undefined, social);
+    const storage = { async put() {}, async delete() {}, async get() { return null; } };
+    const cloudApp = makeApp(db, cloud, vault, storage, social);
     const organizationId = workspace.organizationId;
     const startsAt = new Date(Date.now() - 60000), endsAt = new Date(Date.now() + 86400000);
-    await db.insert(planPrices).values({ plan: 'starter', interval: 'month', currency: 'usd', amount: 900, stripePriceId: 'price_fixture' });
+    await db.insert(planPrices).values([
+      { plan: 'starter', interval: 'month', currency: 'usd', amount: 900, stripePriceId: 'price_fixture' },
+      { plan: 'pro', interval: 'month', currency: 'usd', amount: 1900, stripePriceId: 'price_pro' },
+    ]);
     await db.insert(billingCustomers).values({ organizationId, stripeCustomerId: 'cus_fixture' });
     await db.insert(billingSubscriptions).values({ organizationId, id: 'sub_fixture', status: 'active', stripePriceId: 'price_fixture', startsAt, endsAt });
     await db.insert(creditBuckets).values({ organizationId, startsAt, expiresAt: endsAt, granted: 3, available: 3, kind: 'standard', key: 'initial' });
@@ -552,13 +556,33 @@ test('workspace Inbox catalog delivers private messages and enforces REST and MC
       const get = (url: string, status = 200) => expect(call(url, owner, undefined, crypto.randomUUID(), cloudApp), status);
       const space = (await get(path)).workspace;
       assert.equal(space.capabilities.inbox.allowed, false);
-      assert.equal(space.capabilities.xChat.allowed, true);
+      assert.ok(!('xChat' in space.capabilities));
+      await get(`${api}/inbox?workspaceId=${workspace.id}`, 403);
+      await web(undefined, 403);
       await get(`${endpoint}/messages`, 403);
-      await db.update(billingSubscriptions).set({ endsAt: startsAt }).where(eq(billingSubscriptions.organizationId, organizationId));
-      assert.equal((await web()).configured, false);
-      assert.equal((await web()).consent, undefined);
-      await web({ action: 'enable' }, 409);
+      await expect(call(`${endpoint}/reply`, owner, { checkOnly: true, requestId: crypto.randomUUID(), id: crypto.randomUUID(), text: 'blocked' },
+        crypto.randomUUID(), cloudApp), 403);
+      for (const action of ['enable', 'reactivate']) {
+        await web({ action }, 403);
+        await manager.tool('manage_x_chat', { ...ids, action }, 'inbox_unavailable');
+      }
+      await manager.tool('manage_x_chat', { ...ids, action: 'status' }, 'inbox_unavailable');
+      const textOnly = await account('x', '303');
+      const caps = `${path}/social-accounts/${textOnly.id}/capabilities`;
+      const starter = await get(caps);
+      assert.equal(starter.capabilities.manageXChat.code, 'inbox_unavailable');
+      assert.ok(starter.capabilities.publish.allowed && starter.capabilities.schedule.allowed);
+      const unpriced = makeApp(db, { ...cloud, policy: { version: 'test', costs: {} } }, vault, storage, social);
+      const blocked = await expect(call(caps, owner, undefined, crypto.randomUUID(), unpriced));
+      assert.equal(blocked.capabilities.publish.code, 'publishing_disabled');
+      assert.equal(blocked.capabilities.schedule.code, 'publishing_disabled');
+      assert.equal(blocked.capabilities.requestApproval.code, 'approval_not_required');
+      await db.update(billingSubscriptions).set({ endsAt: startsAt, stripePriceId: 'price_pro' }).where(eq(billingSubscriptions.organizationId, organizationId));
+      await web(undefined, 403);
+      await web({ action: 'enable' }, 403);
       await db.update(billingSubscriptions).set({ endsAt, status: 'trialing' }).where(eq(billingSubscriptions.organizationId, organizationId));
+      assert.ok((await get(path)).workspace.capabilities.inbox.allowed);
+      assert.ok((await get(caps)).capabilities.manageXChat.allowed);
       const initial = await web();
       assert.equal(initial.cost, 3);
       const enabled = await web({ action: 'enable', consent: initial.consent });

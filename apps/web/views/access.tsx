@@ -233,7 +233,8 @@ function RegisterAgent({ workspaces, close, done }: { workspaces: Workspace[]; c
     })} /></div>
     <label className="field">Role<select className="input select" value={role} onChange={event => setRole(event.target.value as Grant['role'])}>
       <option value="editor">Editor</option><option value="supervisor">Supervisor</option><option value="viewer">Viewer</option></select></label>
-    {role === 'supervisor' && <label><input type="checkbox" name="xManage" /> Manage X direct message settings only. Activation still requires an admin.</label>}
+    {role === 'supervisor' && usable.some(workspace => workspace.capabilities.inbox.allowed) &&
+      <label><input type="checkbox" name="xManage" /> Manage X direct message settings only. Activation still requires an admin.</label>}
     {error && <p className="error" role="alert">{error}</p>}
     <div className="sec-dialog-actions"><button type="button" className="btn" onClick={close}>Cancel</button>
       <button className="btn btn-dark" disabled={busy}>{busy ? 'Registering…' : 'Register agent'}</button></div>

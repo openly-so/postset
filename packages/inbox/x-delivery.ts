@@ -67,7 +67,7 @@ export async function stageChat(db: Database, config: Config, raw: unknown) {
     let originalEligible = false;
     for (const { ref, account, chat } of targets) {
       if (Math.min(+createdAt,+at) < Math.max(+ref.since,+chat.since) || !chatScopes.every(scope => account.scopes.includes(scope)) ||
-          !(await entitlement(tx, ref.organizationId, config.mode)).xChat) continue;
+          !(await entitlement(tx, ref.organizationId, config.mode)).inbox) continue;
       if (origin?.accountId === account.id) {
         if (origin.period !== chat.period) continue;
         originalEligible = true;
@@ -264,7 +264,7 @@ type Group = { org: string; user: string; sequence: string };
 async function eligible(tx: DatabaseTransaction, services: SocialServices, group: Group, claim: string) {
   const { config } = services;
   const version = consentVersion(config);
-  if (!version || !(await entitlement(tx, group.org, config.mode ?? 'self-hosted')).xChat) return [];
+  if (!version || !(await entitlement(tx, group.org, config.mode ?? 'self-hosted')).inbox) return [];
   const now = new Date();
   const rows = await tx.select({ item: items, account: socialAccounts }).from(items)
     .innerJoin(access, and(eq(access.accountId, items.accountId), eq(access.period, items.period)))

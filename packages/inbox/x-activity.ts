@@ -113,7 +113,7 @@ async function refreshReferences(db: Database, services: SocialServices) {
         const [live] = await tx.select().from(xChatAccess).where(and(eq(xChatAccess.accountId, accountId),
           eq(xChatAccess.period, chat.period), eq(xChatAccess.state, 'active'))).for('update');
         if (!live) continue;
-        if (!access.xChat || !eligible || chat.consent !== consentVersion(config) || !chatScopes.every(scope => account.scopes.includes(scope))) {
+        if (!access.inbox || !eligible || chat.consent !== consentVersion(config) || !chatScopes.every(scope => account.scopes.includes(scope))) {
           await tx.update(xChatAccess).set({ state: 'off', period: crypto.randomUUID(), updatedAt: new Date() }).where(eq(xChatAccess.period, chat.period));
           await tx.delete(xChatItems).where(and(eq(xChatItems.accountId, accountId), eq(xChatItems.period, chat.period),
             ne(xChatItems.status, 'sending'), ne(xChatItems.status, 'uncertain')));
@@ -173,11 +173,11 @@ async function authorized(db: Database, services: SocialServices, sub: Subscript
       eq(organizations.status, 'active'), eq(workspaces.status, 'active')));
   if (!row) return;
   const access = await entitlement(db, row.account.organizationId, services.config.mode ?? 'self-hosted');
+  if (!access.inbox) return;
   if (chatEvents.includes(sub.event)) {
-    if (!access.xChat) return;
     if (row.chat?.state !== 'active' || row.chat.period !== row.ref.period || row.chat.consent !== consentVersion(services.config) ||
       !chatScopes.every(scope => row.account.scopes.includes(scope))) return;
-  } else if (!access.inbox || !row.account.inboxEnabled || !row.account.scopes.includes('tweet.read')) return;
+  } else if (!row.account.inboxEnabled || !row.account.scopes.includes('tweet.read')) return;
   return row.account;
 }
 

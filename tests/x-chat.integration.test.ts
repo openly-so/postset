@@ -16,7 +16,7 @@ import { Rejected } from '../packages/social/x-chat.ts';
 import { loadConfig } from '../packages/config/index.ts';
 import { connect } from '../packages/database/index.ts';
 import { billingCustomers, billingSubscriptions, creditBuckets, creditReservations, organizations, organizationMemberships, planPrices,
-  auditLogs, creditLedger, inboxMessages, inboxThreads, socialAccounts, users, workspaces, xChatItems, xReferences, xSubscriptions } from '../packages/database/schema.ts';
+  auditLogs, creditLedger, inboxMessages, inboxThreads, socialAccounts, users, workspaces, xChatAccess, xChatItems, xReferences, xSubscriptions } from '../packages/database/schema.ts';
 import { acceptChat, chatConversations, manageChat, readChat, replyChat, reconcileSend, unresolvedSends } from '../packages/inbox/x-chat.ts';
 import { reconcileActivity } from '../packages/inbox/x-activity.ts';
 import { context, processChat, recordChange } from '../packages/inbox/x-delivery.ts';
@@ -172,10 +172,23 @@ test('X: signed events bill each organization once, isolate periods and reconcil
         current_period_end: Math.floor(Date.now() / 1000) + 86400 }] },
     }));
     const originalPeriod = (await manage(a, 'status')).period;
+    const sharedPeriod = (await manage(c, 'status')).period;
+    const pendingLogin = await manage(publishing, 'enable', (await manage(publishing, 'status')).consent);
+    const pendingState = new URL(pendingLogin.url!).searchParams.get('state')!;
+    assert.equal((await db.select().from(xReferences).where(eq(xReferences.organizationId, first))).length, 4);
     await switchPlan('price_starter');
+    assert.equal((await db.select().from(xReferences).where(eq(xReferences.organizationId, first))).length, 0);
+    await assert.rejects(manage(a, 'status'), { code: 'inbox_unavailable' });
+    await assert.rejects(finishConnection(db, owner, 'x', pendingState, 'example', runtime), { code: 'inbox_unavailable' });
+    await assert.rejects(readChat(db, owner, a, runtime), { code: 'inbox_unavailable' });
+    await assert.rejects(replyChat(db, owner, a, { id: crypto.randomUUID(), requestId: crypto.randomUUID(), text: 'blocked' }, runtime),
+      { code: 'inbox_unavailable' });
     await reconcile();
-    assert.equal((await manage(a, 'status')).period, originalPeriod);
-    assert.equal((await manage(a, 'status')).sync, 'active');
+    assert.equal(deleted, 0);
+    assert.equal(serial, 2);
+    assert.equal((await manage(c, 'status')).sync, 'active');
+    assert.deepEqual((await db.select().from(xReferences)).map(row => [row.accountId, row.period]),
+      [[c.accountId, sharedPeriod], [c.accountId, sharedPeriod]]);
     assert.equal((await db.select().from(xReferences).where(eq(xReferences.accountId, publishing.accountId))).length, 0);
     const app = incomingSocial(db, config);
     const signed = (body: string) => {
@@ -193,6 +206,16 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     const messageId = crypto.randomUUID();
     const chat = { decode: async () => ({ text: 'synthetic-private', messageId }), prepare: async () => ({ messageId, requestBody: {} }),
       send: async () => '102' };
+    await send('98');
+    assert.deepEqual((await db.select().from(xChatItems)).map(row => row.accountId), [c.accountId]);
+    await processChat(db, runtime, { ...chat, decode: async () => ({ text: 'missing signed id' }) });
+    await switchPlan('price_chat');
+    assert.equal((await manage(a, 'status')).state, 'off');
+    assert.notEqual((await manage(a, 'status')).period, originalPeriod);
+    await authorize(a);
+    await authorize(b);
+    await reconcile();
+    assert.equal(serial, 2);
     await send('100', 'chat.received', true);
     await send('99', 'chat.received', false, new Date(Date.now() - 60000));
     assert.equal((await db.select().from(xChatItems)).length, 0);
@@ -276,6 +299,15 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     assert.equal(inventory.size, 0);
     assert.equal((await manage(c, 'status')).sync, 'off');
 
+    await authorize(b);
+    await reconcile();
+    assert.equal(inventory.size, 2);
+    await switchPlan('price_starter');
+    assert.ok((await db.select().from(xSubscriptions)).every(row => !row.desired && row.observed === 'present'));
+    await reconcile();
+    assert.equal(inventory.size, 0);
+    assert.ok((await db.select().from(xSubscriptions)).every(row => row.observed === 'absent' && !row.cleanup));
+    await switchPlan('price_chat');
     const gap = new Date(Date.now() - 1000);
     await authorize(b);
     await reconcile();
@@ -346,11 +378,11 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     const missing = await replyChat(db, other, c, { ...outgoing, id: replyTo.id, requestId: crypto.randomUUID() }, runtime, ambiguous);
     await db.update(billingSubscriptions).set({ status: 'canceled' }).where(eq(billingSubscriptions.organizationId, second));
     await assert.rejects(readChat(db, other, c, runtime));
-    assert.equal((await manage(c, 'status')).consent, undefined);
+    await assert.rejects(manage(c, 'status'), { code: 'inbox_unavailable' });
     await send('111');
     assert.equal((await db.select().from(xChatItems).where(eq(xChatItems.sequence, '111'))).length, 0);
     await reconcile();
-    assert.equal((await manage(c, 'status')).state, 'off');
+    assert.equal((await db.select().from(xChatAccess).where(eq(xChatAccess.accountId, c.accountId)))[0].state, 'off');
     await assert.rejects(readChat(db, other, c, runtime));
     assert.equal(inventory.size, 0);
     await db.update(socialAccounts).set({ status: 'disconnected', credentials: null }).where(eq(socialAccounts.id, c.accountId));
@@ -372,7 +404,6 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     assert.equal((await db.select().from(creditReservations).where(eq(creditReservations.id, missing.id)))[0].status, 'released');
     assert.deepEqual(await unresolvedSends(db, other, null), []);
 
-    await switchPlan('price_chat');
     await db.update(socialAccounts).set({ inboxEnabled: true }).where(eq(socialAccounts.id, b.accountId));
     const before = serial;
     await reconcile();

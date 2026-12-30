@@ -13,7 +13,7 @@ import { Approvals, dateKey, PublicationDetail, type Publication } from './publi
 import { Logo } from './auth.tsx';
 import { Today, type Go } from './today.tsx';
 import { CalendarPage } from './calendar.tsx';
-import { InboxView, XDirectInbox } from './inbox.tsx';
+import { InboxView } from './inbox.tsx';
 import { InboxLocked } from './inbox-locked.tsx';
 import { WorkspaceSetup } from './workspace-setup.tsx';
 import { WorkspaceRecovery } from './workspace-lifecycle.tsx';
@@ -138,7 +138,6 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
   const workspace = workspaces.find(item => item.id === selected) ?? workspaces.find(item => item.status === 'active') ?? workspaces[0];
   const canWrite = workspace?.capabilities.createDraft.allowed ?? false;
   const inbox = workspace?.capabilities.inbox.allowed ?? false;
-  const directOnly = !inbox && workspace?.capabilities.xChat?.allowed;
   const me = { ...identity, user: { ...identity.user, name: profileName } };
 
   useRealtime();
@@ -227,7 +226,7 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
     { id: 'today', title: 'Today', icon: Sun },
     { id: 'calendar', title: 'Calendar', icon: CalendarDays },
     { id: 'queue', title: 'Queue', icon: ListOrdered, badge: splitQueue(publications, new Date()).queued.length, quiet: true },
-    ...(inbox || directOnly ? [{ id: 'inbox', title: 'Inbox', icon: Inbox, badge: inbox ? counts.unread : 0 }] : []),
+    ...(inbox ? [{ id: 'inbox', title: 'Inbox', icon: Inbox, badge: counts.unread }] : []),
     ...(workspace?.capabilities.reviewPosts.allowed ? [{ id: 'approvals', title: 'Approvals', icon: CircleCheck, badge: reviewCount }] : []),
     { id: 'analytics', title: 'Analytics', icon: ChartColumn },
     { id: 'settings', title: 'Settings', icon: SlidersVertical },
@@ -284,8 +283,7 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
         viewPost={viewPost} sunday={sunday} hour12={hour12} newPost={() => edit(resumable())} />}
       {page === 'queue' && <QueuePage key={workspace.id} workspace={workspace} posts={publications} drafts={visibleDrafts} hour12={hour12} edit={edit}
         viewPost={viewPost} newPost={canWrite ? () => edit(resumable()) : undefined} changed={() => setRevision(value => value + 1)} />}
-      {page === 'inbox' && directOnly && <XDirectInbox key={workspace.id} workspace={workspace} />}
-      {page === 'inbox' && !inbox && !directOnly && (cloud && workspace.capabilities.inbox.code === 'inbox_unavailable'
+      {page === 'inbox' && !inbox && (cloud && workspace.capabilities.inbox.code === 'inbox_unavailable'
         ? <InboxLocked key={workspace.id} workspace={workspace} identity={me} go={go} />
         : <p className="notice page-message">{workspace.capabilities.inbox.reason}</p>)}
       {page === 'inbox' && inbox && <InboxView key={workspace.id} workspace={workspace} identity={me} openPost={id => {
