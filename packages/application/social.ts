@@ -263,9 +263,20 @@ export async function listAccounts(db: Database, human: Human, workspaceId: stri
   const pagination = page && await socialPage(services.vault, domain, rows, page.limit);
   const usage = human.delegation ? null : await accountUsage(db, workspace.organizationId, workspaceId);
   const inbox = (await entitlement(db, workspace.organizationId, services.config.mode ?? 'self-hosted')).inbox;
+  const accounts = (page ? rows.slice(0, page.limit) : rows)
+    .map(row => accountView(row, human, workspace, services, availability, inbox, usage?.(row.id) ?? null));
+  const publicationCosts: Record<string, { publish: number; publishWithLink?: number }> = {};
+  if (!page && !human.delegation && services.config.mode === 'cloud') {
+    for (const { provider, canPublish } of accounts) {
+      const rate = services.config.policy?.costs[provider];
+      if (canPublish && rate?.publish !== undefined && (rate.publish || rate.publishWithLink)) {
+        publicationCosts[provider] = { publish: rate.publish, publishWithLink: rate.publishWithLink };
+      }
+    }
+  }
   return {
-    accounts: (page ? rows.slice(0, page.limit) : rows)
-      .map(row => accountView(row, human, workspace, services, availability, inbox, usage?.(row.id) ?? null)),
+    accounts,
+    ...(Object.keys(publicationCosts).length ? { publicationCosts } : {}),
     ...(pagination ? { pagination } : {}),
     providers: Object.values(services.adapters).flatMap(adapter => adapter && services.config.social[adapter.id] &&
       (!human.delegation || adapter.id !== 'google_business')

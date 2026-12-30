@@ -58,7 +58,7 @@ test('X: signed events bill each organization once, isolate periods and reconcil
       X_CLIENT_ID: 'fixture', X_CLIENT_SECRET: 'test-signing', X_ACTIVITY_WEBHOOK_ID: '55', X_CHAT_ENABLED: 'true',
       X_ACTIVITY_APP_CREDENTIAL: JSON.stringify(appGrant),
       DATABASE_URL: url.href, X_CHAT_CLIENT_APP_ID: '12', X_CHAT_OWNER_USER_ID: '44', X_CHAT_OWNER_SIGNING_KEY_VERSION: '1', X_CHAT_OWNER_KEYS_BASE64: 'Zml4dHVyZQ==' }, 'node'),
-      mode: 'cloud' as const, policy: { version: 'example', costs: { x: { publish: 3, reply: 1 } } } };
+      mode: 'cloud' as const, policy: { version: 'example', costs: { x: { publish: 3, publishWithLink: 11, reply: 1 } } } };
     const scopes = 'tweet.read users.read tweet.write offline.access media.write dm.read dm.write';
     let granted = scopes;
     let identity = '88';
@@ -231,7 +231,7 @@ test('X: signed events bill each organization once, isolate periods and reconcil
       return signed(body);
     };
     const messageId = crypto.randomUUID();
-    const chat = { decode: async () => ({ text: 'synthetic-private', messageId }), prepare: async () => ({ messageId, requestBody: {} }),
+    const chat = { decode: async () => ({ text: 'synthetic-private example.com', messageId }), prepare: async () => ({ messageId, requestBody: {} }),
       send: async () => '102' };
     await send('98');
     assert.deepEqual((await db.select().from(xChatItems)).map(row => row.accountId), [c.accountId]);
@@ -266,8 +266,8 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     assert.equal((await manage(b, 'status')).state, 'paused');
     await assert.rejects(readChat(db, owner, c, runtime));
     const [item] = await readChat(db, other, c, runtime);
-    assert.equal(item.text, 'synthetic-private');
-    await replyChat(db, other, c, { id: item.id, text: 'private-reply', requestId: crypto.randomUUID() }, runtime, {
+    assert.equal(item.text, 'synthetic-private example.com');
+    await replyChat(db, other, c, { id: item.id, text: 'private-reply https://example.com', requestId: crypto.randomUUID() }, runtime, {
       ...chat, send: async () => {
         await send('102', 'chat.sent');
         await processChat(db, runtime, chat);
@@ -315,7 +315,7 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     const rotated = await createVault(config.encryptionKey, key);
     await rotateStoredSecrets(db, rotated);
     runtime.vault = rotated;
-    assert.equal((await readChat(db, other, c, runtime)).find(row => row.id === item.id)?.text, 'synthetic-private');
+    assert.equal((await readChat(db, other, c, runtime)).find(row => row.id === item.id)?.text, 'synthetic-private example.com');
     await manage(a, 'disable');
     await reconcile();
     assert.equal(deleted, 0);

@@ -4,6 +4,7 @@ import type { Vault } from '../auth/secrets.ts';
 import { Temporal } from '@js-temporal/polyfill';
 import { expectedMedia } from '../media/normalize.ts';
 import { reconcileCredits } from '../billing/usage.ts';
+import { publicationCost } from '../billing/publication.ts';
 import { and, asc, desc, eq, exists, gte, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { approvalInput, publicationPageInput, publishPostInput, reconcileInput, scheduleInput } from '../contracts/publishing.ts';
@@ -118,9 +119,11 @@ export async function schedulePost(db: Database, human: Human, postId: string, r
       const targets = await tx.insert(postTargets).values(inputs).returning();
       const jobs = review ? [] : await enqueue(tx, targets, dueAt);
       const hasVideo = media.some(asset => asset.mimeType.startsWith('video/'));
+      const costs = services.config.policy?.costs;
       const preuploadAccounts = request.when.type === 'now' && !review && media.length && !hasVideo
         ? accounts.filter(account => (account.provider === 'bluesky' || account.provider === 'x') &&
-          inputs.some(input => input.accountId === account.id && input.includeMedia))
+          inputs.some(input => input.accountId === account.id && input.includeMedia &&
+            (account.provider !== 'x' || publicationCost(costs, 'x', input.body) === costs?.x?.publish)))
         : [];
       created = { accounts, preuploadAccounts, media, jobs, createdAt: now, hasVideo };
       if (human.delegation) await tx.insert(auditLogs).values({

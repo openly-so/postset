@@ -13,6 +13,7 @@ export type SocialAccount = {
 };
 export type Accounts = {
   accounts: SocialAccount[];
+  publicationCosts?: Record<string, { publish: number; publishWithLink?: number }>;
   providers: { id: string; label: string }[];
   canSchedule: boolean;
 };
