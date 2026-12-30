@@ -589,10 +589,39 @@ test('workspace Inbox catalog delivers private messages and enforces REST and MC
       await db.update(billingSubscriptions).set({ endsAt, status: 'trialing' }).where(eq(billingSubscriptions.organizationId, organizationId));
       assert.ok((await get(path)).workspace.capabilities.inbox.allowed);
       assert.ok((await get(caps)).capabilities.manageXChat.allowed);
+      assert.equal((await get(`${path}/accounts`)).xChatAvailable, true);
+      const unconfigured = loadConfig(environment, 'node');
+      const offline = makeApp(db, { ...cloud, xActivity: unconfigured.xActivity, xActivityApp: undefined }, vault, storage, social);
+      const off = (url: string) => expect(call(url, owner, undefined, crypto.randomUUID(), offline));
+      assert.equal((await off(`${path}/accounts`)).xChatAvailable, false);
+      const hidden = await off(caps);
+      assert.equal(hidden.capabilities.manageXChat.code, 'x_chat_unavailable');
+      assert.ok(hidden.capabilities.publish.allowed && hidden.capabilities.schedule.allowed);
+      const self = makeApp(db, unconfigured, vault, storage, social);
+      assert.equal((await expect(call(`${path}/accounts`, owner, undefined, crypto.randomUUID(), self))).xChatAvailable, true);
+      assert.ok((await expect(call(caps, owner, undefined, crypto.randomUUID(), self))).capabilities.manageXChat.allowed);
+      assert.equal((await expect(call(endpoint, owner, undefined, crypto.randomUUID(), self))).configured, false);
+      const managerScopes = [...management, 'social_accounts:read'];
+      const disabledManager = await connectAgent(await agent('Offline settings', studio('supervisor', [connection.id]), managerScopes), managerScopes, offline);
+      try {
+        const snapshot = await disabledManager.tool('get_social_capabilities', ids);
+        assert.equal(snapshot.capabilities.manageXChat.code, 'x_chat_unavailable');
+        const list = await disabledManager.tool('list_social_accounts', { workspaceId: workspace.id });
+        assert.deepEqual(list.accounts.map((row: { id: string }) => row.id), [connection.id]);
+        assert.deepEqual(list.accounts[0].capabilities.manageXChat, snapshot.capabilities.manageXChat);
+      } finally { await disabledManager.close(); }
       const initial = await web();
       assert.equal(initial.cost, 3);
       const enabled = await web({ action: 'enable', consent: initial.consent });
       assert.equal((await viaMcp('status')).state, 'active');
+      const offlineActive = await off(endpoint);
+      assert.equal(offlineActive.configured, false);
+      assert.equal(offlineActive.canDisable, true);
+      assert.equal(offlineActive.canReply, false);
+      assert.equal(offlineActive.consent, undefined);
+      assert.equal((await off(caps)).capabilities.manageXChat.allowed, false);
+      assert.ok((await off(`${path}/social-accounts/${connection.id}/capabilities`)).capabilities.manageXChat.allowed);
+      await expect(call(endpoint, viewer, { action: 'disable', period: enabled.period }, crypto.randomUUID(), offline), 403);
       await db.transaction(async tx => {
         const id = crypto.randomUUID();
         assert.ok(await reserveCredits(tx, { id, organizationId, subjectId: id, operation: 'publish', provider: 'x', policy: 'test', cost: 3 }));

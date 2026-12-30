@@ -1,6 +1,6 @@
 import { notifyReconnect } from './notifications.ts';
-import { completeChatConsent } from '../inbox/x-consent.ts';
-import { and, eq, gt, inArray, or, lt, isNull, ne, sql } from 'drizzle-orm';
+import { chatEvents, completeChatConsent, consentVersion } from '../inbox/x-consent.ts';
+import { and, eq, exists, gt, inArray, or, lt, isNull, ne, notExists, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { networkBrands } from '../contracts/networks.ts';
 import type { pageInput } from '../contracts/publishing.ts';
@@ -8,7 +8,8 @@ import { writeOnce, type Idempotency } from './idempotency.ts';
 import type { Vault } from '../auth/secrets.ts';
 import { randomToken, tokenHash } from '../auth/secrets.ts';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
-import { accessCredentials, accessWorkspaceGrants, accountMetrics, auditLogs, blueskySessions, organizationMemberships, socialAccounts, socialDiscovery, socialOAuthAttempts, workspaceMemberships } from '../database/schema.ts';
+import { accessCredentials, accessWorkspaceGrants, accountMetrics, auditLogs, blueskySessions, organizationMemberships, socialAccounts,
+  socialDiscovery, socialOAuthAttempts, workspaceMemberships, xChatAccess, xOperations, xReferences, xSubscriptions } from '../database/schema.ts';
 import { rotateCleanup } from './x-cleanup.ts';
 import {
   candidateSchema, credentialSchema, ProviderError, type Adapter, type Candidate, type Client, type Credential, type EnabledSocial,
@@ -43,6 +44,29 @@ const publicAccount = {
   id: socialAccounts.id, provider: socialAccounts.provider, label: socialAccounts.label, username: socialAccounts.username,
   status: socialAccounts.status, scopes: socialAccounts.scopes, inboxEnabled: socialAccounts.inboxEnabled,
 };
+
+// Keep shutdown and reconciliation reachable even after enrollment is switched off.
+function accountFields(db: Database, config: EnabledSocial) {
+  const xChatAvailable = config.mode !== 'cloud' || !!consentVersion(config);
+  if (xChatAvailable) return { fields: { ...publicAccount, chatControl: sql<boolean>`true` }, xChatAvailable };
+
+  const removing = exists(db.select({ id: xSubscriptions.id }).from(xSubscriptions).where(and(
+    eq(xSubscriptions.application, xChatAccess.application), eq(xSubscriptions.externalId, socialAccounts.externalId),
+    inArray(xSubscriptions.event, chatEvents), ne(xSubscriptions.observed, 'absent'),
+    notExists(db.select({ id: xReferences.accountId }).from(xReferences).where(and(
+      eq(xReferences.subscriptionId, xSubscriptions.id), ne(xReferences.accountId, socialAccounts.id)))),
+  )));
+  const access = exists(db.select({ id: xChatAccess.accountId }).from(xChatAccess).where(and(
+    eq(xChatAccess.accountId, socialAccounts.id), or(ne(xChatAccess.state, 'off'), removing),
+  )));
+  const uncertain = exists(db.select({ id: xOperations.id }).from(xOperations).where(and(
+    eq(xOperations.organizationId, socialAccounts.organizationId), eq(xOperations.workspaceId, socialAccounts.workspaceId),
+    eq(xOperations.accountId, socialAccounts.id), eq(xOperations.operation, 'x_send'), eq(xOperations.status, 'uncertain'),
+  )));
+  const chatControl = sql<boolean>`${and(eq(socialAccounts.provider, 'x'), or(access, uncertain))}`;
+  return { fields: { ...publicAccount, chatControl }, xChatAvailable };
+}
+
 const accountContext = (workspaceId: string, provider: string, externalId: string) => `social:${workspaceId}:${provider}:${externalId}`;
 
 type AccountState = Pick<SocialAccount, 'id' | 'provider' | 'scopes' | 'status'>;
@@ -150,7 +174,7 @@ export function requireInboxSync(workspace: WorkspaceAccess, entitled: boolean) 
 }
 
 function accountActions(account: AccountState & { inboxEnabled: boolean }, human: Human, workspace: WorkspaceAccess,
-  services: SocialServices, availability: Capability, inboxEntitled: boolean) {
+  services: SocialServices, availability: Capability, inboxEntitled: boolean, chatControl: boolean) {
   const scheduling = schedulingCapabilities(human, workspace, availability);
   function forAccount(action: Capability) {
     if (!action.allowed) return action;
@@ -170,6 +194,7 @@ function accountActions(account: AccountState & { inboxEnabled: boolean }, human
       requireWorkspaceOperation(workspace, human.delegation ? 'approve' : 'manage');
       requireActiveWorkspace(workspace);
       requireInboxAccess(workspace, inboxEntitled);
+      if (!chatControl) throw new AppError(409, 'X direct messages are not available.', 'x_chat_unavailable');
     }),
     readDirectMessages: capabilityFor(() => {
       requireScope(human, 'inbox:read');
@@ -196,13 +221,13 @@ function providerState(decision: Capability, required_scopes: string[]) {
   return { state, reason: decision.reason, required_scopes };
 }
 
-function accountView<Row extends AccountState & { inboxEnabled: boolean }>(row: Row, human: Human, workspace: WorkspaceAccess,
+function accountView<Row extends AccountState & { inboxEnabled: boolean; chatControl: boolean }>(row: Row, human: Human, workspace: WorkspaceAccess,
   services: SocialServices, availability: Capability, inboxEntitled: boolean, usedBy: { members: number; agents: number } | null) {
-  const { scopes, ...account } = row;
+  const { scopes, chatControl, ...account } = row;
   const adapter = services.adapters[row.provider];
   const client = services.config.social[row.provider];
   const providerPublish = capabilityFor(() => { publishingProvider(row, services); });
-  const capabilities = accountActions(row, human, workspace, services, availability, inboxEntitled);
+  const capabilities = accountActions(row, human, workspace, services, availability, inboxEntitled, chatControl);
   const publishingFormats: Partial<Record<AttachmentFormat, Capability>> = {};
   const format = attachmentFormatFor(row.provider);
   if (format) {
@@ -253,7 +278,8 @@ export async function listAccounts(db: Database, human: Human, workspaceId: stri
   const domain = JSON.stringify(['social-accounts', human.id, human.delegation?.id, workspace.organizationId,
     workspace.id, workspace.accountScope?.toSorted()]);
   const anchor = page && await readAnchor(services.vault, domain, page.cursor, z.uuid());
-  const query = db.select(publicAccount).from(socialAccounts)
+  const { fields, xChatAvailable } = accountFields(db, services.config);
+  const query = db.select(fields).from(socialAccounts)
     .where(and(eq(socialAccounts.workspaceId, workspaceId), eq(socialAccounts.organizationId, workspace.organizationId),
       workspace.accountScope === null ? undefined : inArray(socialAccounts.id, workspace.accountScope),
       human.delegation ? ne(socialAccounts.provider, 'google_business') : undefined,
@@ -276,6 +302,7 @@ export async function listAccounts(db: Database, human: Human, workspaceId: stri
   }
   return {
     accounts,
+    ...(!page && !human.delegation && { xChatAvailable: xChatAvailable && inbox }),
     ...(Object.keys(publicationCosts).length ? { publicationCosts } : {}),
     ...(pagination ? { pagination } : {}),
     providers: Object.values(services.adapters).flatMap(adapter => adapter && services.config.social[adapter.id] &&
@@ -288,7 +315,7 @@ export async function socialCapabilities(db: Database, human: Human, workspaceId
   services: SocialServices, availability: Capability) {
   requireScope(human, 'social_accounts:read');
   const workspace = await workspaceAccess(db, human, workspaceId);
-  const [account] = await db.select(publicAccount).from(socialAccounts).where(and(eq(socialAccounts.id, accountId),
+  const [account] = await db.select(accountFields(db, services.config).fields).from(socialAccounts).where(and(eq(socialAccounts.id, accountId),
     eq(socialAccounts.workspaceId, workspace.id), eq(socialAccounts.organizationId, workspace.organizationId)));
   if (!account || !accountVisible(workspace, human, account.id, account.provider)) {
     throw new AppError(404, 'Social account not found.', 'not_found');

@@ -17,6 +17,8 @@ const js = await build({ loader: { '.html': 'text' }, jsx: 'automatic', bundle: 
     const plan = location.pathname.slice(1);
     const dashboard = ['starter','pro','agency'].includes(plan);
     const starter = plan === 'starter';
+    const chat = new URLSearchParams(location.search).get('chat');
+    const available = !starter && !['off','recovery','removing'].includes(chat);
     const yes={allowed:true}, no={allowed:false,code:'inbox_unavailable'};
     const inbox = starter ? no : yes;
     const workspace={id:'demo',role:'admin',name:'Studio',status:'active',timezone:'UTC',
@@ -39,15 +41,18 @@ const js = await build({ loader: { '.html': 'text' }, jsx: 'automatic', bundle: 
         if(url.endsWith('/workspaces'))return Response.json({workspaces:[workspace]});
         if(url.endsWith('/drafts'))return Response.json({drafts:[]});
         if(url.startsWith('/api/v1/publications?'))return Response.json({posts:[],pagination:{next_cursor:null}});
-        if(url.endsWith('/accounts'))return Response.json({providers:[{id:'x',label:'X'}],accounts:[
-          {id:'studio',provider:'x',label:'Studio',status:'connected',canPublish:true,needsMediaReconnect:true,
-            capabilities:{enableInbox:inbox,manageXChat:inbox,disconnect:yes,reconnect:yes,schedule:yes,publish:yes,requestApproval:no}},
+        if(url.endsWith('/accounts'))return Response.json({xChatAvailable:available,providers:[{id:'x',label:'X'}],accounts:[
+          {id:'studio',provider:'x',label:'Studio',status:chat==='removing'?'disconnected':'connected',canPublish:true,needsMediaReconnect:true,
+            capabilities:{enableInbox:inbox,manageXChat:chat==='off'?no:inbox,disconnect:yes,reconnect:yes,schedule:yes,publish:yes,requestApproval:no}},
           {id:'other',provider:'facebook',label:'Other network',status:'connected',canPublish:true,
             capabilities:{enableInbox:inbox,manageXChat:no,disconnect:yes,reconnect:yes,schedule:yes,publish:yes,requestApproval:no}}]});
         if(url.endsWith('/studio/x-chat')){
+          if(chat==='off'){requests.push(url);throw Error('Chat not available')}
+          if(!available || chat==='self')return Response.json({state:'off',sync:chat==='removing'?'removing':'off',
+            configured:false,canManage:true,canDisable:chat==='recovery',canReply:false});
           if(input.action==='enable' && input.consent==='fixture')optedIn=true;
           return Response.json({state:optedIn?'active':'off',period:'current',sync:optedIn?'active':'off',cost:3,configured:true,
-            canManage:true,canReply:optedIn,consent:'fixture'});
+            canManage:true,canDisable:optedIn,canReply:optedIn,consent:'fixture'});
         }
         if(url.startsWith('/api/v1/inbox?'))return Response.json({threads:[],counts:{open:0,unread:0},accounts:{}});
       }
@@ -85,10 +90,10 @@ const js = await build({ loader: { '.html': 'text' }, jsx: 'automatic', bundle: 
       if(url.endsWith('/unresolved'))return Response.json([]);
       if(!url.endsWith('/x-chat') || opts?.body)throw Error('No external operations');
       const paused=url.includes('/design/');
-      return Response.json({state:paused?'paused':'active',period:'current',sync:paused?'off':'active',cost:3,configured:true,canManage:true,canReply:!paused,consent:'fixture'});
+      return Response.json({state:paused?'paused':'active',period:'current',sync:paused?'off':'active',cost:3,configured:true,canManage:true,canDisable:true,canReply:!paused,consent:'fixture'});
     };
     createRoot(document.querySelector('main')).render(dashboard
-      ? <Dashboard identity={identity} cloud /> : location.pathname === '/recovery'
+      ? <Dashboard identity={identity} cloud={chat!=='self'} /> : location.pathname === '/recovery'
       ? <WorkspaceRecovery organizationId="example" revision={0} changed={()=>{}} />
       : <section className="ib-list card"><header><h1>Inbox</h1></header><div className="ib-rows">
       <XChat workspaceId="demo" account={{id:'studio',label:'Studio',provider:'x'}} inbox />

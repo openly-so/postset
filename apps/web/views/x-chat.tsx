@@ -5,10 +5,10 @@ import { Modal } from './dashboard.tsx';
 import type { SocialAccount } from './social.tsx';
 
 type Status = { state: 'active' | 'off' | 'pending' | 'paused'; sync: 'off' | 'removing' | 'error' | 'active' | 'syncing';
-  period?: string; configured: boolean; cost?: number; canManage: boolean; canReply: boolean; consent?: string; url?: string };
+  period?: string; configured: boolean; cost?: number; canManage: boolean; canDisable: boolean; canReply: boolean; consent?: string; url?: string };
 type Message = { id: string; direction: string; status: string; text: string; request: boolean; accepted: boolean;
   acceptance: string | null; attachment: boolean; createdAt: string };
-type Props = { workspaceId: string; account: SocialAccount; inbox?: boolean; filter?: 'request' | 'message' };
+type Props = { workspaceId: string; account: SocialAccount; inbox?: boolean; managementOnly?: boolean; filter?: 'request' | 'message' };
 type Action = (path: string, body: object) => Promise<boolean>;
 type Attempt = { id: string; requestId: string; state: 'checking' | 'failed' | 'unknown' | 'preparing' | 'sending' | 'uncertain' | 'not_found' };
 type ReplyResult = { status: Attempt['state'] | 'sent' };
@@ -19,7 +19,7 @@ export function XChat(props: Props) {
   return <AccountChat key={base} {...props} base={base} />;
 }
 
-function AccountChat({ base, account, inbox, filter }: Props & { base: string }) {
+function AccountChat({ base, account, inbox, filter, managementOnly }: Props & { base: string }) {
   const [open, setOpen] = useState(() => !inbox && new URLSearchParams(location.search).get('xChat') === account.id);
   const [revision, setRevision] = useState(0);
   const [status, setStatus] = useState<Status>();
@@ -70,11 +70,12 @@ function AccountChat({ base, account, inbox, filter }: Props & { base: string })
   const paused = status?.state === 'paused';
   const current = status?.state === 'active';
   const label = paused ? 'Paused' : status?.sync === 'error' ? 'Sync error' : status?.sync === 'removing' ? 'Removal pending' :
-    current ? status.sync === 'active' ? 'On' : 'Syncing' : status?.state === 'pending' ? 'Authorization pending' : 'Off';
+    current ? status.sync === 'active' ? 'On' : 'Syncing' : status?.state === 'pending' ? 'Authorization pending' :
+    managementOnly ? 'Manage' : 'Off';
   const close = () => { epoch.current++; setOpen(false); setBusy(false); setError(''); };
   return <>
     <button className="btn btn-sm x-chat-button" type="button" aria-haspopup="dialog" onClick={() => setOpen(true)}>
-      {inbox ? `${account.label} · ` : ''}{filter === 'request' ? 'X requests' : 'X DMs'} · {status ? label : error ? 'Unavailable' : '…'}</button>
+      {inbox || account.status === 'disconnected' ? `${account.label} · ` : ''}{filter === 'request' ? 'X requests' : 'X DMs'} · {status ? label : error ? 'Unavailable' : '…'}</button>
     {open && <Modal title={`X direct messages · ${account.label}`} onClose={close} className="x-chat">
       <div className="sec-dialog">
         {error && <p className="error" role="alert">{error}</p>}
@@ -82,17 +83,18 @@ function AccountChat({ base, account, inbox, filter }: Props & { base: string })
           <p role="status"><strong>{label}</strong>{paused && status.cost !== undefined && ' · Add credits, then reactivate. Messages during the pause won’t be imported.'}</p>
           {status.sync === 'removing' && <p>Access is off here. Postset is verifying removal with X.</p>}
           {status.sync === 'error' && <p>Postset couldn’t confirm the subscription with X. It will retry automatically.</p>}
-          {!status.configured && <p>Direct messages aren’t available for this connection. Check your X authorization and server settings.</p>}
+          {!status.configured && !managementOnly && <p>Direct messages aren’t available for this connection. Check your X authorization and server settings.</p>}
           {!current && status.configured && status.canManage && <>
+            <p>Before enabling DMs, set up X Chat and enter your PIN in X. Postset never asks for your PIN.</p>
             <p>Allow Postset to receive one-to-one messages, store them encrypted for up to seven days and send manual replies. Workspace members with Inbox access can read them. Requests may arrive unencrypted from X.</p>
             {status.cost !== undefined && <p><strong>{status.cost} credits per received DM, even without a reply, and {status.cost} per DM sent from Postset.</strong> Each costs the same as an X post. Your organization pays once per received message across workspaces.</p>}
             <button type="button" className="btn btn-dark" disabled={busy || !status.consent}
               onClick={() => void act('', { action: paused ? 'reactivate' : 'enable', consent: status.consent })}>
               {paused ? 'I agree · Reactivate' : 'I agree · Enable direct messages'}</button>
           </>}
-          {inbox && (current || paused) && <Conversations key={status.period} {...{ base, status, busy, act, perform, revision, filter }} />}
+          {inbox && !managementOnly && (current || paused) && <Conversations key={status.period} {...{ base, status, busy, act, perform, revision, filter }} />}
           {status.canManage && <Reconciliation {...{ base, revision, busy, act }} />}
-          {status.canManage && status.state !== 'off' && <button type="button" className="btn" disabled={busy} onClick={() => {
+          {status.canDisable && <button type="button" className="btn" disabled={busy} onClick={() => {
             if (confirm('Turn off direct messages and remove local history for this account? This won’t delete messages on X.')) void act('', { action: 'disable', period: status.period });
           }}>Turn off direct messages</button>}
         </>}

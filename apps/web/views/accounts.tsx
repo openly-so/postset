@@ -91,6 +91,9 @@ export function AccountGroups({ workspace, setup = false, onCount, chooser = fal
     {!accounts.length && !setup && <div className="acc-empty"><span className="sec-icon light"><Link2 size={17} /></span>
       <div><b>No accounts connected yet</b><span>{canEdit ? 'Connect the profiles this workspace posts from.' : 'Ask an Admin to connect the profiles this workspace posts from.'}</span></div></div>}
     {accounts.length > 0 && setup && <span className="acc-label">CONNECTED · {accounts.length}</span>}
+    {!setup && workspace.capabilities.inbox.allowed && !load.result?.xChatAvailable && load.result?.accounts.map(account =>
+      account.status === 'disconnected' && account.capabilities.manageXChat.allowed &&
+        <XChat key={account.id} account={account} workspaceId={workspace.id} managementOnly />)}
     {groups.map(provider => {
       const items = accounts.filter(account => account.provider === provider);
       const available = providers.some(item => item.id === provider);
@@ -107,7 +110,7 @@ export function AccountGroups({ workspace, setup = false, onCount, chooser = fal
                 account.followers != null ? `${compact(account.followers)} followers` : ''].filter(Boolean).join(' · ')}</small></span>
             <span className="acc-usage">{usage(account)}</span>
             {!setup && workspace.capabilities.inbox.allowed && account.capabilities.manageXChat.allowed &&
-              <XChat account={account} workspaceId={workspace.id} />}
+              <XChat account={account} workspaceId={workspace.id} managementOnly={!load.result?.xChatAvailable} />}
             {reconnect ? <span className="pill pill-red">Reconnect needed</span> : <span className="pill pill-green"><Check size={12} strokeWidth={3} />Connected</span>}
             {(reconnect || account.needsMediaReconnect) && account.capabilities.reconnect.allowed &&
               <button type="button" className="btn btn-dark btn-sm" disabled={!!busy} onClick={() => void connect(provider)}>

@@ -16,7 +16,7 @@ import { Rejected } from '../packages/social/x-chat.ts';
 import { loadConfig } from '../packages/config/index.ts';
 import { connect } from '../packages/database/index.ts';
 import { billingCustomers, billingSubscriptions, creditBuckets, creditReservations, organizations, organizationMemberships, planPrices,
-  auditLogs, creditLedger, inboxMessages, inboxThreads, socialAccounts, users, workspaces, xChatAccess, xChatItems, xReferences, xSubscriptions } from '../packages/database/schema.ts';
+  auditLogs, creditLedger, inboxMessages, inboxThreads, socialAccounts, users, workspaces, xChatAccess, xChatItems, xOperations, xReferences, xSubscriptions } from '../packages/database/schema.ts';
 import { acceptChat, chatConversations, manageChat, readChat, replyChat, reconcileSend, unresolvedSends } from '../packages/inbox/x-chat.ts';
 import { reconcileActivity } from '../packages/inbox/x-activity.ts';
 import { context, processChat, recordChange } from '../packages/inbox/x-delivery.ts';
@@ -92,6 +92,32 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     }
     const a = await account(first, 'alpha'), b = await account(first, 'beta'), c = await account(second, 'gamma');
     const publishing = await account(first, 'publishing');
+    const off = { ...runtime, config: { ...config, xActivity: undefined, xActivityApp: undefined } };
+    const manageable = async (ids: typeof a) => {
+      const result = await listAccounts(db, owner, ids.workspaceId, off);
+      assert.equal(result.xChatAvailable, false);
+      return result.accounts.find(row => row.id === ids.accountId)!.capabilities.manageXChat.allowed;
+    };
+    await t.test('Cloud without X Chat exposes only outstanding work for the originating account', async () => {
+      assert.equal(await manageable(a), false);
+      const origin = { ...a, organizationId: first };
+      const [grant] = await db.insert(xChatAccess).values({ ...origin, state: 'pending', consent: 'example',
+        application: 'fixture', cost: 3, actor: owner.id }).returning();
+      assert.equal(await manageable(a), true);
+      assert.equal(await manageable(b), false);
+      await db.update(xChatAccess).set({ state: 'paused' }).where(eq(xChatAccess.accountId, a.accountId));
+      assert.equal(await manageable(a), true);
+      await manageChat(db, owner, { ...a, action: 'disable', period: grant.period }, off);
+      assert.equal(await manageable(a), false);
+      const [receipt] = await db.insert(xOperations).values({ ...origin, operation: 'x_send', externalId: '88',
+        messageId: crypto.randomUUID(), status: 'uncertain' }).returning();
+      assert.equal(await manageable(a), true);
+      assert.equal(await manageable(b), false);
+      await reconcileSend(db, owner, a, { id: receipt.id, outcome: 'failed', evidence: 'verified_in_x', confirm: true });
+      assert.equal(await manageable(a), false);
+      await db.delete(xOperations).where(eq(xOperations.id, receipt.id));
+      await db.delete(xChatAccess).where(eq(xChatAccess.accountId, a.accountId));
+    });
     await db.update(socialAccounts).set({ scopes: scopes.split(' ').slice(0, 4) }).where(eq(socialAccounts.id, publishing.accountId));
     const legacy = (await listAccounts(db, owner, publishing.workspaceId, runtime)).accounts[0];
     assert.ok(legacy.canPublish && legacy.needsMediaReconnect && legacy.capabilities.publish.allowed);
@@ -756,6 +782,11 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     await authorize(good);
     await reconcile();
     await disconnectAccount(db, owner, good.workspaceId, good.accountId);
+    assert.ok(await manageable(good));
+    assert.equal((await manageChat(db, owner, { ...good, action: 'status' }, off)).sync, 'removing');
+    await db.update(xSubscriptions).set({ observed: 'error' }).where(eq(xSubscriptions.event, 'chat.sent'));
+    assert.ok(await manageable(good));
+    assert.equal((await manageChat(db, owner, { ...good, action: 'status' }, off)).sync, 'error');
     const [disconnected] = await db.select().from(socialAccounts).where(eq(socialAccounts.id, good.accountId));
     assert.equal(disconnected.credentials, null);
     assert.deepEqual(disconnected.scopes, []);

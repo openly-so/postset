@@ -24,7 +24,7 @@ export const chatReply = z.strictObject({ id: z.uuid(), requestId: z.uuid(), tex
 type Ids = z.infer<typeof chatAccount>;
 type Action = z.infer<typeof chatAction>;
 type Management = { period?: string; state: 'off' | 'pending' | 'active' | 'paused'; sync: 'off' | 'syncing' | 'active' | 'removing' | 'error';
-  configured: boolean; cost?: number; consent?: string; url?: string; canManage: boolean; canReply: boolean };
+  configured: boolean; cost?: number; consent?: string; url?: string; canManage: boolean; canDisable?: boolean; canReply: boolean };
 
 async function scoped(tx: DatabaseTransaction, human: Human, ids: Ids, action: 'read' | 'compose' | 'manage', services: SocialServices) {
   const workspace = action === 'read' ? await workspaceAccess(tx, human, ids.workspaceId) :
@@ -53,7 +53,7 @@ export async function manageChat(db: Database, human: Human, input: Ids & { acti
     const state = chat?.state ?? 'off';
     const next = state === 'paused' ? 'reactivate' : 'enable';
     const binding = JSON.stringify(['x-chat', next, version, human.id, organizationId, workspaceId, accountId, account.externalId, account.generation, chat?.period]);
-    const resources = await tx.select().from(subs).where(and(eq(subs.application, config.social.x?.id ?? ''), eq(subs.externalId, account.externalId),
+    const resources = await tx.select().from(subs).where(and(eq(subs.application, chat?.application ?? config.social.x?.id ?? ''), eq(subs.externalId, account.externalId),
       inArray(subs.event, chatEvents), ne(subs.observed, 'absent')));
     const links = await tx.select().from(xReferences).where(inArray(xReferences.subscriptionId, resources.map(row => row.id)));
     const subscribed = resources.filter(row => row.desired && row.observed === 'present' && row.expiresAt && row.expiresAt > new Date() &&
@@ -67,6 +67,7 @@ export async function manageChat(db: Database, human: Human, input: Ids & { acti
       sync: resources.some(row => row.observed === 'error') && (active || removing) ? 'error' : active ? subscribed ? 'active' : 'syncing' : removing ? 'removing' : 'off',
       ...(config.mode === 'cloud' ? { cost: costOfDM(config) } : {}) };
     if (action === 'status') {
+      response.canDisable = canManage && state !== 'off';
       if (!human.delegation && canManage && configured && !active) response.consent = await vault.seal(String(Date.now() + 300000), binding);
       return response;
     }

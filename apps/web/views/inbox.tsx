@@ -66,7 +66,7 @@ export function InboxView({ workspace, identity, openPost }: { workspace: Worksp
   const [counts, setCounts] = useState<Counts>();
   const [unreadByAccount, setUnreadByAccount] = useState<Record<string, number>>({});
   const [view, setView] = useState<View>('open');
-  const [kind, setKind] = useState<'' | 'mention' | 'comment' | 'message' | 'request'>('');
+  const [filter, setKind] = useState<'' | 'mention' | 'comment' | 'message' | 'request'>('');
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<'latest' | 'oldest'>('latest');
   const [hidden, setHidden] = useState<Set<string>>(new Set());
@@ -87,7 +87,12 @@ export function InboxView({ workspace, identity, openPost }: { workspace: Worksp
   const requestId = useRef(crypto.randomUUID());
   const asked = useRef(new Set<string>());
   const box = useRef<HTMLTextAreaElement>(null);
-  const accounts = (useAccounts(workspace.id)?.result?.accounts ?? []).filter(account => account.status !== 'disconnected');
+  const data = useAccounts(workspace.id)?.result;
+  const accounts = (data?.accounts ?? []).filter(account => account.status !== 'disconnected');
+  const chat = data?.xChatAvailable;
+  const kind = !chat && filter === 'request' ? '' : filter;
+  const chatAccounts = chat ? accounts.filter(account => account.provider === 'x')
+    : data?.accounts.filter(account => account.capabilities.manageXChat.allowed) ?? [];
   const listed = (threads ?? []).filter(thread => !hidden.has(thread.accountId) && (!kind || thread.kind === kind));
   const active = listed.find(thread => thread.id === activeId) ?? listed[0];
   const shown = detail?.conversation.id === active?.id ? detail : undefined;
@@ -224,16 +229,19 @@ export function InboxView({ workspace, identity, openPost }: { workspace: Worksp
         onChange={event => { setKind(event.target.value as typeof kind); setActiveId(''); setReply(''); setQuery(''); }}>
         <option value="">All conversations</option><option value="mention">Mentions</option>
         <option value="comment">Public replies</option><option value="message">Direct messages</option>
-        <option value="request">X message requests</option>
+        {chat && <option value="request">X message requests</option>}
       </select>
       <div className="ib-search"><Search size={15} />
-        <input disabled={kind === 'request'} value={query} onChange={event => setQuery(event.target.value)} aria-label="Search non-X-DM conversations" placeholder="Search excludes X DMs" />
+        <input disabled={kind === 'request'} value={query} onChange={event => setQuery(event.target.value)}
+          aria-label={chat ? 'Search non-X-DM conversations' : 'Search conversations'}
+          placeholder={chat ? 'Search excludes X DMs' : 'Search people, posts, words…'} />
         <button type="button" className="ib-sort" aria-label={sort === 'latest' ? 'Newest first. Show oldest first' : 'Oldest first. Show newest first'}
           title={sort === 'latest' ? 'Newest first' : 'Oldest first'} onClick={() => setSort(sort === 'latest' ? 'oldest' : 'latest')}>
           {sort === 'latest' ? <ArrowDownWideNarrow size={15} /> : <ArrowUpNarrowWide size={15} />}</button></div>
       <div className="ib-rows">
-        {!query && (!kind || kind === 'message' || kind === 'request') && accounts.filter(account => account.provider === 'x' && !hidden.has(account.id)).map(account =>
-          <XChat key={`${workspace.id}:${account.id}:${kind}`} account={account} workspaceId={workspace.id} inbox filter={kind || undefined} />)}
+        {!query && (!kind || kind === 'message' || kind === 'request') && chatAccounts.filter(account => !hidden.has(account.id)).map(account =>
+          <XChat key={`${workspace.id}:${account.id}:${kind}`} account={account} workspaceId={workspace.id} inbox
+            managementOnly={!chat} filter={kind || undefined} />)}
         {listed.map(thread => <button key={thread.id} type="button" className={`ib-row ${active?.id === thread.id ? 'chosen' : ''} ${thread.unread ? 'unread' : ''}`}
           aria-current={active?.id === thread.id || undefined} onClick={() => choose(thread)}>
           <Person name={thread.author} provider={thread.provider} />

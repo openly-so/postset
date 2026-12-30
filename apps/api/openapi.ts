@@ -167,7 +167,7 @@ export function describePublicApi(registry: OpenAPIHono['openAPIRegistry'], opti
   add('get', '/api/v1/workspaces/{id}/social-accounts/{accountId}/capabilities', 'getSocialCapabilities',
     'Read account actions, provider availability and publishing formats with denial reasons', 200, socialCapabilityResponse, { params: byAccount }, scopedSecurity, 'social_accounts:read', ['postset.get_social_capabilities']);
   add('get', '/api/v1/workspaces/{id}/accounts', 'listAccounts', 'List accessible social accounts', 200,
-    z.object({ accounts: z.array(account), canSchedule: z.boolean(),
+    z.object({ accounts: z.array(account), canSchedule: z.boolean(), xChatAvailable: z.boolean().optional(),
       publicationCosts: z.record(z.string(), z.object({ publish: z.number().int(), publishWithLink: z.number().int().optional() })).optional(),
     }), { params: byId });
   add('get', '/api/v1/workspaces/{id}/analytics', 'getAnalytics',

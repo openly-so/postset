@@ -14,6 +14,7 @@ export type SocialAccount = {
 export type Accounts = {
   accounts: SocialAccount[];
   publicationCosts?: Record<string, { publish: number; publishWithLink?: number }>;
+  xChatAvailable?: boolean;
   providers: { id: string; label: string }[];
   canSchedule: boolean;
 };
