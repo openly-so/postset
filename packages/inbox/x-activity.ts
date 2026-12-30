@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, isNull, lte, ne, or, sql } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNotNull, isNull, lte, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { credentialFor, type SocialServices } from '../application/social.ts';
 import { cancellation, rotateCleanup } from '../application/x-cleanup.ts';
@@ -8,7 +8,7 @@ import type { Database } from '../database/index.ts';
 import { organizations, socialAccounts, workspaces, xChatAccess, xChatItems, xOperations, xReferences, xSubscriptions as subs } from '../database/schema.ts';
 import { credentialSchema, ProviderError } from '../social/provider.ts';
 import { chatScopes } from '../social/x.ts';
-import { chatEvents, consentVersion, numeric, publicEvents } from './x-consent.ts';
+import { chatEvents, consentVersion, numeric, publicEvents, verifyActivityApp } from './x-consent.ts';
 import { expireChatItem, retention } from './x-delivery.ts';
 
 const endpoint = 'https://api.x.com/2/activity/subscriptions';
@@ -23,33 +23,40 @@ class Limited extends Error { constructor(readonly until: number) { super(); } }
 class Unauthorized extends Error {}
 class Untrusted extends Error {}
 
-async function syncRemote(sub: Subscription, token: string, send: typeof fetch) {
+async function syncRemote(sub: Subscription, token: string, send: typeof fetch, appToken?: string,
+  pinRemoval?: (id: string) => Promise<void>) {
   const direct = chatEvents.includes(sub.event);
   const filter = { user_id: sub.externalId, ...(direct ? { qualifiers: { conversation_type: 'direct' } } : {}) };
-  const request = async (path: string, method = 'GET', body?: object) => {
-    const response = await send(endpoint + path, { method, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+  const request = async (path: string, method = 'GET', body?: object, bearer = token) => {
+    const response = await send(endpoint + path, { method, headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json' },
       body: body && JSON.stringify(body), signal: AbortSignal.timeout(8000), redirect: 'error' });
     if (response.status === 429) throw new Limited(Number(response.headers.get('x-rate-limit-reset')) * 1000 || Date.now() + 900000);
-    if (response.status === 401 || response.status === 403) throw new Unauthorized();
+    if (response.status === 401 || response.status === 403) {
+      if (bearer === appToken) throw new Untrusted();
+      throw new Unauthorized();
+    }
     if (!response.ok && !(method === 'DELETE' && response.status === 404)) throw new Error('Activity request rejected');
     return response;
   };
-  async function inventory() {
+  async function inventory(bearer = token) {
     let cursor: string | undefined;
     let owned: z.infer<typeof remote> | undefined;
     for (let i = 0; i < 50; i++) {
       const query = new URLSearchParams({ user_id: sub.externalId, max_results: '100' });
       if (cursor) query.set('pagination_token', cursor);
-      const result = page.parse(await (await request('?' + query)).json());
+      const result = page.parse(await (await request('?' + query, 'GET', undefined, bearer)).json());
       for (const row of result.data) {
-        if (row.event_type !== sub.event || row.filter.user_id !== sub.externalId) continue;
+        if (row.event_type !== sub.event || row.filter.user_id !== sub.externalId) {
+          if (appToken && (row.tag === sub.tag || row.subscription_id === sub.remoteId)) throw new Untrusted();
+          continue;
+        }
         if (row.tag !== sub.tag) {
           if (sub.desired || row.subscription_id === sub.remoteId) throw new Untrusted();
           continue;
         }
         const qualifiers = row.filter.qualifiers ?? {};
         const expired = sub.expiresAt && sub.expiresAt <= new Date();
-        if (owned || row.webhook_id !== sub.webhook || (sub.remoteId && row.subscription_id !== sub.remoteId && !expired) ||
+        if (owned || row.webhook_id !== sub.webhook || (sub.remoteId && row.subscription_id !== sub.remoteId && (!expired || (appToken && !sub.desired))) ||
             Object.keys(row.filter).some(key => !['user_id','qualifiers'].includes(key)) ||
             (direct ? qualifiers.conversation_type !== 'direct' || Object.keys(qualifiers).length !== 1 : Object.keys(qualifiers).length)) {
           throw new Untrusted();
@@ -67,21 +74,25 @@ async function syncRemote(sub: Subscription, token: string, send: typeof fetch) 
   let current = await inventory();
   if (!sub.desired) {
     if (current) {
+      if (!sub.remoteId) await pinRemoval?.(current.subscription_id);
       await request('/' + current.subscription_id, 'DELETE');
       if (await inventory()) throw new Error('Deletion not confirmed');
     }
     return;
   }
   if (!current || !current.expires_at || Date.parse(current.expires_at) < Date.now() + 24 * hour) {
+    if (appToken && (await inventory(appToken))?.subscription_id !== current?.subscription_id) throw new Untrusted();
     await request('', 'POST', { event_type: sub.event, filter, webhook_id: sub.webhook, tag: sub.tag,
       expires_at: new Date(Date.now() + 72 * hour).toISOString() });
     current = await inventory();
   }
   if (!current?.expires_at || Date.parse(current.expires_at) <= Date.now()) throw new Error('Subscription not confirmed');
+  // An app unable to inventory this private grant cannot safely take over its removal.
+  if (appToken && (await inventory(appToken))?.subscription_id !== current.subscription_id) throw new Untrusted();
   return current;
 }
 
-// Commit ownership and a cancellation credential before doing any remote work. A lost POST can then be identified by tag.
+// Commit ownership before any remote work. A lost POST can then be identified by tag.
 async function refreshReferences(db: Database, services: SocialServices) {
   const { config, vault } = services;
   const webhook = config.xActivity?.webhook;
@@ -90,6 +101,8 @@ async function refreshReferences(db: Database, services: SocialServices) {
     if (!(await tx.execute(sql`select pg_try_advisory_xact_lock(810015, 36) as locked`))[0].locked) return;
     // Cloud keeps public polling. Only track existing public references for retention and last-reference cleanup.
     const cloud = config.mode === 'cloud';
+    if (cloud) await tx.update(subs).set({ cleanup: null }).where(and(
+      eq(subs.application, application), inArray(subs.event, chatEvents), isNotNull(subs.cleanup)));
     const managed = cloud ? tx.select({ id: xReferences.accountId }).from(xReferences)
       .innerJoin(subs, eq(subs.id, xReferences.subscriptionId)).where(and(eq(subs.application, application), isNull(xReferences.period))) : undefined;
     const accounts = await tx.select({ account: socialAccounts, chat: xChatAccess }).from(socialAccounts)
@@ -136,6 +149,7 @@ async function refreshReferences(db: Database, services: SocialServices) {
         await tx.insert(xReferences).values({ accountId, organizationId, workspaceId, period, subscriptionId: sub.id })
           .onConflictDoUpdate({ target: [xReferences.subscriptionId, xReferences.accountId], set: { period, since: new Date() },
             setWhere: sql`${xReferences.period} is distinct from ${period}::uuid` });
+        if (cloud && period) continue;
         const previous = sub.cleanup && await vault.open(sub.cleanup, `x-cleanup:${sub.id}`).then(value => cancellation.parse(JSON.parse(value))).catch(() => undefined);
         if (!account.refreshClaim && (!previous || previous.accountId === accountId || !accounts.some(row => row.account.id === previous.accountId &&
           (period ? row.chat?.state === 'active' : row.account.inboxEnabled)))) {
@@ -234,23 +248,35 @@ async function synchronize(db: Database, services: SocialServices, row: Subscrip
   if (!sub) return;
   const owned = and(eq(subs.id, sub.id), eq(subs.version, sub.version), eq(subs.lease, lease));
   try {
-    const saved = sub.cleanup ? cancellation.parse(JSON.parse(await vault.open(sub.cleanup, `x-cleanup:${sub.id}`))) : undefined;
+    const privateCloud = config.mode === 'cloud' && chatEvents.includes(sub.event);
+    if (privateCloud && sub.webhook !== config.xActivity?.webhook) throw new Untrusted();
+    const appToken = privateCloud ? await verifyActivityApp(config, send, !sub.desired) : undefined;
+    const saved = !privateCloud && !sub.desired && sub.cleanup
+      ? cancellation.parse(JSON.parse(await vault.open(sub.cleanup, `x-cleanup:${sub.id}`))) : undefined;
     const refs = sub.desired ? await db.select({ accountId: xReferences.accountId }).from(xReferences)
-      .where(eq(xReferences.subscriptionId, sub.id)).orderBy(xReferences.accountId) : saved ? [saved] : [];
+      .where(eq(xReferences.subscriptionId, sub.id)).orderBy(xReferences.accountId) : [{ accountId: undefined }];
     for (const { accountId } of refs) {
-      const account = sub.desired ? await authorized(db, services, sub, accountId) : undefined;
+      const account = accountId ? await authorized(db, services, sub, accountId) : undefined;
       const result = account && await credentialFor(db, account, services.adapters.x!, config.social.x, vault).catch(() => undefined);
-      const auth = result?.kind === 'ready' ? result.credential : !sub.desired && saved ? await cancellationToken(db, services, sub, saved) : undefined;
-      if (!auth) continue;
+      const token = sub.desired ? (result?.kind === 'ready' ? result.credential.accessToken : undefined)
+        : appToken ?? (saved && (await cancellationToken(db, services, sub, saved))?.accessToken);
+      if (!token) continue;
+      const valid = and(owned, eq(subs.desired, sub.desired), sql`${subs.leaseUntil} > now()`,
+        !sub.desired ? sql`not exists (select 1 from ${xReferences} where ${xReferences.subscriptionId}=${sub.id})` : undefined);
+      // A lost creation response can leave the ID unknown. Pin it before DELETE and recheck it on confirmation.
+      const pinRemoval = privateCloud && !sub.desired && !sub.remoteId ? async (remoteId: string) => {
+        const [savedId] = await db.update(subs).set({ remoteId }).where(and(valid, isNull(subs.remoteId))).returning({ id: subs.id });
+        if (!savedId) throw new Untrusted();
+        sub.remoteId = remoteId;
+      } : undefined;
       const guarded: typeof fetch = async (input, init) => {
-        if (sub.desired && !await authorized(db, services, sub, accountId)) throw new Unauthorized();
-        const [current] = await db.select({ id: subs.id }).from(subs).where(and(owned, eq(subs.desired, sub.desired),
-          sql`${subs.leaseUntil} > now()`));
+        if (accountId && !await authorized(db, services, sub, accountId)) throw new Unauthorized();
+        const [current] = await db.select({ id: subs.id }).from(subs).where(valid);
         if (!current) throw new Error('Subscription work expired');
         return send(input, init);
       };
       try {
-        const observed = await syncRemote(sub, auth.accessToken, guarded);
+        const observed = await syncRemote(sub, token, guarded, appToken, pinRemoval);
         await db.update(subs).set({ observed: observed ? 'present' : 'absent', attempts: 0, pendingAt: null, updatedAt: new Date(),
           remoteId: observed?.subscription_id ?? null, expiresAt: observed ? new Date(observed.expires_at!) : null,
           cleanup: observed ? undefined : null,

@@ -78,7 +78,7 @@ export type Adapter = {
   }): Promise<Preparation>;
 };
 export type SocialAdapters = Partial<Record<string, Adapter>>;
-export type EnabledSocial = Pick<Config, 'appUrl' | 'social'> & Partial<Pick<Config, 'mode' | 'policy' | 'xActivity'>>;
+export type EnabledSocial = Pick<Config, 'appUrl' | 'social'> & Partial<Pick<Config, 'mode' | 'policy' | 'xActivity' | 'xActivityApp'>>;
 
 export class ProviderError extends Error {
   constructor(public temporary: boolean) {

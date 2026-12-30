@@ -14,7 +14,7 @@ import { credentialSchema } from '../social/provider.ts';
 import { publishEvent } from '../publishing/state.ts';
 import { chatScopes } from '../social/x.ts';
 import { acceptRequest, installKeys, connectedChat, recentChanges, Rejected, type Chat } from '../social/x-chat.ts';
-import { chatEvents, consentVersion, costOfDM, mayActivate } from './x-consent.ts';
+import { chatEvents, consentVersion, costOfDM, mayActivate, verifyActivityApp } from './x-consent.ts';
 import { context, recordChange, retention, sessionFor, updateReplyContent } from './x-delivery.ts';
 import { echoDigest, finishSend, lockUsage } from './x-receipts.ts';
 
@@ -45,7 +45,7 @@ export async function manageChat(db: Database, human: Human, input: Ids & { acti
   const { config, vault } = services;
   const { workspaceId, accountId, action } = input;
   const version = consentVersion(config);
-  return db.transaction(async tx => {
+  const management = await db.transaction<Management>(async tx => {
     const { workspace, account, chat, connected } = await scoped(tx, human, input, action === 'status' ? 'read' : 'manage', services);
     const { organizationId } = workspace;
     const canManage = human.delegation ? workspace.role === 'supervisor' : workspace.role === 'admin';
@@ -111,6 +111,16 @@ export async function manageChat(db: Database, human: Human, input: Ids & { acti
       state: stateToken, redirect: new URL('/api/v1/social/callback/x', config.appUrl).href, xChat: true });
     return { ...response, period, state: 'pending', url: url.href };
   });
+  // Check webhook ownership after authorization, outside the account lock, before offering consent.
+  if (config.mode === 'cloud' && (management.consent || (human.delegation && management.url))) {
+    const verified = await verifyActivityApp(config, fetch).catch(() => undefined);
+    if (!verified) {
+      if (management.url) throw new AppError(409, 'X Activity is not configured.');
+      delete management.consent;
+      management.configured = false;
+    }
+  }
+  return management;
 }
 
 async function privateAccess(tx: DatabaseTransaction, human: Human, ids: Ids, services: SocialServices, write: boolean, lastCredit = false) {

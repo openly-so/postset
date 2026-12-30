@@ -1,4 +1,5 @@
 import { and, eq, gt, lte, sql } from 'drizzle-orm';
+import { z } from 'zod';
 import { AppError } from '../application/identity.ts';
 import type { SocialServices } from '../application/social.ts';
 import { entitlement } from '../billing/service.ts';
@@ -12,10 +13,37 @@ export const numeric = /^\d{1,20}$/;
 export const chatEvents = ['chat.received', 'chat.sent'];
 export const publicEvents = ['post.mention.create', 'post.reply.create'];
 export const costOfDM = (config: EnabledSocial) => config.mode === 'cloud' ? config.policy?.costs.x?.publish : 0;
+
+// Separate from Chat signing keys and user OAuth. Cleanup must work with new opt-ins switched off.
+function activityBearer(config: EnabledSocial) {
+  const grant = config.xActivityApp;
+  if (grant && grant.clientId === config.social.x?.id && grant.appId === config.xActivity?.app &&
+      grant.webhookId === config.xActivity.webhook) return grant.bearerToken;
+}
+
+const webhooks = z.object({
+  data: z.array(z.object({ id: z.string(), url: z.string(), valid: z.boolean() })),
+  errors: z.array(z.unknown()).max(0).optional(),
+});
+
+export async function verifyActivityApp(config: EnabledSocial, send: typeof fetch, removal = false) {
+  const token = activityBearer(config);
+  if (!token) throw new Error('Missing X Activity app credential');
+  const response = await send('https://api.x.com/2/webhooks?webhook_config.fields=id,url,valid', {
+    method: 'GET', headers: { Authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.timeout(8000),
+  });
+  if (!response.ok) throw new Error('Cannot verify X Activity app');
+  const hooks = webhooks.parse(await response.json()).data.filter(row => row.id === config.xActivity!.webhook);
+  if (hooks.length !== 1 || hooks[0].url !== `${config.appUrl}/webhooks/x` || (!removal && !hooks[0].valid)) {
+    throw new Error('X Activity webhook does not match');
+  }
+  return token;
+}
+
 export function consentVersion(config: EnabledSocial) {
   const x = config.xActivity;
   if (!x?.enabled || !config.social.x || !x.keys || ![x.app, x.owner, x.webhook, x.version].every(value => numeric.test(value)) ||
-    costOfDM(config) === undefined) return;
+    costOfDM(config) === undefined || (config.mode === 'cloud' && !activityBearer(config))) return;
   return ['v2', config.social.x.id, x.app, x.owner, x.webhook, config.mode, costOfDM(config)].join(':');
 }
 

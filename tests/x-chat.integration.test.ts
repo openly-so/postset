@@ -6,7 +6,7 @@ import { eq, sql } from 'drizzle-orm';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import postgres from 'postgres';
 import { incomingSocial } from '../apps/api/incoming-social.ts';
-import { beginConnection, finishConnection, listAccounts } from '../packages/application/social.ts';
+import { beginConnection, disconnectAccount, finishConnection, listAccounts } from '../packages/application/social.ts';
 import { storeSubscription } from '../packages/billing/service.ts';
 import { purgeTrash, trashWorkspace } from '../packages/application/workspace-lifecycle.ts';
 import { createVault, randomToken } from '../packages/auth/secrets.ts';
@@ -46,8 +46,17 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     }))).returning();
     const key = randomToken();
     const vault = await createVault(key);
+    const appGrant = { clientId: 'fixture', appId: '12', webhookId: '55', bearerToken: 'app-only' };
+    let validWebhook = true;
+    const webhook = () => Response.json({ data: [{ id: '55', url: 'http://localhost:3000/webhooks/x', valid: validWebhook }] });
+    t.mock.method(globalThis, 'fetch', async (input: string, init: RequestInit) => {
+      assert.equal(new URL(input).pathname, '/2/webhooks');
+      assert.equal(new Headers(init.headers).get('authorization'), 'Bearer app-only');
+      return webhook();
+    });
     const config = { ...loadConfig({ APP_URL: 'http://localhost:3000', AUTH_SECRET: randomToken(), POSTSET_ENCRYPTION_KEY: key,
       X_CLIENT_ID: 'fixture', X_CLIENT_SECRET: 'test-signing', X_ACTIVITY_WEBHOOK_ID: '55', X_CHAT_ENABLED: 'true',
+      X_ACTIVITY_APP_CREDENTIAL: JSON.stringify(appGrant),
       DATABASE_URL: url.href, X_CHAT_CLIENT_APP_ID: '12', X_CHAT_OWNER_USER_ID: '44', X_CHAT_OWNER_SIGNING_KEY_VERSION: '1', X_CHAT_OWNER_KEYS_BASE64: 'Zml4dHVyZQ==' }, 'node'),
       mode: 'cloud' as const, policy: { version: 'example', costs: { x: { publish: 3, reply: 1 } } } };
     const scopes = 'tweet.read users.read tweet.write offline.access media.write dm.read dm.write';
@@ -123,6 +132,15 @@ test('X: signed events bill each organization once, isolate periods and reconcil
       await assert.rejects(finishConnection(db, manager, 'x', state, 'example', runtime));
       await assert.rejects(manage(ids, 'enable', status.consent));
     }
+    for (const xActivityApp of [undefined, { ...appGrant, clientId: 'other' }, { ...appGrant, appId: '99' }, { ...appGrant, webhookId: '56' }]) {
+      const wrong = { ...runtime, config: { ...config, xActivityApp } };
+      const status = await manageChat(db, owner, { ...a, action: 'status' }, wrong);
+      assert.equal(status.configured, false);
+      assert.equal(status.consent, undefined);
+    }
+    validWebhook = false;
+    assert.equal((await manage(a, 'status')).consent, undefined);
+    validWebhook = true;
     await assert.rejects(manage(a, 'enable', (await manage(b, 'status')).consent));
     identity = '99';
     await assert.rejects(authorize(a));
@@ -137,8 +155,14 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     let deleted = 0, serial = 0;
     const api: typeof fetch = async (input, init) => {
       const url = new URL(String(input));
+      const auth = new Headers(init?.headers).get('authorization');
+      if (url.pathname === '/2/webhooks') {
+        assert.equal(auth, 'Bearer app-only');
+        return webhook();
+      }
       if (init?.method === 'POST') {
         const body = JSON.parse(String(init.body));
+        assert.notEqual(auth, 'Bearer app-only');
         assert.deepEqual(body.filter, body.event_type.startsWith('chat.')
           ? { user_id: '88', qualifiers: { conversation_type: 'direct' } } : { user_id: '88' });
         assert.equal(body.webhook_id, '55');
@@ -149,7 +173,9 @@ test('X: signed events bill each organization once, isolate periods and reconcil
         return Response.json({ data: { subscription } }, { status: 201 });
       }
       if (init?.method === 'DELETE') {
-        inventory.delete(url.pathname.split('/').pop()!);
+        const id = url.pathname.split('/').pop()!;
+        if (auth !== 'Bearer cleanup-only') assert.equal(auth === 'Bearer app-only', String(inventory.get(id)?.event_type).startsWith('chat.'));
+        inventory.delete(id);
         if (++deleted === 1) throw new Error('lost delete');
         return new Response(null, { status: 204 });
       }
@@ -171,6 +197,7 @@ test('X: signed events bill each organization once, isolate periods and reconcil
       trial_start: null, trial_end: null, items: { data: [{ price: { id: price }, current_period_start: start,
         current_period_end: Math.floor(Date.now() / 1000) + 86400 }] },
     }));
+    assert.ok((await db.select().from(xSubscriptions)).every(row => row.cleanup === null));
     const originalPeriod = (await manage(a, 'status')).period;
     const sharedPeriod = (await manage(c, 'status')).period;
     const pendingLogin = await manage(publishing, 'enable', (await manage(publishing, 'status')).consent);
@@ -462,7 +489,8 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     await reconcile();
     const since = Math.ceil(Date.now() / 1000) + 60;
     await db.update(xSubscriptions).set({ dueAt: new Date(0) });
-    await reconcileActivity(db, runtime, async () => new Response(null, { status: 429, headers: { 'x-rate-limit-reset': String(since) } }));
+    await reconcileActivity(db, runtime, async input => new URL(String(input)).pathname === '/2/webhooks' ? webhook()
+      : new Response(null, { status: 429, headers: { 'x-rate-limit-reset': String(since) } }));
     const delayed = (await db.select().from(xSubscriptions)).filter(row => row.desired);
     assert.ok(delayed.every(row => +row.dueAt >= since * 1000 && row.observed === 'error'));
     await send('306');
@@ -644,7 +672,8 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     await db.update(creditBuckets).set({ available: 9 }).where(eq(creditBuckets.organizationId, first));
     if ((await manage(good, 'status')).state === 'paused') { await authorize(good); await reconcile(); }
     await db.update(xSubscriptions).set({ dueAt: new Date(0) });
-    await reconcileActivity(db, runtime, async () => new Response(null, { status: 401 }));
+    await reconcileActivity(db, runtime, async input => new URL(String(input)).pathname === '/2/webhooks' ? webhook()
+      : new Response(null, { status: 401 }));
     assert.equal((await manage(good, 'status')).state, 'off');
     assert.ok((await db.select().from(xSubscriptions)).filter(row => row.event.startsWith('chat.')).every(row => !row.desired && row.observed !== 'absent'));
     const [remaining] = await db.select().from(socialAccounts).where(eq(socialAccounts.id, good.accountId));
@@ -657,7 +686,7 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     let canceled = false;
     let stalePosts = 0;
     await reconcileActivity(db, runtime, async (input, init) => {
-      if (!canceled) { canceled = true; await manage(good, 'disable'); }
+      if (!canceled && new URL(String(input)).pathname !== '/2/webhooks') { canceled = true; await manage(good, 'disable'); }
       if (init?.method === 'POST') stalePosts++;
       return api(input, init);
     });
@@ -681,23 +710,23 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     await reconcile();
     assert.equal(inventory.size, 0);
 
-    // Both subscriptions outlive this grant's connection. A base-only reconnect must not claim it.
-    await authorize(good);
-    await reconcile();
-    const disconnect = async (reconnect: boolean) => {
-      const accountContext = `social:${good.workspaceId}:x:88`;
-      const access = { accessToken: 'retired', refreshToken: 'single-use', expiresAt: 1, scopes: scopes.split(' ') };
-      await db.update(socialAccounts).set({ credentials: await rotated.seal(JSON.stringify(access), accountContext) })
-        .where(eq(socialAccounts.id, good.accountId));
-      await reconcileActivity(db, runtime, api);
-      await db.update(socialAccounts).set({ status: 'disconnected', credentials: null }).where(eq(socialAccounts.id, good.accountId));
-      const base = { accessToken: 'public-only', scopes: access.scopes.slice(0, 5), expiresAt: Date.now() + 3600000 };
-      if (reconnect) await db.update(socialAccounts).set({ status: 'connected', scopes: base.scopes,
-        credentials: await rotated.seal(JSON.stringify(base), accountContext) }).where(eq(socialAccounts.id, good.accountId));
-    };
-    await disconnect(true);
+    // Exercise the existing detached refresh path only for self-hosted installations.
+    const hosted = { ...runtime, config: { ...config, mode: 'self-hosted' as const, xActivityApp: undefined } };
+    const hostedStatus = await manageChat(db, owner, { ...good, action: 'status' }, hosted);
+    const enabled = await manageChat(db, owner, { ...good, action: 'enable', consent: hostedStatus.consent }, hosted);
+    assert.equal(enabled.state, 'active');
+    await reconcileActivity(db, hosted, api);
+    const accountContext = `social:${good.workspaceId}:x:88`;
+    const access = { accessToken: 'retired', refreshToken: 'single-use', expiresAt: 1, scopes: scopes.split(' ') };
+    await db.update(socialAccounts).set({ credentials: await rotated.seal(JSON.stringify(access), accountContext) })
+      .where(eq(socialAccounts.id, good.accountId));
+    await reconcileActivity(db, hosted, api);
+    await disconnectAccount(db, owner, good.workspaceId, good.accountId);
+    const base = { accessToken: 'public-only', scopes: access.scopes.slice(0, 5), expiresAt: Date.now() + 3600000 };
+    await db.update(socialAccounts).set({ status: 'connected', scopes: base.scopes,
+      credentials: await rotated.seal(JSON.stringify(base), accountContext) }).where(eq(socialAccounts.id, good.accountId));
     let rotations = 0, lost = false, wrongGrant = false, stablePage = false;
-    const cleanupRuntime = { ...runtime, adapters: { x: xAdapter(async (_, init) => {
+    const cleanupRuntime = { ...hosted, adapters: { x: xAdapter(async (_, init) => {
       rotations++;
       assert.equal(new URLSearchParams(String(init?.body)).get('refresh_token'), 'single-use');
       return Response.json({ access_token: 'cleanup-only', refresh_token: 'rotated', scope: scopes, expires_in: 3600 });
@@ -726,25 +755,76 @@ test('X: signed events bill each organization once, isolate periods and reconcil
 
     await authorize(good);
     await reconcile();
-    await disconnect(false);
+    await disconnectAccount(db, owner, good.workspaceId, good.accountId);
+    const [disconnected] = await db.select().from(socialAccounts).where(eq(socialAccounts.id, good.accountId));
+    assert.equal(disconnected.credentials, null);
+    assert.deepEqual(disconnected.scopes, []);
+    assert.ok((await db.select().from(xSubscriptions)).every(row => row.cleanup === null));
     await trashWorkspace(db, owner, good.workspaceId, good === a ? 'alpha' : 'beta');
     assert.ok(await purgeTrash(db, { async get() { return null; }, async put() {}, async delete() {} }, new Date(Date.now() + 31 * 86400000)));
     const alerts: { delayed: number }[] = [];
     t.mock.method(console, 'warn', (_label: string, counts: { delayed: number }) => { alerts.push(counts); });
-    let rejected = 0;
-    const revoked = { ...runtime, adapters: { x: xAdapter(async () => {
-      rejected++;
-      return Response.json({ error: 'invalid_grant' }, { status: 400 });
-    }) } };
-    await reconcileActivity(db, revoked, api);
+    const disabled = { ...runtime, config: { ...config, xActivity: { ...config.xActivity, enabled: false } } };
+    let userRequests = 0;
+    const revoked = { ...disabled, adapters: { x: xAdapter(async () => { userRequests++; throw new Error('revoked'); }) } };
+    const retry = async (send: typeof fetch) => {
+      await db.update(xSubscriptions).set({ dueAt: new Date(0), expiresAt: new Date(0) });
+      await reconcileActivity(db, revoked, send);
+    };
+    const methods: string[] = [];
     await db.update(xSubscriptions).set({ dueAt: new Date(0) });
-    await reconcileActivity(db, revoked, api);
-    assert.equal(rejected, 1);
+    await reconcileActivity(db, { ...revoked, config: { ...disabled.config, xActivityApp: undefined } }, async () => {
+      methods.push('unexpected'); throw new Error('Missing app identity');
+    });
+    assert.equal(methods.length, 0);
+    assert.ok((await db.select().from(xSubscriptions)).filter(row => row.event.startsWith('chat.'))
+      .every(row => row.observed === 'error' && !row.cleanup));
+    for (const status of [401, 403, 500]) await retry(async (input, init) => {
+      methods.push(init?.method ?? 'GET');
+      if (new URL(String(input)).pathname === '/2/webhooks') return webhook();
+      return new Response(null, { status });
+    });
+    assert.ok(methods.length > 0);
+    assert.equal(userRequests, 0);
     assert.equal(inventory.size, 2);
     assert.ok(alerts.some(counts => counts.delayed >= 2));
     assert.ok(!JSON.stringify(alerts).includes('single-use'));
     assert.ok((await db.select().from(xSubscriptions)).filter(row => row.event.startsWith('chat.'))
       .every(row => !row.desired && row.observed === 'error' && row.pendingAt && row.dueAt > new Date()));
+    const privateRows = [...inventory.values()];
+    for (const change of [{ webhook_id: '99' }, { subscription_id: '9999' }, { tag: crypto.randomUUID() },
+      { filter: { user_id: '99', qualifiers: { conversation_type: 'direct' } } }, { event_type: 'other' }]) {
+      await retry(async (input, init) => {
+        if (new URL(String(input)).pathname === '/2/webhooks') return webhook();
+        methods.push(init?.method ?? 'GET');
+        return Response.json({ data: privateRows.map(row => ({ ...row, ...change })) });
+      });
+      assert.ok((await db.select().from(xSubscriptions)).filter(row => row.event.startsWith('chat.'))
+        .every(row => row.observed === 'error' && row.remoteId && !row.cleanup));
+    }
+    assert.ok(methods.every(method => method === 'GET'));
+    const appCalls: string[] = [];
+    // A created subscription can lose its response before its remote ID was committed.
+    await db.update(xSubscriptions).set({ remoteId: null }).where(eq(xSubscriptions.event, 'chat.sent'));
+    await retry(async (input, init) => {
+      appCalls.push(new Headers(init?.headers).get('authorization') ?? '');
+      if (init?.method === 'DELETE') return new Response(null, { status: 403 });
+      return api(input, init);
+    });
+    assert.equal(inventory.size, 2);
+    assert.ok((await db.select().from(xSubscriptions)).filter(row => row.event.startsWith('chat.'))
+      .every(row => row.observed === 'error' && row.remoteId && !row.cleanup));
+    const [recovered] = await db.select().from(xSubscriptions).where(eq(xSubscriptions.event, 'chat.sent'));
+    assert.equal(inventory.get(recovered.remoteId!)?.tag, recovered.tag);
+    const remove: typeof fetch = async (input, init) => {
+      appCalls.push(new Headers(init?.headers).get('authorization') ?? '');
+      return api(input, init);
+    };
+    await retry(remove);
+    assert.equal(inventory.size, 0);
+    assert.ok(appCalls.length && appCalls.every(value => value === 'Bearer app-only'));
+    assert.equal(userRequests, 0);
+    assert.ok((await db.select().from(xSubscriptions)).every(row => row.observed === 'absent' && !row.cleanup));
   } finally {
     await close();
     await admin.unsafe(`drop database "${name}" with (force)`);

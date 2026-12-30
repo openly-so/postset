@@ -534,7 +534,13 @@ test('workspace Inbox catalog delivers private messages and enforces REST and MC
       await db.update(socialAccounts).set({ status: 'connected', scopes: publicAccount.scopes, credentials: publicAccount.credentials }).where(eq(socialAccounts.id, publicAccount.id));
     } finally { await settings.close(); }
 
-    const cloud = { ...config, mode: 'cloud' as const, encryptionKey: randomToken(), policy: { version: 'test', costs: { x: { publish: 3 } } } };
+    const cloud = { ...config, mode: 'cloud' as const, encryptionKey: randomToken(), policy: { version: 'test', costs: { x: { publish: 3 } } },
+      xActivityApp: { clientId: 'fixture', appId: '12', webhookId: '55', bearerToken: 'app-only' } };
+    t.mock.method(globalThis, 'fetch', async (input: string, init: RequestInit) => {
+      assert.equal(new URL(input).pathname, '/2/webhooks');
+      assert.equal(new Headers(init.headers).get('authorization'), 'Bearer app-only');
+      return Response.json({ data: [{ id: '55', url: origin + '/webhooks/x', valid: true }] });
+    });
     const storage = { async put() {}, async delete() {}, async get() { return null; } };
     const cloudApp = makeApp(db, cloud, vault, storage, social);
     const organizationId = workspace.organizationId;
