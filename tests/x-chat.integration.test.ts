@@ -15,9 +15,9 @@ import { loadConfig } from '../packages/config/index.ts';
 import { connect } from '../packages/database/index.ts';
 import { billingCustomers, billingSubscriptions, creditBuckets, creditReservations, organizations, organizationMemberships, planPrices,
   inboxMessages, inboxThreads, socialAccounts, users, workspaces, xChatItems, xSubscriptions } from '../packages/database/schema.ts';
-import { manageChat, readChat, replyChat } from '../packages/inbox/x-chat.ts';
+import { acceptChat, chatConversations, manageChat, readChat, replyChat, reconcileSend, unresolvedSends } from '../packages/inbox/x-chat.ts';
 import { reconcileActivity } from '../packages/inbox/x-activity.ts';
-import { processChat } from '../packages/inbox/x-delivery.ts';
+import { context, processChat } from '../packages/inbox/x-delivery.ts';
 import { xAdapter } from '../packages/social/x.ts';
 
 const database = process.env.POSTSET_TEST_DATABASE_URL;
@@ -32,7 +32,11 @@ test('X: signed events bill each organization once, isolate periods and reconcil
   try {
     await migrate(db, { migrationsFolder });
     const local = postgres(url.href, { max: 1 });
-    try { await local.unsafe(await readFile(`${migrationsFolder}/rollback/0036_x_inbox.sql`, 'utf8')); }
+    try {
+      for (const migration of ['0037_x_delivery','0036_x_inbox']) {
+        await local.unsafe(await readFile(`${migrationsFolder}/rollback/${migration}.sql`, 'utf8'));
+      }
+    }
     finally { await local.end(); }
     await migrate(db, { migrationsFolder });
     const [owner, other] = await db.insert(users).values(['manager','another'].map(id => ({
@@ -71,12 +75,22 @@ test('X: signed events bill each organization once, isolate periods and reconcil
       return { workspaceId: space.id, accountId: row.id };
     }
     const a = await account(first, 'alpha'), b = await account(first, 'beta'), c = await account(second, 'gamma');
-    const manage = (ids: typeof a, action: 'status' | 'enable' | 'disable' | 'reactivate', consent?: string) =>
-      manageChat(db, ids === c ? other : owner, { ...ids, action, consent }, runtime);
+    const manage = async (ids: typeof a, action: 'status' | 'enable' | 'disable' | 'reactivate', consent?: string) => {
+      const actor = ids === c ? other : owner;
+      const current = action === 'disable' ? await manageChat(db, actor, { ...ids, action: 'status' }, runtime) : undefined;
+      return manageChat(db, actor, { ...ids, action, consent, period: current?.period }, runtime);
+    };
     async function authorize(ids: typeof a) {
       const status = await manage(ids, 'status');
       assert.equal(status.cost, 3);
-      const url = new URL((await manage(ids, status.state === 'paused' ? 'reactivate' : 'enable', status.consent)).url!);
+      const result = await manage(ids, status.state === 'paused' ? 'reactivate' : 'enable', status.consent);
+      if (!result.url) {
+        assert.equal(result.state, 'active');
+        assert.equal(result.url, undefined);
+        await assert.rejects(manage(ids, 'enable', status.consent));
+        return;
+      }
+      const url = new URL(result.url!);
       assert.equal(url.searchParams.get('scope'), scopes);
       const state = url.searchParams.get('state')!;
       const manager = ids === c ? other : owner;
@@ -123,6 +137,7 @@ test('X: signed events bill each organization once, isolate periods and reconcil
       await db.update(xSubscriptions).set({ dueAt: new Date(0) });
       await reconcileActivity(db, runtime, api);
     }
+    await Promise.all([reconcileActivity(db, runtime, api), reconcileActivity(db, runtime, api)]);
     await reconcile();
     assert.equal(serial, 2);
     const app = incomingSocial(db, config);
@@ -183,7 +198,20 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     const ambiguous = { ...chat, prepare: async () => ({ messageId: crypto.randomUUID(), requestBody: {} }),
       send: async () => { throw new Error('connection lost'); } };
     assert.equal((await replyChat(db, other, c, outgoing, runtime, ambiguous)).status, 'uncertain');
-    await assert.rejects(replyChat(db, other, c, outgoing, runtime, ambiguous), /already submitted/);
+    const offline = { ...ambiguous, prepare: async () => { throw new Error('must not prepare again'); } };
+    assert.equal((await replyChat(db, other, c, outgoing, runtime, offline)).status, 'uncertain');
+    await assert.rejects(replyChat(db, other, c, { ...outgoing, text: 'different' }, runtime, offline), /another reply/);
+    const [unknown] = await unresolvedSends(db, other, c);
+    await assert.rejects(unresolvedSends(db, owner, c));
+    await db.update(xChatItems).set({ expiresAt: new Date(0) }).where(eq(xChatItems.id, unknown.id));
+    await reconcile();
+    const evidence = { id: unknown.id, outcome: 'sent' as const, evidence: 'verified_in_x' as const, confirm: true as const };
+    await assert.rejects(reconcileSend(db, owner, c, evidence));
+    await reconcileSend(db, other, c, evidence);
+    await reconcileSend(db, other, c, evidence);
+    await assert.rejects(reconcileSend(db, other, c, { ...evidence, outcome: 'failed' }));
+    assert.equal((await db.select().from(creditReservations).where(eq(creditReservations.id, unknown.id)))[0].status, 'captured');
+    assert.equal((await unresolvedSends(db, other, c)).length, 0);
     config.encryptionKey = randomToken();
     const rotated = await createVault(config.encryptionKey, key);
     await rotateStoredSecrets(db, rotated);
@@ -192,6 +220,7 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     await manage(a, 'disable');
     await reconcile();
     assert.equal(deleted, 0);
+    const oldPeriod = (await manage(c, 'status')).period;
     await manage(c, 'disable');
     await reconcile();
     assert.equal(deleted, 2);
@@ -224,9 +253,41 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     await reconcile();
     await send('106', 'chat.received', false, new Date(), true);
     await processChat(db, runtime, requestChat);
+    await assert.rejects(manageChat(db, other, { ...c, action: 'disable', period: oldPeriod }, runtime));
     const [request] = await readChat(db, other, c, runtime);
     assert.equal(request.request, true);
     await assert.rejects(replyChat(db, other, c, { id: request.id, text: 'no', requestId: crypto.randomUUID() }, runtime, chat), /Accept this request/);
+    const period = (await manage(c, 'status')).period!;
+    assert.deepEqual(await chatConversations(db, other, c, runtime, { period, filter: 'request' }), ['66-88']);
+    let accepted = 0;
+    const partial: typeof fetch = async input => {
+      if (String(input).endsWith('/accept')) { accepted++; return new Response(null, { status: 204 }); }
+      throw new Error('Keys unavailable');
+    };
+    await assert.rejects(acceptChat(db, other, c, request.id, runtime, partial), /encryption setup/);
+    await assert.rejects(acceptChat(db, other, c, request.id, runtime, partial), /encryption setup/);
+    assert.equal(accepted, 1);
+    await send('107');
+    await processChat(db, runtime, requestChat);
+    const [normal] = await readChat(db, other, c, runtime);
+    const echo = 'c3ludGhldGlj';
+    const originalTag = Array.from(inventory.values()).find(row => row.event_type === 'chat.sent')!.tag;
+    const created_at = new Date().toISOString();
+    const late = JSON.stringify({ data: { event_type: 'chat.sent', created_at, event_uuid: '108', tag: originalTag,
+      filter: { user_id: '88' }, payload: { id: '108', created_at, sender_id: '88', conversation_id: '77-88', encoded_event: echo } } });
+    const final = await replyChat(db, other, c, { ...outgoing, id: normal.id, requestId: crypto.randomUUID() }, runtime,
+      { ...ambiguous, prepare: async () => ({ messageId: crypto.randomUUID(), eventB64: echo, requestBody: {} }) });
+    assert.equal((await manage(c, 'status')).state, 'paused');
+    await db.update(xChatItems).set({ expiresAt: new Date(0) }).where(eq(xChatItems.id, final.id));
+    await reconcile();
+    await signed(late.replace(String(originalTag), crypto.randomUUID()));
+    assert.equal((await unresolvedSends(db, other, c)).length, 1);
+    await Promise.all([signed(late), signed(late)]);
+    assert.equal((await db.select().from(creditReservations).where(eq(creditReservations.id, final.id)))[0].status, 'captured');
+    assert.equal((await manage(c, 'status')).state, 'paused');
+    await db.update(creditBuckets).set({ available: 9 }).where(eq(creditBuckets.organizationId, second));
+    await authorize(c);
+    await reconcile();
     await db.update(billingSubscriptions).set({ status: 'canceled' }).where(eq(billingSubscriptions.organizationId, second));
     await reconcile();
     assert.equal((await manage(c, 'status')).state, 'off');
@@ -246,7 +307,115 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     }
     assert.deepEqual((await db.select().from(inboxThreads)).map(row => row.kind).sort(), ['comment', 'mention']);
     assert.deepEqual((await db.select().from(inboxMessages)).map(row => row.text), ['public', 'public']);
+    const replyTag = Array.from(inventory.values()).find(row => row.event_type === 'post.reply.create')!.tag;
+    const stamp = new Date().toISOString();
+    await signed(JSON.stringify({ data: { event_type: 'post.reply.create', tag: replyTag, created_at: stamp, filter: { user_id: '88' },
+      payload: { id: '201', conversation_id: '201', author_id: '66', created_at: stamp, text: 'public' } } }));
+    assert.ok((await db.select().from(inboxThreads)).every(row => row.kind === 'comment'));
+    assert.equal((await db.select().from(inboxMessages)).length, 2);
     await db.update(workspaces).set({ status: 'archived' }).where(eq(workspaces.id, b.workspaceId));
+    await reconcile();
+    assert.equal(inventory.size, 0);
+
+    await db.update(workspaces).set({ status: 'active' }).where(eq(workspaces.id, b.workspaceId));
+    await db.update(socialAccounts).set({ inboxEnabled: false }).where(eq(socialAccounts.id, b.accountId));
+    await db.update(creditBuckets).set({ available: 3 }).where(eq(creditBuckets.organizationId, first));
+    await authorize(a);
+    await authorize(b);
+    await reconcile();
+    const [bad, good] = [a,b].sort((x,y) => x.accountId.localeCompare(y.accountId));
+    const expired = await rotated.seal(JSON.stringify({ accessToken: 'expired', expiresAt: 1, scopes: scopes.split(' ') }), `social:${bad.workspaceId}:x:88`);
+    await db.update(socialAccounts).set({ credentials: expired }).where(eq(socialAccounts.id, bad.accountId));
+    await send('305');
+    await processChat(db, runtime, requestChat);
+    assert.equal((await db.select().from(socialAccounts).where(eq(socialAccounts.id, bad.accountId)))[0].status, 'reauthorization_required');
+    assert.equal((await readChat(db, owner, good, runtime)).length, 1);
+    assert.equal((await manage(good, 'status')).state, 'paused');
+    assert.ok((await db.select().from(xSubscriptions)).every(row => !row.desired));
+    await reconcileActivity(db, runtime, async () => new Response(null, { status: 403 }));
+    assert.equal((await manage(good, 'status')).sync, 'error');
+    await reconcile();
+    assert.equal(inventory.size, 0);
+
+    await db.update(creditBuckets).set({ available: 3 }).where(eq(creditBuckets.organizationId, first));
+    await authorize(good);
+    await reconcile();
+    const since = Math.ceil(Date.now() / 1000) + 60;
+    await db.update(xSubscriptions).set({ dueAt: new Date(0) });
+    await reconcileActivity(db, runtime, async () => new Response(null, { status: 429, headers: { 'x-rate-limit-reset': String(since) } }));
+    const delayed = (await db.select().from(xSubscriptions)).filter(row => row.desired);
+    assert.ok(delayed.every(row => +row.dueAt >= since * 1000 && row.observed === 'error'));
+    await send('306');
+    await processChat(db, runtime, { ...chat, decode: async () => {
+      await manage(good, 'disable');
+      return { text: 'no longer authorized', messageId: crypto.randomUUID() };
+    } });
+    assert.equal((await db.select().from(creditBuckets).where(eq(creditBuckets.organizationId, first)))[0].available, 3);
+    await reconcile();
+    assert.equal(inventory.size, 0);
+
+    await authorize(good);
+    await reconcile();
+    const apply = async (id: string, value: { text: string; edit?: string; deleted?: string[] }) => {
+      await send(id);
+      await processChat(db, runtime, { ...chat, decode: async () => value });
+    };
+    await apply('320', { text: 'latest', edit: '310' });
+    await apply('319', { text: 'older', edit: '310' });
+    await apply('321', { text: '', deleted: ['311'] });
+    await apply('311', { text: 'removed' });
+    await apply('310', { text: 'original' });
+    assert.deepEqual((await readChat(db, owner, good, runtime)).map(row => row.text), ['latest']);
+    await reconcile();
+    assert.equal(inventory.size, 0);
+
+    await db.update(creditBuckets).set({ available: 3 }).where(eq(creditBuckets.organizationId, first));
+    await authorize(good);
+    await reconcile();
+    const active = await manage(good, 'status');
+    const beforeExpiry = new Set(inventory.keys());
+    inventory.clear();
+    await db.update(xSubscriptions).set({ expiresAt: new Date(0), dueAt: new Date(0) });
+    await reconcile();
+    assert.equal((await manage(good, 'status')).sync, 'active');
+    assert.equal(inventory.size, 2);
+    assert.ok(Array.from(inventory.keys()).every(key => !beforeExpiry.has(key)));
+
+    // More than two pages of simultaneous activity in one conversation cannot hide a quieter one.
+    const sameTime = new Date();
+    const pageRows = await Promise.all(Array.from({ length: 104 }, async (_, i) => {
+      const row = { ...good, id: crypto.randomUUID(), organizationId: first, period: active.period!,
+        conversation: i ? '77-88' : '33-88', externalId: '88', status: 'received' as const, direction: 'inbound' as const,
+        createdAt: sameTime, expiresAt: new Date(+sameTime + 600000) };
+      return { ...row, encrypted: await rotated.seal(JSON.stringify({ text: `example ${i}` }), context(row)) };
+    }));
+    await db.insert(xChatItems).values(pageRows);
+    assert.deepEqual(await chatConversations(db, owner, good, runtime, { period: active.period! }), ['33-88','77-88']);
+    const page = { period: active.period!, conversation: '77-88' };
+    const recent = await readChat(db, owner, good, runtime, page);
+    const older = await readChat(db, owner, good, runtime, { ...page, before: recent[49].id });
+    assert.equal(older[0].id, recent[50].id);
+    assert.equal(new Set([...recent.slice(0, 50), ...older].map(row => row.id)).size, 101);
+    await db.update(xSubscriptions).set({ dueAt: new Date(0) });
+    await reconcileActivity(db, runtime, async () => new Response(null, { status: 401 }));
+    assert.equal((await manage(good, 'status')).state, 'off');
+    assert.ok((await db.select().from(xSubscriptions)).filter(row => row.event.startsWith('chat.')).every(row => !row.desired && row.observed !== 'absent'));
+    const [remaining] = await db.select().from(socialAccounts).where(eq(socialAccounts.id, good.accountId));
+    assert.ok(remaining.scopes.includes('tweet.write') && !remaining.scopes.includes('dm.read'));
+    await reconcile();
+    assert.equal(inventory.size, 0);
+
+    // Invalidate a provisional create between its list and POST. No stale worker may mutate X.
+    await authorize(good);
+    let canceled = false;
+    let stalePosts = 0;
+    await reconcileActivity(db, runtime, async (input, init) => {
+      if (!canceled) { canceled = true; await manage(good, 'disable'); }
+      if (init?.method === 'POST') stalePosts++;
+      return api(input, init);
+    });
+    assert.equal(canceled, true);
+    assert.equal(stalePosts, 0);
     await reconcile();
     assert.equal(inventory.size, 0);
   } finally {

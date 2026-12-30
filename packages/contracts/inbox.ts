@@ -3,6 +3,7 @@ import { pageInput, pageQuery } from './publishing.ts';
 import { id } from './identity.ts';
 
 export const inboxFilters = z.object({
+  kind: z.enum(['mention','comment','message','review']).optional(),
   workspaceId: id.optional(), accountId: id.optional(),
   query: z.string().trim().max(120).optional(),
   status: z.enum(['open', 'resolved', 'all']).default('open'),

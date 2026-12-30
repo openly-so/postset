@@ -901,6 +901,10 @@ button:disabled { cursor: not-allowed; }
 .ib-unread-badge { flex: 0 0 auto; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 99px; background: #ff4d2e; color: #fff; font-size: 11px; font-weight: 800; display: flex; align-items: center; justify-content: center; }
 .ib-list header { display: flex; align-items: baseline; justify-content: space-between; padding: 22px 18px 12px; }
 .ib-list h1 { margin: 0; font-size: 28px; font-weight: 800; letter-spacing: -.03em; }
+.ib-list > select.input { width: calc(100% - 36px); margin: 0 18px 12px; flex-shrink: 0; }
+.x-chat fieldset { display: grid; gap: 8px; min-width: 0; }
+.x-chat .field { min-width: 0; }
+.x-chat .input { max-width: 100%; }
 .ib-list header span { font-size: 12.5px; font-weight: 700; color: #475569; }
 .ib-search { display: flex; align-items: center; gap: 8px; margin: 0 18px 12px; height: 40px; padding: 0 6px 0 12px; border-radius: 12px; background: #f1f5f9; color: #64748b; }
 .ib-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; font: inherit; font-size: 13px; color: var(--c-ink); }

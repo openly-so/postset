@@ -292,8 +292,8 @@ export function publicAccessRoutes(
         return { deleted: true };
       });
     tool('postset.manage_x_chat', 'Check, disable or request human authorization for X direct messages. Never returns messages or grants consent.',
-      { ...chatAccount.shape, action: chatAction }, async (args, agent) => {
-        await limitInbox(agent, args.workspaceId);
+      { ...chatAccount.shape, action: chatAction, period: z.uuid().optional().describe('Current status period; required to disable an active grant.') }, async (args, agent) => {
+        if (args.action !== 'status') await limitInbox(agent, args.workspaceId);
         return manageChat(db, agent, args, services);
       });
     tool('postset.list_inbox_threads', 'List Inbox conversations available to this agent', inboxFilters.shape,

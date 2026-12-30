@@ -1,5 +1,6 @@
 import { restIdempotency } from './idempotency.ts';
-import { acceptChat, chatAction, chatReply, checkHistory, manageChat, readChat, replyChat } from '../../packages/inbox/x-chat.ts';
+import { acceptChat, chatAction, chatConversations, chatReply, checkHistory, conversationFilter, manageChat, messagePage,
+  readChat, reconciliation, reconcileSend, replyChat, unresolvedSends } from '../../packages/inbox/x-chat.ts';
 import type { OpenAPIHono } from '@hono/zod-openapi';
 import type { Context } from 'hono';
 import { z } from 'zod';
@@ -34,10 +35,17 @@ export function inboxRoutes(
   };
   app.get(chat, async c => c.json(await manageChat(db, c.get('human'), { ...chatIds(c), action: 'status' }, services)));
   app.post(chat, async c => {
-    const change = await input(c, z.strictObject({ action: chatAction, consent: z.string().max(512).optional() }));
+    const change = await input(c, z.strictObject({ action: chatAction, consent: z.string().max(512).optional(), period: z.uuid().optional() }));
     return c.json(await manageChat(db, c.get('human'), { ...chatIds(c), ...change }, services));
   });
   app.get(`${chat}/messages`, async c => c.json(await readChat(db, c.get('human'), chatIds(c), services)));
+  app.post(`${chat}/conversations`, async c => c.json(await chatConversations(db, c.get('human'), chatIds(c), services, await input(c, conversationFilter))));
+  app.post(`${chat}/messages`, async c => c.json(await readChat(db, c.get('human'), chatIds(c), services, await input(c, messagePage))));
+  app.get(`${chat}/unresolved`, async c => c.json(await unresolvedSends(db, c.get('human'), chatIds(c))));
+  app.post(`${chat}/reconcile`, async c => {
+    await reconcileSend(db, c.get('human'), chatIds(c), await input(c, reconciliation));
+    return c.body(null, 204);
+  });
   app.post(`${chat}/reply`, async c => c.json(await replyChat(db, c.get('human'), chatIds(c), await input(c, chatReply), services)));
   app.post(`${chat}/history`, async c => {
     const body = await input(c, z.strictObject({ id: z.uuid(), confirm: z.literal(true) }));

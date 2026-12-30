@@ -16,7 +16,7 @@ export function consentVersion(config: EnabledSocial) {
   const x = config.xActivity;
   if (!x?.enabled || !config.social.x || !x.keys || ![x.app, x.owner, x.webhook, x.version].every(value => numeric.test(value)) ||
     costOfDM(config) === undefined) return;
-  return ['v1', config.social.x.id, x.app, x.owner, x.webhook, config.mode, costOfDM(config)].join(':');
+  return ['v2', config.social.x.id, x.app, x.owner, x.webhook, config.mode, costOfDM(config)].join(':');
 }
 
 export async function affordable(tx: DatabaseTransaction, organizationId: string, cost: number) {

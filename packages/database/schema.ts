@@ -388,6 +388,7 @@ export const xSubscriptions = pgTable('x_subscriptions', {
   id: uuid('id').primaryKey().defaultRandom(), application: text('application').notNull(), externalId: text('external_id').notNull(),
   webhook: text('webhook').notNull(), event: text('event').notNull(), tag: uuid('tag').defaultRandom().notNull().unique(),
   remoteId: text('remote_id'), desired: boolean('desired').default(true).notNull(),
+  lease: uuid('lease'), leaseUntil: time('lease_until'),
   observed: text('observed', { enum: ['unknown', 'present', 'absent', 'error'] }).default('unknown').notNull(),
   version: integer('version').default(1).notNull(), attempts: integer('attempts').default(0).notNull(),
   dueAt: time('due_at').defaultNow().notNull(), pendingAt: time('pending_at').defaultNow(), expiresAt: time('expires_at'),
@@ -405,7 +406,9 @@ export const xChatItems = pgTable('x_chat_items', {
   conversation: text('conversation').notNull(), sequence: text('sequence'), messageId: text('message_id'),
   direction: text('direction', { enum: ['inbound', 'outbound'] }).notNull(), request: boolean('request').default(false).notNull(),
   accepted: boolean('accepted').default(false).notNull(), encrypted: text('encrypted').notNull(),
-  status: text('status', { enum: ['pending', 'received', 'sending', 'sent', 'uncertain', 'failed'] }).notNull(),
+  acceptance: text('acceptance', { enum: ['accepting','needs_keys','installing','unknown'] }),
+  tag: uuid('tag'), claim: uuid('claim'), targets: text('targets').array(),
+  status: text('status', { enum: ['pending', 'received', 'sending', 'sent', 'uncertain', 'failed', 'change'] }).notNull(),
   attempts: integer('attempts').default(0).notNull(), dueAt: time('due_at').defaultNow().notNull(),
   createdAt: created(), expiresAt: time('expires_at').notNull(),
 }, t => [xAccountKey('x_item_account_fk', t), unique().on(t.accountId, t.sequence), unique().on(t.accountId, t.messageId, t.direction),
@@ -414,7 +417,12 @@ export const xChatItems = pgTable('x_chat_items', {
 export const xOperations = pgTable('x_chat_operations', {
   id: uuid('id').primaryKey().defaultRandom(), organizationId: uuid('organization_id').notNull().references(() => organizations.id, { onDelete: 'cascade' }),
   externalId: text('external_id').notNull(), operation: text('operation').notNull(), messageId: text('message_id').notNull(), createdAt: created(),
-}, t => [unique().on(t.organizationId, t.externalId, t.operation, t.messageId)]);
+  workspaceId: uuid('workspace_id'), accountId: uuid('account_id'), period: uuid('period'), actor: text('actor'),
+  requestDigest: text('request_digest'), echoDigest: text('echo_digest'), tag: uuid('tag'), application: text('application'),
+  status: text('status', { enum: ['preparing','sending','sent','failed','uncertain'] }),
+}, t => [unique().on(t.organizationId, t.externalId, t.operation, t.messageId),
+  uniqueIndex('x_send_request').on(t.organizationId, t.messageId).where(sql`${t.operation} = 'x_send'`),
+  index('x_send_echo').on(t.tag, t.echoDigest), index('x_send_pending').on(t.accountId, t.status)]);
 
 export const blueskyAuthorizations = pgTable('bluesky_authorizations', {
   digest: text('digest').primaryKey(),

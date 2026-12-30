@@ -260,6 +260,13 @@
       "when": 1798606360850,
       "tag": "0036_x_inbox",
       "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "7",
+      "when": 1798608565695,
+      "tag": "0037_x_delivery",
+      "breakpoints": true
     }
   ]
 }

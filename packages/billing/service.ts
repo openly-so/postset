@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { AppError, adminFor, type Human } from '../application/identity.ts';
 import { type Interval, type Plan, plans } from '../contracts/billing.ts';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
-import { billingCustomers, billingSubscriptions, creditBuckets, creditLedger, planPrices, stripeEvents, workspaces, xChatAccess } from '../database/schema.ts';
+import { billingCustomers, billingSubscriptions, creditBuckets, creditLedger, planPrices, stripeEvents, workspaces, xChatAccess, xReferences } from '../database/schema.ts';
 import type { StripeConfig } from './config.ts';
 import { memoize } from '../database/request-cache.ts';
 import { stripeClient, type Stripe } from './stripe.ts';
@@ -194,6 +194,7 @@ export async function storeSubscription(tx: DatabaseTransaction, organizationId:
   if (!current || !plans[current.price.plan].inbox) {
     await tx.update(xChatAccess).set({ state: 'off', period: sql`gen_random_uuid()`, updatedAt: new Date() })
       .where(eq(xChatAccess.organizationId, organizationId));
+    await tx.delete(xReferences).where(eq(xReferences.organizationId, organizationId));
   }
   return { subscription, price };
 }

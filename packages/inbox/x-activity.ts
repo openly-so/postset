@@ -1,10 +1,10 @@
-import { and, eq, inArray, lte, ne, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, lte, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { credentialFor, type SocialServices } from '../application/social.ts';
 import { entitlement } from '../billing/service.ts';
 import { pauseUnaffordable } from '../billing/x-pause.ts';
 import type { Database } from '../database/index.ts';
-import { organizations, socialAccounts, workspaces, xChatAccess, xChatItems, xReferences, xSubscriptions as subs } from '../database/schema.ts';
+import { organizations, socialAccounts, workspaces, xChatAccess, xChatItems, xOperations, xReferences, xSubscriptions as subs } from '../database/schema.ts';
 import { credentialSchema } from '../social/provider.ts';
 import { chatScopes } from '../social/x.ts';
 import { chatEvents, consentVersion, numeric, publicEvents } from './x-consent.ts';
@@ -19,6 +19,8 @@ const remote = z.object({ subscription_id: z.string().regex(numeric), event_type
 const page = z.object({ data: z.array(remote), errors: z.array(z.unknown()).max(0).optional(),
   meta: z.object({ next_token: z.string().optional() }).optional(), next_token: z.string().optional() });
 class Limited extends Error { constructor(readonly until: number) { super(); } }
+class Unauthorized extends Error {}
+class Untrusted extends Error {}
 
 async function syncRemote(sub: Subscription, token: string, send: typeof fetch) {
   const direct = chatEvents.includes(sub.event);
@@ -27,6 +29,7 @@ async function syncRemote(sub: Subscription, token: string, send: typeof fetch) 
     const response = await send(endpoint + path, { method, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: body && JSON.stringify(body), signal: AbortSignal.timeout(8000), redirect: 'error' });
     if (response.status === 429) throw new Limited(Number(response.headers.get('x-rate-limit-reset')) * 1000 || Date.now() + 900000);
+    if (response.status === 401 || response.status === 403) throw new Unauthorized();
     if (!response.ok && !(method === 'DELETE' && response.status === 404)) throw new Error('Activity request rejected');
     return response;
   };
@@ -40,14 +43,15 @@ async function syncRemote(sub: Subscription, token: string, send: typeof fetch) 
       for (const row of result.data) {
         if (row.event_type !== sub.event || row.filter.user_id !== sub.externalId) continue;
         if (row.tag !== sub.tag) {
-          if (sub.desired || row.subscription_id === sub.remoteId) throw new Error('Unmanaged subscription');
+          if (sub.desired || row.subscription_id === sub.remoteId) throw new Untrusted();
           continue;
         }
         const qualifiers = row.filter.qualifiers ?? {};
-        if (owned || row.webhook_id !== sub.webhook || (sub.remoteId && row.subscription_id !== sub.remoteId) ||
+        const expired = sub.expiresAt && sub.expiresAt <= new Date();
+        if (owned || row.webhook_id !== sub.webhook || (sub.remoteId && row.subscription_id !== sub.remoteId && !expired) ||
             Object.keys(row.filter).some(key => !['user_id','qualifiers'].includes(key)) ||
             (direct ? qualifiers.conversation_type !== 'direct' || Object.keys(qualifiers).length !== 1 : Object.keys(qualifiers).length)) {
-          throw new Error('Subscription mismatch');
+          throw new Untrusted();
         }
         owned = row;
       }
@@ -87,7 +91,7 @@ async function refreshReferences(db: Database, services: SocialServices) {
       .innerJoin(workspaces, eq(workspaces.id, socialAccounts.workspaceId)).innerJoin(organizations, eq(organizations.id, socialAccounts.organizationId))
       .leftJoin(xChatAccess, eq(xChatAccess.accountId, socialAccounts.id)).where(and(eq(socialAccounts.provider, 'x'),
         eq(socialAccounts.status, 'connected'), eq(workspaces.status, 'active'), eq(organizations.status, 'active'),
-        or(eq(socialAccounts.inboxEnabled, true), eq(xChatAccess.state, 'active'))));
+        or(eq(socialAccounts.inboxEnabled, true), eq(xChatAccess.state, 'active')))).for('share', { of: socialAccounts });
     const wanted = new Map<string, Set<string>>();
     const checked = new Set<string>();
     for (const { account, chat } of accounts) {
@@ -97,6 +101,9 @@ async function refreshReferences(db: Database, services: SocialServices) {
       const eligible = entitled && webhook && numeric.test(webhook) && numeric.test(externalId) && account.credentials;
       const events = eligible && account.inboxEnabled && account.scopes.includes('tweet.read') ? [...publicEvents] : [];
       if (chat?.state === 'active') {
+        const [live] = await tx.select().from(xChatAccess).where(and(eq(xChatAccess.accountId, accountId),
+          eq(xChatAccess.period, chat.period), eq(xChatAccess.state, 'active'))).for('update');
+        if (!live) continue;
         if (!eligible || chat.consent !== consentVersion(config) || !chatScopes.every(scope => account.scopes.includes(scope))) {
           await tx.update(xChatAccess).set({ state: 'off', period: crypto.randomUUID(), updatedAt: new Date() }).where(eq(xChatAccess.period, chat.period));
           await tx.delete(xChatItems).where(and(eq(xChatItems.accountId, accountId), eq(xChatItems.period, chat.period),
@@ -120,10 +127,15 @@ async function refreshReferences(db: Database, services: SocialServices) {
         await tx.insert(xReferences).values({ accountId, organizationId, workspaceId, period, subscriptionId: sub.id })
           .onConflictDoUpdate({ target: [xReferences.subscriptionId, xReferences.accountId], set: { period, since: new Date() },
             setWhere: sql`${xReferences.period} is distinct from ${period}::uuid` });
-        if (!sub.cleanup) {
+        const previous = sub.cleanup && await vault.open(sub.cleanup, `x-cleanup:${sub.id}`).then(value => cancellation.parse(JSON.parse(value))).catch(() => undefined);
+        if (!previous || previous.accountId === accountId || !accounts.some(row => row.account.id === previous.accountId &&
+          (period ? row.chat?.state === 'active' : row.account.inboxEnabled))) {
           const value = await vault.open(account.credentials!, `social:${workspaceId}:x:${externalId}`);
-          const snapshot = JSON.stringify({ ...JSON.parse(value), accountId });
-          await tx.update(subs).set({ cleanup: await vault.seal(snapshot, `x-cleanup:${sub.id}`) }).where(eq(subs.id, sub.id));
+          const next = credentialSchema.parse(JSON.parse(value));
+          if (!previous || previous.accountId !== accountId || next.accessToken !== previous.accessToken) {
+            const cleanup = await vault.seal(JSON.stringify({ ...next, accountId }), `x-cleanup:${sub.id}`);
+            await tx.update(subs).set({ cleanup }).where(eq(subs.id, sub.id));
+          }
         }
       }
     }
@@ -139,46 +151,101 @@ async function refreshReferences(db: Database, services: SocialServices) {
   });
 }
 
-export async function reconcileActivity(db: Database, services: SocialServices, send: typeof fetch = fetch) {
+async function authorized(db: Database, services: SocialServices, sub: Subscription, accountId: string) {
+  const [row] = await db.select({ account: socialAccounts, chat: xChatAccess, ref: xReferences }).from(xReferences)
+    .innerJoin(socialAccounts, eq(xReferences.accountId, socialAccounts.id))
+    .innerJoin(workspaces, eq(workspaces.id, socialAccounts.workspaceId)).innerJoin(organizations, eq(organizations.id, socialAccounts.organizationId))
+    .leftJoin(xChatAccess, eq(xChatAccess.accountId, socialAccounts.id))
+    .where(and(eq(xReferences.subscriptionId, sub.id), eq(xReferences.accountId, accountId),
+      eq(socialAccounts.status, 'connected'), eq(socialAccounts.provider, 'x'), eq(socialAccounts.externalId, sub.externalId),
+      eq(organizations.status, 'active'), eq(workspaces.status, 'active')));
+  if (!row || !(await entitlement(db, row.account.organizationId, services.config.mode ?? 'self-hosted')).inbox) return;
+  if (chatEvents.includes(sub.event)) {
+    if (row.chat?.state !== 'active' || row.chat.period !== row.ref.period || row.chat.consent !== consentVersion(services.config) ||
+      !chatScopes.every(scope => row.account.scopes.includes(scope))) return;
+  } else if (!row.account.inboxEnabled || !row.account.scopes.includes('tweet.read')) return;
+  return row.account;
+}
+
+async function synchronize(db: Database, services: SocialServices, row: Subscription, send: typeof fetch) {
   const { config, vault } = services;
-  await db.delete(xChatItems).where(lte(xChatItems.expiresAt, new Date()));
-  await db.update(xChatItems).set({ status: 'uncertain' }).where(and(eq(xChatItems.status, 'sending'),
-    lte(xChatItems.createdAt, new Date(Date.now() - 120000))));
-  if (!config.social.x) return;
-  await refreshReferences(db, services);
-  const due = await db.select().from(subs).where(and(eq(subs.application, config.social.x.id), lte(subs.dueAt, new Date()),
-    or(eq(subs.desired, true), ne(subs.observed, 'absent')))).orderBy(subs.desired, subs.dueAt).limit(12);
-  for (const row of due) {
-    let auth: z.infer<typeof cancellation> | undefined;
-    try {
-      const snapshot = !row.desired && row.cleanup ? cancellation.parse(JSON.parse(await vault.open(row.cleanup, `x-cleanup:${row.id}`))) : undefined;
-      const [account] = await db.select().from(socialAccounts).where(and(eq(socialAccounts.provider, 'x'),
-        eq(socialAccounts.externalId, row.externalId), eq(socialAccounts.status, 'connected'),
-        snapshot ? eq(socialAccounts.id, snapshot.accountId) : inArray(socialAccounts.id, db.select({ id: xReferences.accountId })
-          .from(xReferences).where(eq(xReferences.subscriptionId, row.id))))).limit(1);
-      const credential = account && await credentialFor(db, account, services.adapters.x!, config.social.x, vault);
-      auth = credential?.kind === 'ready' ? { ...credential.credential, accountId: account.id } : snapshot;
-    } catch { /* Missing or unusable credentials must never count as a successful removal. */ }
-    await db.transaction(async tx => {
-      const [sub] = await tx.select().from(subs).where(and(eq(subs.id, row.id), eq(subs.version, row.version), lte(subs.dueAt, new Date())))
-        .for('update', { skipLocked: true });
-      if (!sub) return;
+  const lease = crypto.randomUUID();
+  const [sub] = await db.update(subs).set({ lease, leaseUntil: new Date(Date.now() + 90000) }).where(and(
+    eq(subs.id, row.id), eq(subs.version, row.version), lte(subs.dueAt, new Date()),
+    or(isNull(subs.lease), lte(subs.leaseUntil, new Date())))).returning();
+  if (!sub) return;
+  const owned = and(eq(subs.id, sub.id), eq(subs.version, sub.version), eq(subs.lease, lease));
+  try {
+    const saved = sub.cleanup ? cancellation.parse(JSON.parse(await vault.open(sub.cleanup, `x-cleanup:${sub.id}`))) : undefined;
+    const refs = sub.desired ? await db.select({ accountId: xReferences.accountId }).from(xReferences)
+      .where(eq(xReferences.subscriptionId, sub.id)).orderBy(xReferences.accountId) : saved ? [saved] : [];
+    for (const { accountId } of refs) {
+      const account = sub.desired ? await authorized(db, services, sub, accountId) :
+        (await db.select().from(socialAccounts).where(and(eq(socialAccounts.id, accountId), eq(socialAccounts.status, 'connected'),
+          eq(socialAccounts.externalId, sub.externalId), eq(socialAccounts.provider, 'x'))))[0];
+      const result = account && await credentialFor(db, account, services.adapters.x!, config.social.x, vault).catch(() => undefined);
+      const auth = result?.kind === 'ready' ? { ...result.credential, accountId } : !sub.desired ? saved : undefined;
+      if (!auth) continue;
+      const guarded: typeof fetch = async (input, init) => {
+        if (sub.desired && !await authorized(db, services, sub, accountId)) throw new Unauthorized();
+        const [current] = await db.select({ id: subs.id }).from(subs).where(and(owned, eq(subs.desired, sub.desired),
+          sql`${subs.leaseUntil} > now()`));
+        if (!current) throw new Error('Subscription work expired');
+        return send(input, init);
+      };
       try {
-        if (!auth || (sub.desired && chatEvents.includes(sub.event) && !chatScopes.every(scope => auth!.scopes.includes(scope)))) {
-          throw new Error('Authorization unavailable');
-        }
-        const observed = await syncRemote(sub, auth.accessToken, send);
-        await tx.update(subs).set({ observed: observed ? 'present' : 'absent', attempts: 0, pendingAt: null, updatedAt: new Date(),
+        const observed = await syncRemote(sub, auth.accessToken, guarded);
+        await db.update(subs).set({ observed: observed ? 'present' : 'absent', attempts: 0, pendingAt: null, updatedAt: new Date(),
           remoteId: observed?.subscription_id ?? null, expiresAt: observed ? new Date(observed.expires_at!) : null,
           cleanup: observed ? await vault.seal(JSON.stringify(auth), `x-cleanup:${sub.id}`) : null,
-          tag: observed ? sub.tag : crypto.randomUUID(), dueAt: new Date(Date.now() + 6 * hour) }).where(eq(subs.id, sub.id));
+          tag: observed ? sub.tag : crypto.randomUUID(), dueAt: new Date(Date.now() + 6 * hour) }).where(owned);
+        if (observed) await db.update(xChatItems).set({ dueAt: new Date() }).where(and(eq(xChatItems.tag, sub.tag),
+          eq(xChatItems.status, 'pending'), isNull(xChatItems.claim), eq(xChatItems.attempts, 0)));
+        return;
       } catch (error) {
-        const age = Date.now() - (sub.pendingAt ?? sub.updatedAt).getTime();
-        const delay = Math.min(6 * hour, 30000 * 2 ** Math.min(sub.attempts, 10)) * (1 + Math.random() / 4);
-        if (age >= hour || sub.attempts >= 3) console.warn('X Activity reconciliation delayed', { age, attempts: sub.attempts, removal: !sub.desired });
-        await tx.update(subs).set({ observed: 'error', attempts: sub.attempts + 1, pendingAt: sub.pendingAt ?? new Date(),
-          dueAt: new Date(Math.max(Date.now() + delay, error instanceof Limited ? error.until : 0)) }).where(eq(subs.id, sub.id));
+        if (!(error instanceof Unauthorized)) throw error;
+        // A rejected grant must not inherit another workspace's still-working subscription.
+        if (sub.desired && account?.credentials && chatEvents.includes(sub.event)) {
+          // Revoke only the rejected grant, not a newer token or the account's publishing scopes.
+          const eligible = db.select({ id: xReferences.accountId }).from(xReferences)
+            .innerJoin(subs, eq(subs.id, xReferences.subscriptionId)).where(owned);
+          await db.update(socialAccounts).set({
+            scopes: sql`array_remove(array_remove(${socialAccounts.scopes},'dm.read'),'dm.write')`, updatedAt: new Date(),
+          }).where(and(eq(socialAccounts.id, account.id), eq(socialAccounts.credentials, account.credentials),
+            inArray(socialAccounts.id, eligible)));
+        }
       }
-    });
+    }
+    throw new Unauthorized();
+  } catch (error) {
+    const delay = Math.min(6 * hour, 30000 * 2 ** Math.min(sub.attempts, 10)) * (1 + Math.random() / 4);
+    await db.update(subs).set({ observed: 'error', attempts: sub.attempts + 1, pendingAt: sub.pendingAt ?? new Date(),
+      expiresAt: error instanceof Untrusted || error instanceof Unauthorized ? null : undefined,
+      dueAt: new Date(Math.max(Date.now() + delay, error instanceof Limited ? error.until : 0)) }).where(owned);
+  } finally {
+    await db.update(subs).set({ lease: null, leaseUntil: null }).where(and(eq(subs.id, row.id), eq(subs.lease, lease)));
   }
+}
+
+export async function reconcileActivity(db: Database, services: SocialServices, send: typeof fetch = fetch) {
+  const cutoff = new Date(Date.now() - 120000);
+  await db.delete(xChatItems).where(lte(xChatItems.expiresAt, new Date()));
+  await db.update(xChatItems).set({ status: 'uncertain' }).where(and(eq(xChatItems.status, 'sending'), lte(xChatItems.createdAt, cutoff)));
+  await db.update(xOperations).set({ status: sql`case when ${xOperations.status}='sending' then 'uncertain' else 'failed' end` })
+    .where(and(inArray(xOperations.status, ['preparing','sending']), lte(xOperations.createdAt, cutoff)));
+  if (!services.config.social.x) return;
+  await refreshReferences(db, services);
+  const due = await db.select().from(subs).where(and(eq(subs.application, services.config.social.x.id), lte(subs.dueAt, new Date()),
+    or(eq(subs.desired, true), ne(subs.observed, 'absent')))).orderBy(subs.desired, subs.dueAt).limit(12);
+  for (const row of due) await synchronize(db, services, row, send);
+  const [risk] = await db.execute(sql`select
+    (select count(*)::int from x_subscriptions where application=${services.config.social.x.id}
+      and (attempts>=3 or pending_at<now()-interval '1 hour')) as delayed,
+    (select count(*)::int from x_subscriptions s where not desired and observed<>'absent'
+      and pending_at<now()-interval '1 hour') as orphans,
+    (select count(*)::int from x_chat_operations where status='uncertain' and created_at<now()-interval '1 hour') as unresolved,
+    (select count(*)::int from credit_reservations where operation in ('x_send','x_receive') and created_at>now()-interval '1 minute') as volume`);
+  if (risk.delayed || risk.orphans || risk.unresolved || Number(risk.volume) > 1000) console.warn('X Activity requires review', {
+    delayed: risk.delayed, orphans: risk.orphans, unresolved: risk.unresolved, operationsPerMinute: risk.volume,
+  });
 }

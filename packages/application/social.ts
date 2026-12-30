@@ -8,7 +8,7 @@ import { writeOnce, type Idempotency } from './idempotency.ts';
 import type { Vault } from '../auth/secrets.ts';
 import { randomToken, tokenHash } from '../auth/secrets.ts';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
-import { accessCredentials, accessWorkspaceGrants, accountMetrics, auditLogs, blueskySessions, organizationMemberships, socialAccounts, socialDiscovery, socialOAuthAttempts, workspaceMemberships } from '../database/schema.ts';
+import { accessCredentials, accessWorkspaceGrants, accountMetrics, auditLogs, blueskySessions, organizationMemberships, socialAccounts, socialDiscovery, socialOAuthAttempts, workspaceMemberships, xReferences, xSubscriptions } from '../database/schema.ts';
 import {
   candidateSchema, credentialSchema, ProviderError, type Adapter, type Candidate, type Client, type Credential, type EnabledSocial,
   type SocialAdapters,
@@ -512,9 +512,18 @@ export async function credentialFor(db: Database, account: SocialAccount, adapte
     const refreshed = await adapter.refresh(client, credential);
     if (!canUse(refreshed.scopes)) throw new ProviderError(false);
     const encrypted = await vault.seal(JSON.stringify(refreshed), context);
-    const [saved] = await db.update(socialAccounts).set({
+    const save = (store: Database | DatabaseTransaction) => store.update(socialAccounts).set({
       credentials: encrypted, scopes: refreshed.scopes, refreshClaim: null, refreshUntil: null, updatedAt: new Date(),
     }).where(ownership).returning({ id: socialAccounts.id });
+    const [saved] = account.provider !== 'x' ? await save(db) : await db.transaction(async tx => {
+      const links = await tx.select({ id: xReferences.subscriptionId }).from(xReferences).where(eq(xReferences.accountId, account.id));
+      const saved = await save(tx);
+      if (saved.length) for (const { id } of links) {
+        const cleanup = await vault.seal(JSON.stringify({ ...refreshed, accountId: account.id }), `x-cleanup:${id}`);
+        await tx.update(xSubscriptions).set({ cleanup }).where(and(eq(xSubscriptions.id, id), eq(xSubscriptions.application, client.id)));
+      }
+      return saved;
+    });
     return saved ? { kind: 'ready', credential: refreshed } : { kind: 'reauthorize' };
   } catch (error) {
     const temporary = error instanceof ProviderError && error.temporary;

@@ -14,7 +14,7 @@ export const chatPayload = z.object({ id, conversation_id: pair, created_at: z.i
 export type Payload = z.infer<typeof chatPayload>;
 type Settings = Config['xActivity'];
 type Session = { settings: Settings; token: string; conversation: string; user: string };
-type Prepared = Pick<SendPayload, 'messageId' | 'requestBody'>;
+type Prepared = Pick<SendPayload, 'messageId' | 'requestBody'> & { eventB64?: string };
 export type Decoded = { text: string; messageId?: string; edit?: string; deleted?: string[]; expiresAt?: Date; attachment?: boolean };
 export type Chat = {
   decode(input: Session, payload: Payload): Promise<Decoded>;
@@ -59,10 +59,10 @@ export async function chatSession(settings: Settings, conversation: string, toke
   finally { bytes.fill(0); }
 }
 
-export function connectedChat(send: typeof fetch = fetch): Chat {
+export function connectedChat(send: typeof fetch = fetch, open = chatSession): Chat {
   return {
     async decode({ settings, token, conversation }, payload) {
-      const chat = await chatSession(settings, conversation, token, send);
+      const chat = await open(settings, conversation, token, send);
       try {
         const { events } = await chat.decryptEventsAsync({ events: [payload.encoded_event] });
         const event = events.length === 1 && (!events[0].originalB64 || events[0].originalB64 === payload.encoded_event)
@@ -83,7 +83,7 @@ export function connectedChat(send: typeof fetch = fetch): Chat {
       } finally { chat.free(); }
     },
     async prepare({ settings, token, conversation, user }, text) {
-      const chat = await chatSession(settings, conversation, token, send);
+      const chat = await open(settings, conversation, token, send);
       try {
         const payload = await chat.encryptMessageAsync({ conversationId: conversation.replace('-', ':'), senderId: user, text });
         if (payload.restConversationId !== conversation || !payload.requestBody.encoded_message_create_event ||
@@ -106,12 +106,13 @@ export async function recentChanges({ settings, token, conversation }: Session, 
   const chat = await chatSession(settings, conversation, token, send);
   try {
     const { events } = await chat.decryptEventsAsync({ events: [...page.meta?.conversation_key_events ?? [], ...page.data.map(row => row.encoded_event)] });
-    const changes: (Decoded & { sender?: string })[] = [];
+    const changes: (Decoded & { sender?: string; sequence?: string; createdAt?: number })[] = [];
     for (const { event } of events.reverse()) {
       if (!event.verified || event.conversationId?.replace(':','-') !== conversation || !conversation.split('-').includes(event.senderId ?? '')) continue;
-      if (event.type === 'messageDeleted') changes.push({ text: '', deleted: event.sequenceIds });
+      const position = { sender: event.senderId, sequence: event.sequenceId, createdAt: event.createdAtMsec };
+      if (event.type === 'messageDeleted') changes.push({ ...position, text: '', deleted: event.sequenceIds });
       if (event.content?.contentType === 'edit' && event.content.updatedText !== undefined) changes.push({
-        text: event.content.updatedText, edit: event.content.targetMessageSequenceId, sender: event.senderId,
+        ...position, text: event.content.updatedText, edit: event.content.targetMessageSequenceId,
       });
     }
     return changes;
@@ -119,12 +120,16 @@ export async function recentChanges({ settings, token, conversation }: Session, 
 }
 
 export async function acceptRequest(input: Session, send: typeof fetch = fetch) {
+  await call(send, input.token, `chat/message_requests/${pair.parse(input.conversation)}/accept`, {});
+}
+
+export async function installKeys(input: Session, send: typeof fetch, beforePost: () => Promise<void>) {
   const { conversation, token, settings, user } = input;
-  await call(send, token, `chat/message_requests/${pair.parse(conversation)}/accept`, {});
   const chat = await chatSession(settings, conversation, token, send);
   try {
     const change = await chat.prepareConversationKeyChangeAsync({ conversationId: conversation.replace('-', ':'), senderId: user });
     if (change.skippedConnectedApps?.length || !change.connectedAppConversationKeys?.length || change.restConversationId !== conversation) throw new Rejected();
+    await beforePost();
     await call(send, token, `chat/conversations/${conversation}/keys`, change.requestBody);
   } finally { chat.free(); }
 }

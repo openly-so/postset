@@ -66,6 +66,7 @@ export function InboxView({ workspace, identity, openPost }: { workspace: Worksp
   const [counts, setCounts] = useState<Counts>();
   const [unreadByAccount, setUnreadByAccount] = useState<Record<string, number>>({});
   const [view, setView] = useState<View>('open');
+  const [kind, setKind] = useState<'' | 'mention' | 'comment' | 'message' | 'request'>('');
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<'latest' | 'oldest'>('latest');
   const [hidden, setHidden] = useState<Set<string>>(new Set());
@@ -87,7 +88,7 @@ export function InboxView({ workspace, identity, openPost }: { workspace: Worksp
   const asked = useRef(new Set<string>());
   const box = useRef<HTMLTextAreaElement>(null);
   const accounts = (useAccounts(workspace.id)?.result?.accounts ?? []).filter(account => account.status !== 'disconnected');
-  const listed = (threads ?? []).filter(thread => !hidden.has(thread.accountId));
+  const listed = (threads ?? []).filter(thread => !hidden.has(thread.accountId) && (!kind || thread.kind === kind));
   const active = listed.find(thread => thread.id === activeId) ?? listed[0];
   const shown = detail?.conversation.id === active?.id ? detail : undefined;
   const inbound = [...(shown?.messages ?? [])].reverse().find(message => message.direction === 'inbound');
@@ -114,7 +115,8 @@ export function InboxView({ workspace, identity, openPost }: { workspace: Worksp
 
   useEffect(() => {
     let current = true;
-    const search = new URLSearchParams({ workspaceId: workspace.id, view, sort, ...(query ? { query } : {}) });
+    if (kind === 'request') { setThreads([]); return; }
+    const search = new URLSearchParams({ workspaceId: workspace.id, view, sort, ...(kind ? { kind } : {}), ...(query ? { query } : {}) });
     const load = () => request<{ threads: Thread[]; counts: Counts; accounts: Record<string, number> }>(`/api/v1/inbox?${search}`).then(result => {
       if (!current) return;
       setThreads(result.threads); setCounts(result.counts); setUnreadByAccount(result.accounts); setError('');
@@ -122,7 +124,7 @@ export function InboxView({ workspace, identity, openPost }: { workspace: Worksp
     const debounce = window.setTimeout(load, query ? 220 : 0);
     const timer = window.setInterval(() => { if (document.visibilityState === 'visible') void load(); }, 15000);
     return () => { current = false; window.clearTimeout(debounce); window.clearInterval(timer); };
-  }, [workspace.id, view, sort, query, revision]);
+  }, [workspace.id, view, sort, query, revision, kind]);
 
   useEffect(() => {
     let live = true;
@@ -218,14 +220,20 @@ export function InboxView({ workspace, identity, openPost }: { workspace: Worksp
     </RailSlot>
     <aside className="ib-list card">
       <header><h1>Inbox</h1><span>{counts ? `${counts.open} open · ${counts.unread} unread` : ''}</span></header>
+      <select className="input select" aria-label="Conversation type" value={kind}
+        onChange={event => { setKind(event.target.value as typeof kind); setActiveId(''); setReply(''); setQuery(''); }}>
+        <option value="">All conversations</option><option value="mention">Mentions</option>
+        <option value="comment">Public replies</option><option value="message">Direct messages</option>
+        <option value="request">X message requests</option>
+      </select>
       <div className="ib-search"><Search size={15} />
-        <input value={query} onChange={event => setQuery(event.target.value)} aria-label="Search conversations" placeholder="Search people, posts, words…" />
+        <input disabled={kind === 'request'} value={query} onChange={event => setQuery(event.target.value)} aria-label="Search non-X-DM conversations" placeholder="Search excludes X DMs" />
         <button type="button" className="ib-sort" aria-label={sort === 'latest' ? 'Newest first. Show oldest first' : 'Oldest first. Show newest first'}
           title={sort === 'latest' ? 'Newest first' : 'Oldest first'} onClick={() => setSort(sort === 'latest' ? 'oldest' : 'latest')}>
           {sort === 'latest' ? <ArrowDownWideNarrow size={15} /> : <ArrowUpNarrowWide size={15} />}</button></div>
       <div className="ib-rows">
-        {accounts.filter(account => account.provider === 'x' && !hidden.has(account.id)).map(account =>
-          <XChat key={account.id} account={account} workspaceId={workspace.id} inbox />)}
+        {!query && (!kind || kind === 'message' || kind === 'request') && accounts.filter(account => account.provider === 'x' && !hidden.has(account.id)).map(account =>
+          <XChat key={`${workspace.id}:${account.id}:${kind}`} account={account} workspaceId={workspace.id} inbox filter={kind || undefined} />)}
         {listed.map(thread => <button key={thread.id} type="button" className={`ib-row ${active?.id === thread.id ? 'chosen' : ''} ${thread.unread ? 'unread' : ''}`}
           aria-current={active?.id === thread.id || undefined} onClick={() => choose(thread)}>
           <Person name={thread.author} provider={thread.provider} />

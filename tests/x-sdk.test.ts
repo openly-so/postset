@@ -2,6 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createChat } from '@xdevplatform/chat-xdk-server';
 import { chatSession, directPair } from '../packages/social/x-chat.ts';
+import { exerciseConnected } from './x-connected-fixture.ts';
+
+test('Connected App signs, encrypts, verifies, accepts and rotates through the SDK', async () => {
+  assert.deepEqual(await exerciseConnected(), { verified: true, posts: 1, accepts: 1, rotated: true });
+});
 
 test('isolated Connected App sessions import the configured identity and reject corrupt events', async () => {
   const owner = await createChat();

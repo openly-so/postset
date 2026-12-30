@@ -3,12 +3,14 @@ import { idempotencyResponseContext } from '../application/idempotency.ts';
 import type { Database } from '../database/index.ts';
 import {
   blueskyAuthorizations, blueskySessions, emailDeliveries, idempotencyRequests, socialAccounts, socialDiscovery, socialOAuthAttempts, webhookEndpoints,
-  xChatItems, xSubscriptions,
+  xChatItems, xSubscriptions, xOperations,
 } from '../database/schema.ts';
 import { rotateVaultMarker, validateVault, type Vault } from './secrets.ts';
 
 // Each encryption context matches the one used by the corresponding writer.
 const columns = [
+  { table: xOperations, key: xOperations.id, value: xOperations.requestDigest,
+    context: sql`'x-request:' || ${xOperations.organizationId} || ':' || ${xOperations.id}` },
   { table: xChatItems, key: xChatItems.id, value: xChatItems.encrypted,
     context: sql`'x-chat:' || ${xChatItems.organizationId} || ':' || ${xChatItems.workspaceId} || ':' || ${xChatItems.accountId} || ':' || ${xChatItems.id}` },
   { table: xSubscriptions, key: xSubscriptions.id, value: xSubscriptions.cleanup,

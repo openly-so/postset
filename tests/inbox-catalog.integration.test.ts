@@ -17,7 +17,7 @@ import { blueskyChatScopes } from '../packages/social/bluesky-chat.ts';
 import { blueskyImageScope } from '../packages/social/bluesky-config.ts';
 import { blueskyMetadata, blueskyProvider } from '../packages/social/bluesky.ts';
 import { metaAdapter } from '../packages/social/meta.ts';
-import { xAdapter } from '../packages/social/x.ts';
+import { chatScopes, xAdapter } from '../packages/social/x.ts';
 
 const database = process.env.POSTSET_TEST_DATABASE_URL;
 const origin = 'http://localhost:3000';
@@ -499,6 +499,36 @@ test('workspace Inbox catalog delivers private messages and enforces REST and MC
       await settings.tool('list_inbox_threads', { workspaceId: workspace.id }, 'insufficient_scope');
       await expect(call(path + '/messages', owner), 403);
       assert.equal((await settings.tool('manage_x_chat', { ...ids, action: 'disable' })).state, 'off');
+      // An existing grant still needs fresh human consent. Management alone cannot read or send.
+      await db.update(socialAccounts).set({ scopes: chatScopes, credentials: await vault.seal(JSON.stringify({
+        accessToken: 'fixture', scopes: chatScopes, expiresAt: Date.now() + 3600000,
+      }), `social:${workspace.id}:x:300`) }).where(eq(socialAccounts.id, publicAccount.id));
+      const active = await expect(call(path, owner, { action: 'enable', consent: interactive.consent }));
+      assert.equal(active.state, 'active');
+      assert.equal(active.cost, undefined);
+      assert.equal(active.url, undefined);
+      assert.deepEqual(await expect(call(path + '/conversations', owner, { period: active.period })), []);
+      const current = await settings.tool('manage_x_chat', { ...ids, action: 'status' });
+      assert.equal(current.period, active.period);
+      assert.equal(current.canReply, false);
+      assert.equal(current.sync, 'syncing');
+      await expect(call(path + '/messages', viewer), 403);
+      assert.deepEqual(await expect(call(path + '/messages', owner, { period: current.period, conversation: '11-22' })), []);
+      await expect(call(path + '/reply', owner, { id: crypto.randomUUID(), requestId: crypto.randomUUID(), text: 'not sent' }), 409);
+      await expect(call(path + '/accept', owner, { id: crypto.randomUUID(), confirm: true }), 409);
+      await expect(call(path + '/history', owner, { id: crypto.randomUUID(), confirm: true }), 409);
+      await expect(call(path, owner, { action: 'enable', consent: interactive.consent }), 409);
+      const disable = { ...ids, action: 'disable', period: current.period };
+      assert.equal((await settings.tool('manage_x_chat', disable)).state, 'off');
+      assert.equal((await settings.tool('manage_x_chat', disable)).state, 'off');
+      await expect(call(path + '/messages', owner), 403);
+      const fresh = await expect(call(path, owner));
+      await expect(call(path, owner, { action: 'enable', consent: fresh.consent }));
+      await expect(call(path, owner, { action: 'disable', period: current.period }), 409);
+      assert.equal((await settings.tool('manage_x_chat', { ...ids, action: 'status' })).state, 'active');
+      await db.update(socialAccounts).set({ status: 'disconnected', credentials: null }).where(eq(socialAccounts.id, publicAccount.id));
+      assert.equal((await settings.tool('manage_x_chat', { ...ids, action: 'status' })).state, 'off');
+      await db.update(socialAccounts).set({ status: 'connected', scopes: publicAccount.scopes, credentials: publicAccount.credentials }).where(eq(socialAccounts.id, publicAccount.id));
     } finally { await settings.close(); }
 
     const triage = await agent('Triage bot', studio());

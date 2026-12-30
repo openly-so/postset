@@ -56,6 +56,7 @@ export async function listInbox(db: Database, human: Human, filter: z.infer<type
     .leftJoin(inboxReadMarks, and(eq(inboxReadMarks.threadId, inboxThreads.id), eq(inboxReadMarks.userId, human.id)))
     .where(and(scope,
       filter.accountId ? eq(inboxThreads.accountId, filter.accountId) : undefined,
+      filter.kind ? eq(inboxThreads.kind, filter.kind) : undefined,
       view === 'done' || (!view && filter.status === 'resolved') ? isNotNull(inboxThreads.resolvedAt)
         : view || filter.status === 'open' ? isNull(inboxThreads.resolvedAt) : undefined,
       view === 'mine' ? assignedToCaller(human) : view === 'unassigned' ? unassignedThread : undefined,
@@ -317,6 +318,10 @@ export async function storeInbound(tx: DatabaseTransaction, account: Account, in
   const [created] = await tx.insert(inboxThreads).values(values).onConflictDoNothing().returning();
   const thread = created ?? (await tx.select().from(inboxThreads).where(and(eq(inboxThreads.accountId, account.id),
     eq(inboxThreads.externalId, threadExternalId))).for('update'))[0];
+  // A mention poll may win the race with a more specific signed reply.
+  if (!direct && input.reply && !created && (thread.kind === 'mention' || (!thread.postTargetId && target))) {
+    await tx.update(inboxThreads).set({ kind: 'comment', postTargetId: target?.id }).where(eq(inboxThreads.id, thread.id));
+  }
   const insert = tx.insert(inboxMessages).values({
     threadId: thread.id, accountId: account.id, workspaceId: account.workspaceId, organizationId: account.organizationId,
     externalId: direct ? dmId(input.id) : input.id, direction, text: input.body, author: input.author,
