@@ -10,7 +10,10 @@ import { issueMaintenanceToken } from '../packages/application/identity.ts';
 import { createVault, randomToken, tokenHash } from '../packages/auth/secrets.ts';
 import { loadConfig } from '../packages/config/index.ts';
 import { connect } from '../packages/database/index.ts';
-import { inboxMessages, inboxSync, inboxThreads, organizationMemberships, organizations, socialAccounts, users, workspaceMemberships } from '../packages/database/schema.ts';
+import { billingCustomers, billingSubscriptions, creditBuckets, inboxMessages, inboxSync, inboxThreads, organizationMemberships,
+  organizations, planPrices, socialAccounts, users, workspaceMemberships, xChatItems, xReferences, xSubscriptions } from '../packages/database/schema.ts';
+import { reserveCredits, settleCredits } from '../packages/billing/usage.ts';
+import { stageChat } from '../packages/inbox/x-delivery.ts';
 import { storeInbound } from '../packages/inbox/service.ts';
 import { deliverReply, syncInbox } from '../packages/inbox/worker.ts';
 import { blueskyChatScopes } from '../packages/social/bluesky-chat.ts';
@@ -446,7 +449,7 @@ test('workspace Inbox catalog delivers private messages and enforces REST and MC
         { id: string; clientId: string; name: string }>;
     }
     const studio = (role = 'supervisor', accountScope: string[] | null = null) => [{ workspaceId: workspace.id, role, accountScope }];
-    async function connectAgent(registered: { id: string; clientId: string }, allowed = scopes) {
+    async function connectAgent(registered: { id: string; clientId: string }, allowed = scopes, instance = app) {
       const verifier = randomToken(48);
       const { nonce } = await expect(call(api + '/agents/consent', owner, {
         response_type: 'code', client_id: registered.clientId, redirect_uri: redirect, resource, code_challenge_method: 'S256',
@@ -462,7 +465,7 @@ test('workspace Inbox catalog delivers private messages and enforces REST and MC
         async fetch(input, init) {
           const headers = new Headers(init?.headers);
           headers.set('authorization', 'Bearer ' + token.access_token);
-          return app.fetch(new Request(input, { ...init, headers }));
+          return instance.fetch(new Request(input, { ...init, headers }));
         },
       }));
       async function tool(name: string, args: Record<string, unknown>, error?: string) {
@@ -530,6 +533,63 @@ test('workspace Inbox catalog delivers private messages and enforces REST and MC
       assert.equal((await settings.tool('manage_x_chat', { ...ids, action: 'status' })).state, 'off');
       await db.update(socialAccounts).set({ status: 'connected', scopes: publicAccount.scopes, credentials: publicAccount.credentials }).where(eq(socialAccounts.id, publicAccount.id));
     } finally { await settings.close(); }
+
+    const cloud = { ...config, mode: 'cloud' as const, encryptionKey: randomToken(), policy: { version: 'test', costs: { x: { publish: 3 } } } };
+    const cloudApp = makeApp(db, cloud, vault, undefined, social);
+    const organizationId = workspace.organizationId;
+    const startsAt = new Date(Date.now() - 60000), endsAt = new Date(Date.now() + 86400000);
+    await db.insert(planPrices).values({ plan: 'pro', interval: 'month', currency: 'usd', amount: 1900, stripePriceId: 'price_fixture' });
+    await db.insert(billingCustomers).values({ organizationId, stripeCustomerId: 'cus_fixture' });
+    await db.insert(billingSubscriptions).values({ organizationId, id: 'sub_fixture', status: 'active', stripePriceId: 'price_fixture', startsAt, endsAt });
+    await db.insert(creditBuckets).values({ organizationId, startsAt, expiresAt: endsAt, granted: 3, available: 3, kind: 'standard', key: 'initial' });
+    const connection = await account('x', '302', workspace, chatScopes);
+    const ids = { workspaceId: workspace.id, accountId: connection.id };
+    const endpoint = `${path}/accounts/${ids.accountId}/x-chat`;
+    const web = (body?: unknown, status = 200) => expect(call(endpoint, owner, body, crypto.randomUUID(), cloudApp), status);
+    const manager = await connectAgent(await agent('Cloud settings', studio('supervisor', [connection.id]), management), management, cloudApp);
+    try {
+      const viaMcp = (action: string) => manager.tool('manage_x_chat', { ...ids, action });
+      const initial = await web();
+      assert.equal(initial.cost, 3);
+      const enabled = await web({ action: 'enable', consent: initial.consent });
+      assert.equal((await viaMcp('status')).state, 'active');
+      await db.transaction(async tx => {
+        const id = crypto.randomUUID();
+        assert.ok(await reserveCredits(tx, { id, organizationId, subjectId: id, operation: 'publish', provider: 'x', policy: 'test', cost: 3 }));
+        await settleCredits(tx, id, true);
+      });
+      const paused = await viaMcp('status');
+      assert.equal(paused.state, 'paused');
+      assert.equal(paused.cost, 3);
+      const gap = new Date().toISOString();
+      await web({ action: 'reactivate', consent: (await web()).consent }, 409);
+      await db.insert(creditBuckets).values({ organizationId, startsAt, expiresAt: endsAt, granted: 3, available: 3, kind: 'standard', key: 'refill' });
+      assert.equal((await viaMcp('status')).state, 'paused');
+      const link = await viaMcp('reactivate');
+      assert.equal(new URL(link.url).searchParams.get('xChat'), connection.id);
+      assert.equal(new URL(link.url).origin, origin);
+      assert.ok(!link.consent && !link.canReply);
+      const fresh = await web();
+      assert.equal(fresh.state, 'paused');
+      await web({ action: 'reactivate', consent: initial.consent }, 403);
+      await expect(call(endpoint, viewer, { action: 'reactivate', consent: fresh.consent }, crypto.randomUUID(), cloudApp), 403);
+      t.mock.timers.tick(1000);
+      const resumed = await web({ action: 'reactivate', consent: fresh.consent });
+      assert.notEqual(resumed.period, enabled.period);
+      assert.equal((await viaMcp('status')).period, resumed.period);
+      assert.equal((await viaMcp('status')).state, 'active');
+      await web({ action: 'reactivate', consent: fresh.consent }, 409);
+      await web({ action: 'disable', period: enabled.period }, 409);
+      const [sub] = await db.insert(xSubscriptions).values({ application: 'fixture', externalId: '302', webhook: '55', event: 'chat.received' }).returning();
+      await db.insert(xReferences).values({ ...ids, organizationId, subscriptionId: sub.id, period: resumed.period, since: new Date() });
+      await stageChat(db, cloud, { data: { event_type: 'chat.received', tag: sub.tag, event_uuid: 'gap', filter: { user_id: '302' },
+        created_at: gap, payload: { id: '601', sender_id: '100', conversation_id: '100-302', encoded_event: 'synthetic', created_at: gap } } });
+      assert.equal((await db.select().from(xChatItems).where(eq(xChatItems.accountId, ids.accountId))).length, 0);
+      await expect(call(api + '/organization/x-chat/unresolved', viewer), 403);
+      assert.deepEqual(await expect(call(api + '/organization/x-chat/unresolved', owner)), []);
+      await web({ action: 'disable', period: resumed.period });
+      assert.equal((await viaMcp('status')).state, 'off');
+    } finally { await manager.close(); }
 
     const triage = await agent('Triage bot', studio());
     const editorBot = await agent('Editor bot', studio('editor'));

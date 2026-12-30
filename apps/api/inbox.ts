@@ -28,6 +28,15 @@ export function inboxRoutes(
   input: <T>(context: Context, schema: z.ZodType<T>) => Promise<T>,
   ai?: Parameters<typeof suggestReply>[0],
 ) {
+  const recovery = '/api/v1/organization/x-chat';
+  app.get(`${recovery}/unresolved`, async c => {
+    c.header('Cache-Control', 'private, no-store');
+    return c.json(await unresolvedSends(db, c.get('human'), null));
+  });
+  app.post(`${recovery}/reconcile`, async c => {
+    await reconcileSend(db, c.get('human'), null, await input(c, reconciliation));
+    return c.body(null, 204);
+  });
   const chat = '/api/v1/workspaces/:id/accounts/:accountId/x-chat';
   const chatIds = (context: Context) => {
     context.header('Cache-Control', 'private, no-store');

@@ -1,18 +1,19 @@
 import { and, eq, inArray, isNull, lte, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { credentialFor, type SocialServices } from '../application/social.ts';
+import { cancellation, rotateCleanup } from '../application/x-cleanup.ts';
 import { entitlement } from '../billing/service.ts';
 import { pauseUnaffordable } from '../billing/x-pause.ts';
 import type { Database } from '../database/index.ts';
 import { organizations, socialAccounts, workspaces, xChatAccess, xChatItems, xOperations, xReferences, xSubscriptions as subs } from '../database/schema.ts';
-import { credentialSchema } from '../social/provider.ts';
+import { credentialSchema, ProviderError } from '../social/provider.ts';
 import { chatScopes } from '../social/x.ts';
 import { chatEvents, consentVersion, numeric, publicEvents } from './x-consent.ts';
+import { context, retention } from './x-delivery.ts';
 
 const endpoint = 'https://api.x.com/2/activity/subscriptions';
 const hour = 3600000;
 type Subscription = typeof subs.$inferSelect;
-const cancellation = credentialSchema.extend({ accountId: z.uuid() });
 const remote = z.object({ subscription_id: z.string().regex(numeric), event_type: z.string(), webhook_id: z.string().optional(),
   tag: z.string().optional(), expires_at: z.iso.datetime({ offset: true }).optional(), filter: z.object({ user_id: z.string().optional(),
     qualifiers: z.record(z.string(), z.string()).optional() }).passthrough() });
@@ -128,11 +129,12 @@ async function refreshReferences(db: Database, services: SocialServices) {
           .onConflictDoUpdate({ target: [xReferences.subscriptionId, xReferences.accountId], set: { period, since: new Date() },
             setWhere: sql`${xReferences.period} is distinct from ${period}::uuid` });
         const previous = sub.cleanup && await vault.open(sub.cleanup, `x-cleanup:${sub.id}`).then(value => cancellation.parse(JSON.parse(value))).catch(() => undefined);
-        if (!previous || previous.accountId === accountId || !accounts.some(row => row.account.id === previous.accountId &&
-          (period ? row.chat?.state === 'active' : row.account.inboxEnabled))) {
+        if (!account.refreshClaim && (!previous || previous.accountId === accountId || !accounts.some(row => row.account.id === previous.accountId &&
+          (period ? row.chat?.state === 'active' : row.account.inboxEnabled)))) {
           const value = await vault.open(account.credentials!, `social:${workspaceId}:x:${externalId}`);
           const next = credentialSchema.parse(JSON.parse(value));
-          if (!previous || previous.accountId !== accountId || next.accessToken !== previous.accessToken) {
+          if (!previous || previous.accountId !== accountId || next.accessToken !== previous.accessToken ||
+            next.refreshToken !== previous.refreshToken || next.expiresAt !== previous.expiresAt) {
             const cleanup = await vault.seal(JSON.stringify({ ...next, accountId }), `x-cleanup:${sub.id}`);
             await tx.update(subs).set({ cleanup }).where(eq(subs.id, sub.id));
           }
@@ -167,6 +169,42 @@ async function authorized(db: Database, services: SocialServices, sub: Subscript
   return row.account;
 }
 
+async function cancellationToken(db: Database, services: SocialServices, sub: Subscription, saved: z.infer<typeof cancellation>) {
+  const { config, vault } = services;
+  const adapter = services.adapters.x!;
+  const scope = chatEvents.includes(sub.event) ? 'dm.read' : 'tweet.read';
+  if (!saved.scopes.includes(scope) || saved.rotation) return;
+  if (saved.expiresAt > Date.now() + 120000) return saved;
+  const refresh = saved.refreshToken;
+  if (!refresh) return saved.expiresAt > Date.now() ? saved : undefined;
+  const rotation = crypto.randomUUID();
+  const source = await db.transaction(async tx => {
+    const [account] = await tx.select().from(socialAccounts).where(and(eq(socialAccounts.id, saved.accountId),
+      eq(socialAccounts.provider, 'x'), eq(socialAccounts.externalId, sub.externalId), eq(socialAccounts.status, 'connected'))).for('update');
+    if (account?.credentials) {
+      const current = credentialSchema.parse(JSON.parse(await vault.open(account.credentials, `social:${account.workspaceId}:x:${sub.externalId}`)));
+      if (current.refreshToken === refresh) return { account };
+    }
+    if (await rotateCleanup(tx, vault, sub, rotation, { consume: refresh, cancellation: sub })) return { account: null };
+  });
+  if (!source) return;
+  if (source.account) {
+    const live = await credentialFor(db, source.account, adapter, config.social.x, vault);
+    if (live.kind === 'ready' && live.credential.scopes.includes(scope)) return live.credential;
+    return;
+  }
+  const next = await adapter.refresh(config.social.x, saved).catch(async error => {
+    if (error instanceof ProviderError && error.temporary) {
+      await db.transaction(tx => rotateCleanup(tx, vault, sub, rotation, { replace: credentialSchema.parse(saved) }));
+      throw new Limited(Date.now() + 900000);
+    }
+    throw error;
+  });
+  if (next.refreshToken === refresh) next.refreshToken = undefined;
+  await db.transaction(tx => rotateCleanup(tx, vault, sub, rotation, { replace: next }));
+  if (next.scopes.includes(scope)) return next;
+}
+
 async function synchronize(db: Database, services: SocialServices, row: Subscription, send: typeof fetch) {
   const { config, vault } = services;
   const lease = crypto.randomUUID();
@@ -180,11 +218,9 @@ async function synchronize(db: Database, services: SocialServices, row: Subscrip
     const refs = sub.desired ? await db.select({ accountId: xReferences.accountId }).from(xReferences)
       .where(eq(xReferences.subscriptionId, sub.id)).orderBy(xReferences.accountId) : saved ? [saved] : [];
     for (const { accountId } of refs) {
-      const account = sub.desired ? await authorized(db, services, sub, accountId) :
-        (await db.select().from(socialAccounts).where(and(eq(socialAccounts.id, accountId), eq(socialAccounts.status, 'connected'),
-          eq(socialAccounts.externalId, sub.externalId), eq(socialAccounts.provider, 'x'))))[0];
+      const account = sub.desired ? await authorized(db, services, sub, accountId) : undefined;
       const result = account && await credentialFor(db, account, services.adapters.x!, config.social.x, vault).catch(() => undefined);
-      const auth = result?.kind === 'ready' ? { ...result.credential, accountId } : !sub.desired ? saved : undefined;
+      const auth = result?.kind === 'ready' ? result.credential : !sub.desired && saved ? await cancellationToken(db, services, sub, saved) : undefined;
       if (!auth) continue;
       const guarded: typeof fetch = async (input, init) => {
         if (sub.desired && !await authorized(db, services, sub, accountId)) throw new Unauthorized();
@@ -197,7 +233,7 @@ async function synchronize(db: Database, services: SocialServices, row: Subscrip
         const observed = await syncRemote(sub, auth.accessToken, guarded);
         await db.update(subs).set({ observed: observed ? 'present' : 'absent', attempts: 0, pendingAt: null, updatedAt: new Date(),
           remoteId: observed?.subscription_id ?? null, expiresAt: observed ? new Date(observed.expires_at!) : null,
-          cleanup: observed ? await vault.seal(JSON.stringify(auth), `x-cleanup:${sub.id}`) : null,
+          cleanup: observed ? undefined : null,
           tag: observed ? sub.tag : crypto.randomUUID(), dueAt: new Date(Date.now() + 6 * hour) }).where(owned);
         if (observed) await db.update(xChatItems).set({ dueAt: new Date() }).where(and(eq(xChatItems.tag, sub.tag),
           eq(xChatItems.status, 'pending'), isNull(xChatItems.claim), eq(xChatItems.attempts, 0)));
@@ -229,7 +265,21 @@ async function synchronize(db: Database, services: SocialServices, row: Subscrip
 
 export async function reconcileActivity(db: Database, services: SocialServices, send: typeof fetch = fetch) {
   const cutoff = new Date(Date.now() - 120000);
-  await db.delete(xChatItems).where(lte(xChatItems.expiresAt, new Date()));
+  const now = new Date();
+  const oldest = new Date(+now - retention);
+  await db.delete(xOperations).where(and(eq(xOperations.operation, 'x_event'), lte(xOperations.createdAt, oldest)));
+  await db.transaction(async tx => {
+    // When the provider TTL is shorter than our replay window, retain only the sequence tombstone.
+    const expired = await tx.select().from(xChatItems).where(and(lte(xChatItems.expiresAt, now),
+      inArray(xChatItems.status, ['received','sent']), sql`${xChatItems.sequence} is not null`,
+      sql`${xChatItems.createdAt} > ${oldest.toISOString()}::timestamptz`)).for('update');
+    for (const row of expired) {
+      const sealed = await services.vault.seal('{}', context(row));
+      await tx.update(xChatItems).set({ status: 'change', encrypted: sealed, request: true, messageId: null,
+        targets: [row.sequence!], expiresAt: new Date(+row.createdAt + retention) }).where(eq(xChatItems.id, row.id));
+    }
+    await tx.delete(xChatItems).where(lte(xChatItems.expiresAt, now));
+  });
   await db.update(xChatItems).set({ status: 'uncertain' }).where(and(eq(xChatItems.status, 'sending'), lte(xChatItems.createdAt, cutoff)));
   await db.update(xOperations).set({ status: sql`case when ${xOperations.status}='sending' then 'uncertain' else 'failed' end` })
     .where(and(inArray(xOperations.status, ['preparing','sending']), lte(xOperations.createdAt, cutoff)));
@@ -240,7 +290,7 @@ export async function reconcileActivity(db: Database, services: SocialServices, 
   for (const row of due) await synchronize(db, services, row, send);
   const [risk] = await db.execute(sql`select
     (select count(*)::int from x_subscriptions where application=${services.config.social.x.id}
-      and (attempts>=3 or pending_at<now()-interval '1 hour')) as delayed,
+      and ((not desired and observed='error') or attempts>=3 or pending_at<now()-interval '1 hour')) as delayed,
     (select count(*)::int from x_subscriptions s where not desired and observed<>'absent'
       and pending_at<now()-interval '1 hour') as orphans,
     (select count(*)::int from x_chat_operations where status='uncertain' and created_at<now()-interval '1 hour') as unresolved,

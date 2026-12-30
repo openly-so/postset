@@ -7,6 +7,7 @@ import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import postgres from 'postgres';
 import { incomingSocial } from '../apps/api/incoming-social.ts';
 import { finishConnection } from '../packages/application/social.ts';
+import { purgeTrash, trashWorkspace } from '../packages/application/workspace-lifecycle.ts';
 import { createVault, randomToken } from '../packages/auth/secrets.ts';
 import { rotateStoredSecrets } from '../packages/auth/rotate-secrets.ts';
 import { reserveCredits, settleCredits } from '../packages/billing/usage.ts';
@@ -14,14 +15,14 @@ import { Rejected } from '../packages/social/x-chat.ts';
 import { loadConfig } from '../packages/config/index.ts';
 import { connect } from '../packages/database/index.ts';
 import { billingCustomers, billingSubscriptions, creditBuckets, creditReservations, organizations, organizationMemberships, planPrices,
-  inboxMessages, inboxThreads, socialAccounts, users, workspaces, xChatItems, xSubscriptions } from '../packages/database/schema.ts';
+  auditLogs, inboxMessages, inboxThreads, socialAccounts, users, workspaces, xChatItems, xSubscriptions } from '../packages/database/schema.ts';
 import { acceptChat, chatConversations, manageChat, readChat, replyChat, reconcileSend, unresolvedSends } from '../packages/inbox/x-chat.ts';
 import { reconcileActivity } from '../packages/inbox/x-activity.ts';
-import { context, processChat } from '../packages/inbox/x-delivery.ts';
+import { context, processChat, recordChange } from '../packages/inbox/x-delivery.ts';
 import { xAdapter } from '../packages/social/x.ts';
 
 const database = process.env.POSTSET_TEST_DATABASE_URL;
-test('X: signed events bill each organization once, isolate periods and reconcile a lost deletion', { skip: !database }, async () => {
+test('X: signed events bill each organization once, isolate periods and reconcile a lost deletion', { skip: !database }, async t => {
   const name = 'chat_' + crypto.randomUUID().replaceAll('-', '');
   const admin = postgres(database!, { max: 1 });
   const url = new URL(database!);
@@ -145,10 +146,10 @@ test('X: signed events bill each organization once, isolate periods and reconcil
       const signature = createHmac('sha256', 'test-signing').update(body).digest('base64');
       return app.request('/webhooks/x', { method: 'POST', body, headers: { 'x-twitter-webhooks-signature-oauth2': `sha256=${signature}` } });
     };
-    const send = async (id: string, event = 'chat.received', foreign = false, time = new Date(), request = false) => {
+    const send = async (id: string, event = 'chat.received', foreign = false, time = new Date(), request = false, uuid = id) => {
       const tag = Array.from(inventory.values()).find(row => row.event_type === event)?.tag;
       const created_at = time.toISOString();
-      const body = JSON.stringify({ data: { event_type: event, created_at, event_uuid: id, tag: foreign ? crypto.randomUUID() : tag,
+      const body = JSON.stringify({ data: { event_type: event, created_at, event_uuid: uuid, tag: foreign ? crypto.randomUUID() : tag,
         filter: { user_id: '88', qualifiers: { conversation_type: 'direct' } }, payload: { id, created_at, sender_id: event === 'chat.sent' ? '88' : request ? '66' : '77',
           conversation_id: request ? '66-88' : '77-88', is_message_request: request, encoded_event: 'synthetic-private' } } });
       return signed(body);
@@ -164,6 +165,14 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     const rows = await db.select().from(xChatItems);
     assert.equal(rows.length, 3);
     assert.ok(!JSON.stringify(rows).includes('synthetic-private'));
+    await send('901', 'chat.received', false, new Date(), false, '101');
+    assert.equal((await db.select().from(xChatItems).where(eq(xChatItems.sequence, '901'))).length, 0);
+    await send('902');
+    await processChat(db, runtime, chat);
+    assert.equal((await db.select().from(xChatItems).where(eq(xChatItems.sequence, '902'))).length, 0);
+    await send('903');
+    await processChat(db, runtime, { ...chat, decode: async () => ({ text: 'missing signed id' }) });
+    assert.equal((await readChat(db, other, c, runtime)).length, 1);
     assert.equal((await db.select().from(creditReservations)).length, 2);
     assert.equal((await manage(a, 'status')).state, 'paused');
     assert.equal((await manage(b, 'status')).state, 'paused');
@@ -285,14 +294,39 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     await Promise.all([signed(late), signed(late)]);
     assert.equal((await db.select().from(creditReservations).where(eq(creditReservations.id, final.id)))[0].status, 'captured');
     assert.equal((await manage(c, 'status')).state, 'paused');
-    await db.update(creditBuckets).set({ available: 9 }).where(eq(creditBuckets.organizationId, second));
+    await db.update(creditBuckets).set({ available: 12 }).where(eq(creditBuckets.organizationId, second));
     await authorize(c);
     await reconcile();
+    await send('109');
+    await processChat(db, runtime, requestChat);
+    const [replyTo] = await readChat(db, other, c, runtime);
+    const delayedTag = Array.from(inventory.values()).find(row => row.event_type === 'chat.sent')!.tag;
+    const pending = await replyChat(db, other, c, { ...outgoing, id: replyTo.id, requestId: crypto.randomUUID() }, runtime,
+      { ...ambiguous, prepare: async () => ({ messageId: crypto.randomUUID(), eventB64: echo, requestBody: {} }) });
+    const missing = await replyChat(db, other, c, { ...outgoing, id: replyTo.id, requestId: crypto.randomUUID() }, runtime, ambiguous);
     await db.update(billingSubscriptions).set({ status: 'canceled' }).where(eq(billingSubscriptions.organizationId, second));
     await reconcile();
     assert.equal((await manage(c, 'status')).state, 'off');
     await assert.rejects(readChat(db, other, c, runtime));
     assert.equal(inventory.size, 0);
+    await db.update(socialAccounts).set({ status: 'disconnected', credentials: null }).where(eq(socialAccounts.id, c.accountId));
+    await trashWorkspace(db, other, c.workspaceId, 'gamma');
+    await assert.rejects(unresolvedSends(db, other, c));
+    assert.equal((await unresolvedSends(db, other, null)).length, 2);
+    assert.ok(await purgeTrash(db, { async get() { return null; }, async put() {}, async delete() {} }, new Date(Date.now() + 31 * 86400000)));
+    const detached = await unresolvedSends(db, other, null);
+    assert.equal(detached.length, 2);
+    assert.deepEqual(Object.keys(detached[0]).sort(), ['accountId','createdAt','id']);
+    assert.deepEqual(await unresolvedSends(db, owner, null), []);
+    const confirmed = { ...evidence, id: pending.id };
+    await assert.rejects(reconcileSend(db, owner, null, confirmed));
+    await Promise.all([reconcileSend(db, other, null, confirmed), reconcileSend(db, other, null, confirmed)]);
+    await reconcileSend(db, other, null, { ...evidence, id: missing.id, outcome: 'failed' });
+    await signed(late.replace(String(originalTag), String(delayedTag)).replace('"108"', '"110"'));
+    assert.equal((await db.select().from(auditLogs).where(eq(auditLogs.subjectId, pending.id))).length, 1);
+    assert.equal((await db.select().from(creditReservations).where(eq(creditReservations.id, pending.id)))[0].status, 'captured');
+    assert.equal((await db.select().from(creditReservations).where(eq(creditReservations.id, missing.id)))[0].status, 'released');
+    assert.deepEqual(await unresolvedSends(db, other, null), []);
 
     await db.update(socialAccounts).set({ inboxEnabled: true }).where(eq(socialAccounts.id, b.accountId));
     await reconcile();
@@ -310,7 +344,10 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     const replyTag = Array.from(inventory.values()).find(row => row.event_type === 'post.reply.create')!.tag;
     const stamp = new Date().toISOString();
     await signed(JSON.stringify({ data: { event_type: 'post.reply.create', tag: replyTag, created_at: stamp, filter: { user_id: '88' },
-      payload: { id: '201', conversation_id: '201', author_id: '66', created_at: stamp, text: 'public' } } }));
+      payload: { id: '201', conversation_id: '201', in_reply_to_tweet_id: '199', author_id: '66', created_at: stamp, text: 'public' } } }));
+    const [nested] = await db.select().from(inboxMessages).where(eq(inboxMessages.externalId, '201'));
+    assert.equal(nested.replyExternalId, '199');
+    assert.equal((await db.select().from(inboxThreads).where(eq(inboxThreads.id, nested.threadId)))[0].externalId, '201');
     assert.ok((await db.select().from(inboxThreads)).every(row => row.kind === 'comment'));
     assert.equal((await db.select().from(inboxMessages)).length, 2);
     await db.update(workspaces).set({ status: 'archived' }).where(eq(workspaces.id, b.workspaceId));
@@ -356,15 +393,16 @@ test('X: signed events bill each organization once, isolate periods and reconcil
 
     await authorize(good);
     await reconcile();
-    const apply = async (id: string, value: { text: string; edit?: string; deleted?: string[] }) => {
-      await send(id);
-      await processChat(db, runtime, { ...chat, decode: async () => value });
+    const apply = async (id: string, value: { text: string; edit?: string; deleted?: string[]; expiresAt?: Date }, time = new Date()) => {
+      await send(id, 'chat.received', false, time);
+      await processChat(db, runtime, { ...chat, decode: async () => ({ ...value, messageId: crypto.randomUUID() }) });
     };
     await apply('320', { text: 'latest', edit: '310' });
     await apply('319', { text: 'older', edit: '310' });
     await apply('321', { text: '', deleted: ['311'] });
     await apply('311', { text: 'removed' });
     await apply('310', { text: 'original' });
+    assert.ok(!(await db.select().from(xChatItems)).some(row => row.status === 'change' && !row.request));
     assert.deepEqual((await readChat(db, owner, good, runtime)).map(row => row.text), ['latest']);
     await reconcile();
     assert.equal(inventory.size, 0);
@@ -372,6 +410,25 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     await db.update(creditBuckets).set({ available: 3 }).where(eq(creditBuckets.organizationId, first));
     await authorize(good);
     await reconcile();
+    await db.update(creditBuckets).set({ granted: 12, available: 12 }).where(eq(creditBuckets.organizationId, first));
+    const deadline = new Date(Date.now() + 60000);
+    await apply('401', { text: 'expiring', expiresAt: deadline });
+    await apply('402', { text: 'replacement', edit: '401' });
+    const [live] = await db.select().from(xChatItems).where(eq(xChatItems.sequence, '401'));
+    assert.equal(+live.expiresAt, +deadline);
+    assert.equal((await readChat(db, owner, good, runtime))[0].text, 'replacement');
+    await db.transaction(tx => recordChange(tx, runtime, live, { sequence: '403', text: 'unretained', edit: '999', createdAt: Date.now() }, true));
+    assert.equal((await db.select().from(xChatItems).where(eq(xChatItems.sequence, '403'))).length, 0);
+    await db.update(xChatItems).set({ expiresAt: new Date(0) }).where(eq(xChatItems.id, live.id));
+    await reconcile();
+    await apply('404', { text: 'late edit', edit: '401' });
+    assert.ok(!(await db.select().from(xChatItems)).some(row => row.sequence === '404' || row.status === 'received'));
+    await apply('405', { text: 'buffered', edit: '406' });
+    const [buffered] = await db.select().from(xChatItems).where(eq(xChatItems.sequence, '405'));
+    assert.ok(+buffered.expiresAt - +buffered.createdAt <= 300000);
+    await apply('407', { text: '', deleted: ['406'] });
+    await apply('406', { text: 'deleted' });
+    assert.ok(!(await db.select().from(xChatItems)).some(row => row.sequence === '405' || row.status === 'received'));
     const active = await manage(good, 'status');
     const beforeExpiry = new Set(inventory.keys());
     inventory.clear();
@@ -418,6 +475,79 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     assert.equal(stalePosts, 0);
     await reconcile();
     assert.equal(inventory.size, 0);
+
+    await authorize(good);
+    await reconcile();
+    await send('430', 'chat.received', false, new Date(), true);
+    await processChat(db, runtime, requestChat);
+    const [interrupted] = await readChat(db, owner, good, runtime);
+    const paths: string[] = [];
+    await assert.rejects(acceptChat(db, owner, good, interrupted.id, runtime, async input => {
+      paths.push(new URL(String(input)).pathname);
+      await manage(good, 'disable');
+      return new Response(null, { status: 204 });
+    }));
+    assert.deepEqual(paths, ['/2/chat/message_requests/66-88/accept']);
+    await reconcile();
+    assert.equal(inventory.size, 0);
+
+    // Both subscriptions outlive this grant's connection. A base-only reconnect must not claim it.
+    await authorize(good);
+    await reconcile();
+    const disconnect = async (reconnect: boolean) => {
+      const accountContext = `social:${good.workspaceId}:x:88`;
+      const access = { accessToken: 'retired', refreshToken: 'single-use', expiresAt: 1, scopes: scopes.split(' ') };
+      await db.update(socialAccounts).set({ credentials: await rotated.seal(JSON.stringify(access), accountContext) })
+        .where(eq(socialAccounts.id, good.accountId));
+      await reconcileActivity(db, runtime, api);
+      await db.update(socialAccounts).set({ status: 'disconnected', credentials: null }).where(eq(socialAccounts.id, good.accountId));
+      const base = { accessToken: 'public-only', scopes: access.scopes.slice(0, 5), expiresAt: Date.now() + 3600000 };
+      if (reconnect) await db.update(socialAccounts).set({ status: 'connected', scopes: base.scopes,
+        credentials: await rotated.seal(JSON.stringify(base), accountContext) }).where(eq(socialAccounts.id, good.accountId));
+    };
+    await disconnect(true);
+    let rotations = 0, lost = false, wrongGrant = false;
+    const cleanupRuntime = { ...runtime, adapters: { x: xAdapter(async (_, init) => {
+      rotations++;
+      assert.equal(new URLSearchParams(String(init?.body)).get('refresh_token'), 'single-use');
+      return Response.json({ access_token: 'cleanup-only', refresh_token: 'rotated', scope: scopes, expires_in: 3600 });
+    }) } };
+    const clean: typeof fetch = async (input, init) => {
+      if (new Headers(init?.headers).get('authorization') !== 'Bearer cleanup-only') wrongGrant = true;
+      const response = await api(input, init);
+      if (!lost && init?.method === 'DELETE') { lost = true; throw new Error('lost'); }
+      return response;
+    };
+    await Promise.all([reconcileActivity(db, cleanupRuntime, clean), reconcileActivity(db, cleanupRuntime, clean)]);
+    await db.update(xSubscriptions).set({ dueAt: new Date(0) });
+    await reconcileActivity(db, cleanupRuntime, clean);
+    assert.equal(rotations, 1);
+    assert.equal(wrongGrant, false);
+    assert.ok(lost && inventory.size === 0);
+    assert.ok((await db.select().from(xSubscriptions)).every(row => row.observed === 'absent' && !row.cleanup));
+    assert.equal((await manage(good, 'status')).state, 'off');
+
+    await authorize(good);
+    await reconcile();
+    await disconnect(false);
+    await trashWorkspace(db, owner, good.workspaceId, good === a ? 'alpha' : 'beta');
+    assert.ok(await purgeTrash(db, { async get() { return null; }, async put() {}, async delete() {} }, new Date(Date.now() + 31 * 86400000)));
+    const alerts: { delayed: number }[] = [];
+    t.mock.method(console, 'warn', (_label: string, counts: { delayed: number }) => { alerts.push(counts); });
+    let rejected = 0;
+    const revoked = { ...runtime, adapters: { x: xAdapter(async () => {
+      rejected++;
+      return Response.json({ error: 'invalid_grant' }, { status: 400 });
+    }) } };
+    await reconcileActivity(db, revoked, api);
+    await db.update(xSubscriptions).set({ dueAt: new Date(0) });
+    await reconcileActivity(db, revoked, api);
+    assert.equal(rejected, 1);
+    assert.equal(inventory.size, 2);
+    assert.ok(alerts.some(counts => counts.delayed >= 2));
+    assert.ok(!JSON.stringify(alerts).includes('single-use'));
+    assert.ok((await db.select().from(xSubscriptions)).filter(row => row.event.startsWith('chat.'))
+      .every(row => !row.desired && row.observed === 'error' && row.pendingAt && row.dueAt > new Date()));
   } finally {
     await close();
     await admin.unsafe(`drop database "${name}" with (force)`);

@@ -8,7 +8,8 @@ import { writeOnce, type Idempotency } from './idempotency.ts';
 import type { Vault } from '../auth/secrets.ts';
 import { randomToken, tokenHash } from '../auth/secrets.ts';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
-import { accessCredentials, accessWorkspaceGrants, accountMetrics, auditLogs, blueskySessions, organizationMemberships, socialAccounts, socialDiscovery, socialOAuthAttempts, workspaceMemberships, xReferences, xSubscriptions } from '../database/schema.ts';
+import { accessCredentials, accessWorkspaceGrants, accountMetrics, auditLogs, blueskySessions, organizationMemberships, socialAccounts, socialDiscovery, socialOAuthAttempts, workspaceMemberships } from '../database/schema.ts';
+import { rotateCleanup } from './x-cleanup.ts';
 import {
   candidateSchema, credentialSchema, ProviderError, type Adapter, type Candidate, type Client, type Credential, type EnabledSocial,
   type SocialAdapters,
@@ -494,8 +495,15 @@ export async function credentialFor(db: Database, account: SocialAccount, adapte
 
   const claim = crypto.randomUUID();
   const accountVersion = and(eq(socialAccounts.id, account.id), eq(socialAccounts.generation, account.generation), eq(socialAccounts.status, 'connected'));
-  const [owned] = await db.update(socialAccounts).set({ refreshClaim: claim, refreshUntil: new Date(Date.now() + 30000) })
-    .where(and(accountVersion, eq(socialAccounts.credentials, account.credentials), isNull(socialAccounts.refreshClaim))).returning({ id: socialAccounts.id });
+  const acquire = (store: Database | DatabaseTransaction) => store.update(socialAccounts)
+    .set({ refreshClaim: claim, refreshUntil: new Date(Date.now() + 30000) })
+    .where(and(accountVersion, eq(socialAccounts.credentials, account.credentials!), isNull(socialAccounts.refreshClaim))).returning({ id: socialAccounts.id });
+  const key = { application: client.id, externalId: account.externalId };
+  const [owned] = account.provider !== 'x' ? await acquire(db) : await db.transaction(async tx => {
+    const rows = await acquire(tx);
+    if (rows.length && credential.refreshToken) await rotateCleanup(tx, vault, key, claim, { consume: credential.refreshToken });
+    return rows;
+  });
   if (!owned) {
     // The result of an interrupted token rotation is unknown. A new authorization restores a usable token safely.
     if (account.refreshClaim && account.refreshUntil && account.refreshUntil.getTime() < Date.now()) {
@@ -510,28 +518,33 @@ export async function credentialFor(db: Database, account: SocialAccount, adapte
   const ownership = and(accountVersion, eq(socialAccounts.refreshClaim, claim));
   try {
     const refreshed = await adapter.refresh(client, credential);
+    if (account.provider === 'x' && refreshed.refreshToken === credential.refreshToken) refreshed.refreshToken = undefined;
     if (!canUse(refreshed.scopes)) throw new ProviderError(false);
     const encrypted = await vault.seal(JSON.stringify(refreshed), context);
     const save = (store: Database | DatabaseTransaction) => store.update(socialAccounts).set({
       credentials: encrypted, scopes: refreshed.scopes, refreshClaim: null, refreshUntil: null, updatedAt: new Date(),
     }).where(ownership).returning({ id: socialAccounts.id });
     const [saved] = account.provider !== 'x' ? await save(db) : await db.transaction(async tx => {
-      const links = await tx.select({ id: xReferences.subscriptionId }).from(xReferences).where(eq(xReferences.accountId, account.id));
       const saved = await save(tx);
-      if (saved.length) for (const { id } of links) {
-        const cleanup = await vault.seal(JSON.stringify({ ...refreshed, accountId: account.id }), `x-cleanup:${id}`);
-        await tx.update(xSubscriptions).set({ cleanup }).where(and(eq(xSubscriptions.id, id), eq(xSubscriptions.application, client.id)));
-      }
+      // Disconnection may win during I/O. Rotate the claimed cancellation copies even then.
+      await rotateCleanup(tx, vault, key, claim, { replace: refreshed });
       return saved;
     });
     return saved ? { kind: 'ready', credential: refreshed } : { kind: 'reauthorize' };
   } catch (error) {
     const temporary = error instanceof ProviderError && error.temporary;
-    await db.update(socialAccounts).set({
+    const release = (store: Database | DatabaseTransaction) => store.update(socialAccounts).set({
       status: temporary ? 'connected' : 'reauthorization_required',
       credentials: temporary ? account.credentials : null,
       refreshClaim: null, refreshUntil: null, updatedAt: new Date(),
     }).where(ownership);
+    if (temporary && account.provider === 'x') {
+      // exchangeToken only marks explicit rate-limit rejection retryable for rotating grants.
+      await db.transaction(async tx => {
+        await release(tx);
+        await rotateCleanup(tx, vault, key, claim, { replace: credential });
+      });
+    } else await release(db);
     if (!temporary) await notifyReconnect(db, account.id);
     return temporary ? { kind: 'wait' } : { kind: 'reauthorize' };
   }

@@ -92,14 +92,19 @@ function AccountChat({ base, account, inbox, filter }: Props & { base: string })
 }
 
 type Controls = { base: string; busy: boolean; act: Action; revision: number };
-function Reconciliation({ base, revision, busy, act }: Controls) {
-  const [pending, setPending] = useState<{ id: string; createdAt: string }[]>([]);
+export function Reconciliation({ base, revision, busy, act }: Omit<Controls, 'act'> & { act: (path: string, body: object) => Promise<unknown> }) {
+  const [pending, setPending] = useState<{ id: string; createdAt: string; accountId?: string }[]>([]);
+  const [failed, setFailed] = useState(false);
   useEffect(() => {
     let live = true;
-    void request<typeof pending>(base + '/unresolved').then(rows => { if (live) setPending(rows); }).catch(() => { if (live) setPending([]); });
+    void request<typeof pending>(base + '/unresolved').then(rows => {
+      if (live) { setFailed(false); setPending(rows); }
+    }).catch(() => { if (live) { setPending([]); setFailed(true); } });
     return () => { live = false; };
   }, [base, revision]);
-  return pending.map(row => <fieldset key={row.id} disabled={busy}><legend>Unconfirmed reply · {new Date(row.createdAt).toLocaleString()}</legend>
+  if (failed) return <p role="alert">Could not load unconfirmed X replies. Reload to try again.</p>;
+  return pending.map(row => <fieldset key={row.id} disabled={busy}><legend>Unconfirmed X reply · {new Date(row.createdAt).toLocaleString()}</legend>
+    {row.accountId && <p>Connection {row.accountId.slice(-8)} · Operation <code>{row.id}</code></p>}
     <p>Check this send in X first. This decision is final and never resends the reply.</p>
     {(['sent','failed'] as const).map(outcome => <button key={outcome} className="btn" onClick={() => {
       if (confirm(`I verified in X that this reply ${outcome === 'sent' ? 'was sent' : 'was not sent'}. Record this outcome?`)) {

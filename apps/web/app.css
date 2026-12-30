@@ -902,7 +902,9 @@ button:disabled { cursor: not-allowed; }
 .ib-list header { display: flex; align-items: baseline; justify-content: space-between; padding: 22px 18px 12px; }
 .ib-list h1 { margin: 0; font-size: 28px; font-weight: 800; letter-spacing: -.03em; }
 .ib-list > select.input { width: calc(100% - 36px); margin: 0 18px 12px; flex-shrink: 0; }
-.x-chat fieldset { display: grid; gap: 8px; min-width: 0; }
+.x-chat fieldset, .workspace-recovery fieldset { display: grid; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
+.workspace-recovery fieldset { border: 1px solid var(--line); padding: 14px; border-radius: 12px; }
+.workspace-recovery fieldset p { margin: 0; }
 .x-chat .field { min-width: 0; }
 .x-chat .input { max-width: 100%; }
 .ib-list header span { font-size: 12.5px; font-weight: 700; color: #475569; }

@@ -322,8 +322,9 @@ export async function storeInbound(tx: DatabaseTransaction, account: Account, in
   if (!direct && input.reply && !created && (thread.kind === 'mention' || (!thread.postTargetId && target))) {
     await tx.update(inboxThreads).set({ kind: 'comment', postTargetId: target?.id }).where(eq(inboxThreads.id, thread.id));
   }
+  const parent = !direct && account.provider === 'x' && input.reply ? input.post : undefined;
   const insert = tx.insert(inboxMessages).values({
-    threadId: thread.id, accountId: account.id, workspaceId: account.workspaceId, organizationId: account.organizationId,
+    threadId: thread.id, accountId: account.id, workspaceId: account.workspaceId, organizationId: account.organizationId, replyExternalId: parent,
     externalId: direct ? dmId(input.id) : input.id, direction, text: input.body, author: input.author,
     status: direction === 'outbound' ? 'sent' : 'received', createdAt: input.createdAt,
     sentAt: direction === 'outbound' ? input.createdAt : null,
@@ -333,7 +334,12 @@ export async function storeInbound(tx: DatabaseTransaction, account: Account, in
     set: { text: input.body, author: input.author, createdAt: input.createdAt },
     setWhere: sql`${inboxMessages.direction} = 'inbound' and ${inboxMessages.createdAt} < ${input.createdAt.toISOString()}::timestamptz`,
   }) : insert.onConflictDoNothing()).returning({ id: inboxMessages.id });
-  if (!message) return false;
+  if (!message) {
+    if (parent) await tx.update(inboxMessages).set({ replyExternalId: parent }).where(and(
+      eq(inboxMessages.threadId, thread.id), eq(inboxMessages.externalId, input.id), eq(inboxMessages.direction, 'inbound'),
+      sql`(${inboxMessages.replyExternalId} is null or ${inboxMessages.replyExternalId}=${input.thread})`));
+    return false;
+  }
   const latest = input.createdAt >= thread.updatedAt;
   const reopen = direction === 'inbound' && (direct ? thread.resolvedAt && input.createdAt > thread.resolvedAt : latest);
   if (latest || reopen) {

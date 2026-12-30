@@ -59,9 +59,17 @@ export async function stageChat(db: Database, config: Config, raw: unknown) {
         eq(organizations.status, 'active'))).orderBy(access.organizationId, access.accountId).for('share', { of: access });
     if (!targets.length) return;
     const vault = await createVault(config.encryptionKey);
+    const deliveries = new Map<string, boolean>();
     for (const { ref, account, chat } of targets) {
       if (Math.min(+createdAt,+at) < Math.max(+ref.since,+chat.since) || !chatScopes.every(scope => account.scopes.includes(scope)) ||
           !(await entitlement(tx, ref.organizationId, config.mode)).inbox) continue;
+      if (!deliveries.has(ref.organizationId)) {
+        const [fresh] = await tx.insert(xOperations).values({ organizationId: ref.organizationId, externalId: user,
+          application: config.social.x.id, operation: 'x_event', messageId: JSON.stringify([config.social.x.id, event.event_uuid]) })
+          .onConflictDoNothing().returning({ id: xOperations.id });
+        deliveries.set(ref.organizationId, !!fresh);
+      }
+      if (!deliveries.get(ref.organizationId)) continue;
       const scope = { id: crypto.randomUUID(), organizationId: ref.organizationId, workspaceId: ref.workspaceId, accountId: ref.accountId };
       await tx.insert(items).values({ ...scope, externalId: user, period: chat.period, sequence: payload.id, conversation: payload.conversation_id,
         request: payload.is_message_request, direction: inbound ? 'inbound' : 'outbound', createdAt, expiresAt: new Date(+createdAt + retention),
@@ -94,43 +102,56 @@ async function chargeReceipt(tx: DatabaseTransaction, services: SocialServices, 
   return true;
 }
 
-type Mutation = { edit?: string; deleted?: string[]; text: string; sequence: string };
-export async function recordChange(tx: DatabaseTransaction, services: SocialServices, source: Item, change: Mutation) {
-  const targets = change.deleted ?? (change.edit ? [change.edit] : []);
-  if (!targets.length || !numeric.test(change.sequence)) return;
+type Mutation = { edit?: string; deleted?: string[]; text: string; sequence: string; createdAt?: number; expiresAt?: Date };
+export async function recordChange(tx: DatabaseTransaction, services: SocialServices, source: Item, change: Mutation, history = false) {
+  let targets = change.deleted ?? (change.edit ? [change.edit] : []);
+  if (!targets.length || !numeric.test(change.sequence) || !targets.every(value => numeric.test(value))) return;
   const { accountId, workspaceId, organizationId, externalId, period, conversation, direction } = source;
   const scope = and(eq(items.accountId, accountId), eq(items.period, period), eq(items.conversation, conversation));
-  if (change.edit) {
-    const [removed] = await tx.select({ id: items.id }).from(items).where(and(scope, eq(items.status, 'change'),
-      eq(items.request, true), arrayContains(items.targets, [change.edit]))).limit(1);
-    if (removed) return;
+  const createdAt = new Date(change.createdAt ?? source.createdAt);
+  const now = new Date();
+  const matches = await tx.select().from(items).where(and(scope, inArray(items.sequence, targets),
+    change.edit ? eq(items.direction, direction) : undefined, inArray(items.status, ['received','sent']))).for('update');
+  if (history) {
+    targets = matches.filter(row => row.expiresAt > now).map(row => row.sequence!);
+    if (!targets.length) return;
   }
-  const entry = { accountId, workspaceId, organizationId, id: crypto.randomUUID() };
-  const encrypted = await services.vault.seal(JSON.stringify({ text: change.deleted ? '' : change.text }), context(entry));
-  await tx.insert(items).values({ ...entry, externalId, period, conversation, direction, status: 'change', sequence: change.sequence,
-    targets, request: !!change.deleted, encrypted, expiresAt: new Date(Date.now() + retention) }).onConflictDoNothing();
+  const buffered = and(scope, eq(items.status, 'change'), eq(items.request, false),
+    sql`${items.targets} && ARRAY[${sql.join(targets.map(value => sql`${value}`), sql`, `)}]::text[]`);
   if (change.deleted) {
     await tx.delete(items).where(and(scope, inArray(items.sequence, targets), ne(items.status, 'change')));
-    await tx.delete(items).where(and(scope, eq(items.status, 'change'), eq(items.request, false),
-      sql`${items.targets} && ARRAY[${sql.join(targets.map(value => sql`${value}`), sql`, `)}]::text[]`));
+    await tx.delete(items).where(buffered);
   } else {
-    const [target] = await tx.select().from(items).where(and(scope, eq(items.sequence, change.edit!),
-      eq(items.direction, direction), inArray(items.status, ['received','sent'])));
+    const target = matches[0];
     if (target) {
-      const value = await latestChange(tx, services, target);
-      if (value) await tx.update(items).set({ encrypted: await services.vault.seal(JSON.stringify(value), context(target)) }).where(eq(items.id, target.id));
+      if (target.expiresAt <= now || BigInt(target.targets?.[0] ?? 0) >= BigInt(change.sequence)) return;
+      await tx.delete(items).where(buffered);
+      const encrypted = await services.vault.seal(JSON.stringify({ text: change.text }), context(target));
+      await tx.update(items).set({ encrypted, targets: [change.sequence] }).where(eq(items.id, target.id));
+      return;
     }
+    const [newer] = await tx.select({ id: items.id }).from(items).where(and(scope, eq(items.status, 'change'),
+      arrayContains(items.targets, targets), sql`(${items.request} or ${items.sequence}::numeric >= ${change.sequence}::numeric)`)).limit(1);
+    if (newer) return;
+    await tx.delete(items).where(buffered);
   }
+  // Only an out-of-order live edit needs a temporary body. Deletions carry no content.
+  const expiresAt = new Date(Math.min(+createdAt + (change.deleted ? retention : 300000), change.expiresAt?.getTime() ?? Infinity));
+  if (expiresAt <= now) return;
+  const entry = { accountId, workspaceId, organizationId, id: crypto.randomUUID() };
+  const encrypted = await services.vault.seal(JSON.stringify(change.deleted ? {} : { text: change.text }), context(entry));
+  await tx.insert(items).values({ ...entry, externalId, period, conversation, direction, status: 'change', sequence: change.sequence,
+    targets, request: !!change.deleted, encrypted, createdAt, expiresAt }).onConflictDoNothing();
 }
 
 async function latestChange(tx: DatabaseTransaction, services: SocialServices, item: Item) {
   const [latest] = await tx.select().from(items).where(and(eq(items.accountId, item.accountId), eq(items.period, item.period),
-    eq(items.conversation, item.conversation), eq(items.status, 'change'), arrayContains(items.targets, [item.sequence!]),
+    eq(items.conversation, item.conversation), eq(items.status, 'change'), gt(items.expiresAt, new Date()), arrayContains(items.targets, [item.sequence!]),
     sql`(${items.request} or ${items.direction} = ${item.direction})`))
     .orderBy(desc(items.request), desc(sql`${items.sequence}::numeric`)).limit(1);
   if (!latest) return;
   if (latest.request) return null;
-  return JSON.parse(await services.vault.open(latest.encrypted, context(latest))) as { text: string };
+  return { sequence: latest.sequence!, value: JSON.parse(await services.vault.open(latest.encrypted, context(latest))) as { text: string } };
 }
 
 async function apply(tx: DatabaseTransaction, services: SocialServices, item: Item, decoded: Decoded) {
@@ -155,8 +176,11 @@ async function apply(tx: DatabaseTransaction, services: SocialServices, item: It
   }
   const expiresAt = decoded.expiresAt && decoded.expiresAt < item.expiresAt ? decoded.expiresAt : item.expiresAt;
   if (expiresAt <= new Date()) { await remove(); return; }
+  if (change) await tx.delete(items).where(and(eq(items.accountId, item.accountId), eq(items.period, item.period),
+    eq(items.status, 'change'), eq(items.request, false), arrayContains(items.targets, [item.sequence!])));
   await tx.update(items).set({ claim: null, status: item.direction === 'inbound' ? 'received' : 'sent', messageId: decoded.messageId, expiresAt,
-    encrypted: await services.vault.seal(JSON.stringify(change ?? { text: decoded.text, attachment: decoded.attachment }), context(item)) }).where(eq(items.id, item.id));
+    targets: change ? [change.sequence] : null,
+    encrypted: await services.vault.seal(JSON.stringify(change?.value ?? { text: decoded.text, attachment: decoded.attachment }), context(item)) }).where(eq(items.id, item.id));
 }
 
 type Group = { org: string; user: string; sequence: string };
@@ -208,7 +232,10 @@ export async function processChat(db: Database, services: SocialServices, chat: 
         const session = await sessionFor(db, account, services, item.conversation);
         if (!session || !(await candidates()).some(row => row.item.id === item.id)) continue;
         const payload = chatPayload.parse(JSON.parse(await services.vault.open(item.encrypted, context(item))));
-        decoded = await chat.decode(session, payload);
+        const beforeRead = async () => {
+          if (!(await candidates()).some(row => row.item.id === item.id)) throw new Error('Delivery authorization ended');
+        };
+        decoded = await chat.decode({ ...session, beforeRead }, payload);
         break;
       } catch { /* Another authorized connection may have a usable grant. */ }
     }
@@ -232,8 +259,15 @@ export async function processChat(db: Database, services: SocialServices, chat: 
       }
       const locked = await tx.select({ id: items.id }).from(items).where(owned).for('update');
       if (!locked.some(row => row.id === item.id)) return;
-      if (decoded.expiresAt && decoded.expiresAt <= new Date() || item.direction === 'inbound' && !decoded.edit && !decoded.deleted &&
-          (await latestChange(tx, services, item) === null || !await chargeReceipt(tx, services, item, decoded.messageId ?? sequence))) {
+      if (decoded.expiresAt && decoded.expiresAt <= new Date()) {
+        await tx.delete(items).where(owned);
+        if (!decoded.edit && !decoded.deleted) for (const row of active) {
+          await recordChange(tx, services, row.item, { sequence, deleted: [sequence], text: '' });
+        }
+        return;
+      }
+      if (item.direction === 'inbound' && !decoded.edit && !decoded.deleted &&
+          (!decoded.messageId || await latestChange(tx, services, item) === null || !await chargeReceipt(tx, services, item, decoded.messageId))) {
         await tx.delete(items).where(owned);
         return;
       }

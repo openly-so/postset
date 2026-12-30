@@ -17,7 +17,7 @@ const delivery = z.object({ data: z.object({
   created_at: z.iso.datetime({ offset: true }),
   filter: z.object({ user_id: externalId }),
   payload: z.object({ id: externalId, conversation_id: externalId, text: z.string().max(25000), author_id: externalId,
-    referenced_tweets: z.array(z.object({ type: z.string(), id: externalId })).optional(),
+    in_reply_to_tweet_id: externalId.optional(), referenced_tweets: z.array(z.object({ type: z.string(), id: externalId })).optional(),
     created_at: z.iso.datetime({ offset: true }), note_tweet: z.object({ text: z.string().max(25000) }).optional() }),
   includes: z.object({ users: z.array(z.object({ id: externalId, username: z.string().max(80) })).optional() }).optional(),
 }) });
@@ -88,7 +88,8 @@ export function incomingSocial(db: Database, config: Config) {
         await storeInbound(tx, account, {
           id: post.id, thread: post.conversation_id, body: post.note_tweet?.text ?? post.text, createdAt: new Date(post.created_at),
           author: author ? '@' + author.username : 'X user',
-          post: event.event_type === 'post.reply.create' ? post.referenced_tweets?.find(ref => ref.type === 'replied_to')?.id ?? post.conversation_id : undefined,
+          post: event.event_type === 'post.reply.create' ? post.in_reply_to_tweet_id ??
+            post.referenced_tweets?.find(ref => ref.type === 'replied_to')?.id ?? post.conversation_id : undefined,
           reply: event.event_type === 'post.reply.create',
         });
       }

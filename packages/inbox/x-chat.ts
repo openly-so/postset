@@ -1,7 +1,7 @@
 import { and, desc, eq, gt, inArray, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { onlyHuman, requireScope } from '../application/access.ts';
-import { AppError, mutableWorkspace, requireActiveWorkspace, workspaceAccess, type Human } from '../application/identity.ts';
+import { adminFor, AppError, mutableWorkspace, requireActiveWorkspace, workspaceAccess, type Human } from '../application/identity.ts';
 import { canAccessAccount, type SocialServices } from '../application/social.ts';
 import { requireInboxAccess } from '../application/workspace-capabilities.ts';
 import { randomToken, tokenHash } from '../auth/secrets.ts';
@@ -180,14 +180,15 @@ export async function checkHistory(db: Database, human: Human, ids: Ids, id: str
   const session = await sessionFor(db, account, services, target.conversation);
   if (!session || target.request && !target.accepted) throw new AppError(409, 'History is unavailable.');
   await db.transaction(tx => replyTarget(tx, human, ids, services, id));
-  const changes = await recentChanges(session).catch(() => { throw new AppError(502, 'Could not verify recent X history.'); });
+  const beforeRead = async () => { await db.transaction(tx => replyTarget(tx, human, ids, services, id)); };
+  const changes = await recentChanges({ ...session, beforeRead }).catch(() => { throw new AppError(502, 'Could not verify recent X history.'); });
   await db.transaction(async tx => {
     const { chat } = await privateAccess(tx, human, ids, services, true);
     if (chat.period !== target.period) throw new AppError(409, 'Authorization changed.');
     for (const change of changes) {
       if (!change.sequence || !change.createdAt || change.createdAt < +chat.since) continue;
       await recordChange(tx, services, { ...target, direction: change.sender === account.externalId ? 'outbound' : 'inbound' },
-        { ...change, sequence: change.sequence });
+        { ...change, sequence: change.sequence }, true);
     }
     await publishEvent(tx, account, 'inbox.x.changed', { accountId: account.id });
   });
@@ -217,19 +218,26 @@ export async function acceptChat(db: Database, human: Human, ids: Ids, id: strin
       await db.update(items).set({ acceptance: error instanceof Rejected ? null : 'unknown' }).where(scope);
       throw new AppError(409, 'Check request acceptance in X.');
     }
-    await db.update(items).set({ acceptance: 'installing' }).where(scope);
+    await db.transaction(async tx => {
+      await replyTarget(tx, human, ids, services, id);
+      await tx.update(items).set({ acceptance: 'installing' }).where(scope);
+    });
   }
   let posted = false;
   try {
-    await installKeys(session, send, async () => {
-      await db.transaction(tx => replyTarget(tx, human, ids, services, id));
+    const beforeRead = async () => { await db.transaction(tx => replyTarget(tx, human, ids, services, id)); };
+    await installKeys({ ...session, beforeRead }, send, async () => {
+      await beforeRead();
       posted = true;
     });
   } catch (error) {
     await db.update(items).set({ acceptance: posted && !(error instanceof Rejected) ? 'unknown' : 'needs_keys' }).where(scope);
     throw new AppError(409, 'Request accepted. Check encryption setup before replying.');
   }
-  await db.update(items).set({ accepted: true, acceptance: null }).where(scope);
+  await db.transaction(async tx => {
+    await replyTarget(tx, human, ids, services, id);
+    await tx.update(items).set({ accepted: true, acceptance: null }).where(scope);
+  });
 }
 
 export async function replyChat(db: Database, human: Human, ids: Ids, input: z.infer<typeof chatReply>, services: SocialServices, chat: Chat = connectedChat()) {
@@ -265,7 +273,8 @@ export async function replyChat(db: Database, human: Human, ids: Ids, input: z.i
     const session = await sessionFor(db, account, services, conversation);
     if (!session) throw new AppError(409, 'Reconnect this X account.');
     await db.transaction(tx => replyTarget(tx, human, ids, services, input.id));
-    const prepared = await chat.prepare(session, input.text).catch(() => { throw new AppError(409, 'Could not verify encryption for this conversation.'); });
+    const beforeRead = async () => { await db.transaction(tx => replyTarget(tx, human, ids, services, input.id)); };
+    const prepared = await chat.prepare({ ...session, beforeRead }, input.text).catch(() => { throw new AppError(409, 'Could not verify encryption for this conversation.'); });
     const reserved = await db.transaction(async tx => {
       await lockUsage(tx, organizationId);
       const { tag } = await replyTarget(tx, human, ids, services, input.id);
@@ -287,8 +296,17 @@ export async function replyChat(db: Database, human: Human, ids: Ids, input: z.i
     if (!reserved) throw new AppError(409, 'Insufficient credits.');
     let outcome: 'sent' | 'failed' | 'uncertain' = 'sent';
     let sequence: string | undefined;
-    try { sequence = await chat.send(session, prepared); }
-    catch (error) { outcome = error instanceof Rejected ? 'failed' : 'uncertain'; }
+    let attempted = false;
+    try {
+      // The reservation itself can pause the last-credit period. It cannot authorize a different one.
+      await db.transaction(async tx => {
+        const { chat: current } = await privateAccess(tx, human, ids, services, false);
+        if (current.period !== period) throw new Rejected();
+        if (current.state === 'active') await replyTarget(tx, human, ids, services, input.id);
+      });
+      attempted = true;
+      sequence = await chat.send(session, prepared);
+    } catch (error) { outcome = !attempted || error instanceof Rejected ? 'failed' : 'uncertain'; }
     return await db.transaction(async tx => {
       await lockUsage(tx, organizationId);
       const changed = await finishSend(tx, id, outcome, sequence);
@@ -305,27 +323,28 @@ export async function replyChat(db: Database, human: Human, ids: Ids, input: z.i
 export const reconciliation = z.strictObject({ id: z.uuid(), outcome: z.enum(['sent','failed']),
   evidence: z.literal('verified_in_x'), confirm: z.literal(true) });
 
-async function originAdmin(tx: DatabaseTransaction, human: Human, ids: Ids) {
+async function originAdmin(tx: DatabaseTransaction, human: Human, ids: Ids | null) {
   onlyHuman(human);
+  if (!ids) return (await adminFor(tx, human)).organizationId;
   const workspace = await workspaceAccess(tx, human, ids.workspaceId, 'manage');
   if (workspace.role !== 'admin' || !canAccessAccount(workspace, ids.accountId)) throw new AppError(403, 'An administrator is required.');
   return workspace.organizationId;
 }
 
-function originScope(ids: Ids, organizationId: string) {
-  return and(eq(operations.organizationId, organizationId), eq(operations.workspaceId, ids.workspaceId),
-    eq(operations.accountId, ids.accountId), eq(operations.operation, 'x_send'));
+function originScope(ids: Ids | null, organizationId: string) {
+  return and(eq(operations.organizationId, organizationId), eq(operations.operation, 'x_send'),
+    ids ? and(eq(operations.workspaceId, ids.workspaceId), eq(operations.accountId, ids.accountId)) : undefined);
 }
 
-export function unresolvedSends(db: Database, human: Human, ids: Ids) {
+export function unresolvedSends(db: Database, human: Human, ids: Ids | null) {
   return db.transaction(async tx => {
     const org = await originAdmin(tx, human, ids);
-    return tx.select({ id: operations.id, createdAt: operations.createdAt }).from(operations)
+    return tx.select({ id: operations.id, createdAt: operations.createdAt, ...(!ids && { accountId: operations.accountId }) }).from(operations)
       .where(and(originScope(ids, org), eq(operations.status, 'uncertain'))).orderBy(operations.createdAt);
   });
 }
 
-export function reconcileSend(db: Database, human: Human, ids: Ids, raw: z.infer<typeof reconciliation>) {
+export function reconcileSend(db: Database, human: Human, ids: Ids | null, raw: z.infer<typeof reconciliation>) {
   const input = reconciliation.parse(raw);
   return db.transaction(async tx => {
     const organizationId = await originAdmin(tx, human, ids);
@@ -337,6 +356,6 @@ export function reconcileSend(db: Database, human: Human, ids: Ids, raw: z.infer
     await finishSend(tx, record.id, input.outcome);
     await tx.insert(auditLogs).values({ actorId: human.id, organizationId,
       action: `x_chat.${input.evidence}.${input.outcome}`, subjectId: record.id });
-    await publishEvent(tx, { ...ids, organizationId, id: record.id }, 'inbox.x.changed', { accountId: ids.accountId });
+    if (ids) await publishEvent(tx, { ...ids, organizationId, id: record.id }, 'inbox.x.changed', { accountId: ids.accountId });
   });
 }

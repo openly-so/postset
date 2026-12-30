@@ -26,6 +26,12 @@ Open X DMs in Inbox to choose a conversation. Only authorized human members with
 
 Private bodies and pending events are sealed with organization, workspace, connection and item context, outside general Inbox tables. The worker purges expired content after at most seven days of local retention (or sooner for supported expiry), not billing history. Outbox and realtime signals contain no text. Disabling cuts off access immediately and removes local history including unsettled message bodies. Minimal operation records remain for reconciliation. Pausing stops new deliveries and replies; top-up alone never resumes access. Review [X policy](https://docs.x.com/developer-terms/policy) and handle deletion requests promptly, including copies and backups.
 
+For [real-time deliveries](https://docs.x.com/xchat/real-time-events), the XDK must verify and recover an attached `conversation_key_change_event` before processing the message. Without it, the SDK can fetch keys with the authorized user grant. An invalid change is not a reason to bypass verification. `event_uuid` identifies a delivery, not a charge. An incoming message needs a decrypted message ID; an activity sequence alone cannot debit a balance. Public replies retain the immediate parent separately from the conversation root.
+
+[Pending requests](https://docs.x.com/xchat/message-requests) are the exception to sender verification: XDK decodes their plaintext with `verified: false`. The authenticated X webhook covers the encoded event and its message ID, not an end-to-end sender signature. Missing IDs cannot be billed. Encrypted messages always require XDK signature verification.
+
+An edit replaces the retained body without extending its expiry. A webhook edit arriving first can wait encrypted for up to five minutes from the event, never beyond its own expiry. Deletion removes the buffered edit. Only content-free ordering markers are needed once applied. Manual history checks never buffer edits for absent or expired messages.
+
 ## API and MCP
 
 - Browser session: `GET /api/v1/workspaces/{workspaceId}/accounts/{accountId}/x-chat` returns state, synchronization status and, when eligible, a short-lived single-use consent challenge. `POST` to the same URL with `action` and the confirmed `consent` for `enable` or `reactivate`; follow the OAuth URL only if returned. A usable existing grant requires confirmation but not another OAuth exchange. `disable` requires the current `period` from status, not a consent challenge. The `/messages` GET and `/reply`, `/accept`, `/history` POST children are interactive only. Reply requires an incoming local `id`, `text` and a unique UUID `requestId`; use the same ID after a lost response. Acceptance and history require `id` and `confirm: true`.
@@ -33,6 +39,10 @@ Private bodies and pending events are sealed with organization, workspace, conne
 - For MCP `disable`, include the `period` returned by `status`. Replaying an old period cannot turn off a new one. For interactive conversation selection use `POST /conversations` with `period` and optional `filter` (`request` or `message`); `POST /messages` takes `period`, `conversation` and optionally `before` (last displayed local ID). Show the first 50 results; a 51st signals another page. These are local reads. Checking history may incur provider usage and only updates retained events from this period.
 
 ## Operations and rollback
+
+Cancellation uses the sealed user grant for the original app and external account, not a replacement publishing-only login. A rotating refresh is claimed across the grant's copies before exchange. A detached refresh updates only cancellation copies and never reactivates a workspace. On revocation or a lost refresh response, investigate the pending removal alert; do not retry a consumed refresh, treat expiry or a 403 as absence, or clear a pending row manually. Only a successful inventory check confirms removal.
+
+For a disconnected account, trashed workspace or permanently purged workspace, an organization admin can use **Settings → General → Unconfirmed X reply** in the recovery section, also shown if no workspace remains. `GET /api/v1/organization/x-chat/unresolved` returns only the local operation ID, date and connection reference. `POST /api/v1/organization/x-chat/reconcile` uses the same evidence and confirmation fields as account reconciliation below. The original organization owns the receipt permanently. Confirm only after verifying the outcome; there is no timeout release or automatic resend.
 
 Disable before disconnecting when possible. Keep the OAuth client, webhook and server vault available until the last reference is removed and both private subscriptions show verified absence. A remaining authorized workspace keeps the shared resource alive. Reconciliation lists before mutating, verifies deletion, backs off after failures, honors rate resets, and refreshes the 72-hour expiry by repeating the same create. Revocation can prevent user-token inventory; never report absence based on a 401/403. Investigate pending age, orphaned subscriptions and aggregate reservations without inspecting payloads:
 
@@ -50,6 +60,8 @@ To roll back, turn off both Inbox features, let reconciliation finish, resolve p
 ## Offline checks
 
 Apply [0037](packages/database/migrations/0037_x_delivery.sql) after 0036. It adds claims, subscription leases and content-independent receipts. Run `node scripts/test-x-worker.mjs` after the dry-run Worker build. For a synthetic visual check run `node tests/x-chat-preview.mjs`, open `http://127.0.0.1:49182/` and use Tab and Enter to open Studio. Type a draft, then press F2 to add a newer conversation and F3 to remove the original one. The draft must stay with the original and never move to the new sender.
+
+Open `/recovery` on the same local fixture to inspect organization recovery. `tests/x-connected-fixture.ts` uses fresh receiver sessions and a simulated server envelope following the [XDK delivery fixture](https://github.com/xdevplatform/chat-xdk/blob/main/crates/wasm/js/tests/frame.mjs). Both the Node and Worker checks use the production key resolvers against synthetic records. No registration or live service is required.
 
 ## Required before real use
 

@@ -10,10 +10,14 @@ export function directPair(value: string, user: string) {
   return BigInt(a) < BigInt(b) && (user === a || user === b);
 }
 export const chatPayload = z.object({ id, conversation_id: pair, created_at: z.iso.datetime({ offset: true }), sender_id: id,
+  conversation_key_change_event: z.string().min(1).max(480000).optional(),
   encoded_event: z.string().min(1).max(480000), is_message_request: z.boolean().default(false), conversation_key_version: z.string().optional() });
 export type Payload = z.infer<typeof chatPayload>;
 type Settings = Config['xActivity'];
-type Session = { settings: Settings; token: string; conversation: string; user: string };
+type Session = { settings: Settings; token: string; conversation: string; user: string; beforeRead?: () => Promise<void> };
+function guarded(send: typeof fetch, check?: Session['beforeRead']): typeof fetch {
+  return check ? async (input, init) => { await check(); return send(input, init); } : send;
+}
 type Prepared = Pick<SendPayload, 'messageId' | 'requestBody'> & { eventB64?: string };
 export type Decoded = { text: string; messageId?: string; edit?: string; deleted?: string[]; expiresAt?: Date; attachment?: boolean };
 export type Chat = {
@@ -59,11 +63,21 @@ export async function chatSession(settings: Settings, conversation: string, toke
   finally { bytes.fill(0); }
 }
 
-export function connectedChat(send: typeof fetch = fetch, open = chatSession): Chat {
+export function connectedChat(send: typeof fetch = fetch): Chat {
   return {
-    async decode({ settings, token, conversation }, payload) {
-      const chat = await open(settings, conversation, token, send);
+    async decode({ settings, token, conversation, beforeRead }, payload) {
+      const chat = await chatSession(settings, conversation, token, guarded(send, beforeRead));
       try {
+        if (payload.conversation_key_change_event) {
+          if (payload.is_message_request) throw new Rejected();
+          const result = await chat.decryptEventsAsync({ events: [payload.conversation_key_change_event] });
+          const key = result.events[0]?.event;
+          const canonical = conversation.replace('-', ':');
+          if (result.events.length !== 1 || key?.type !== 'keyChange' || key.conversationId !== canonical ||
+            !conversation.split('-').includes(key.senderId ?? '') || !key.conversationKeyVersion ||
+            !result.conversationKeys.keysByConversation[canonical]?.[key.conversationKeyVersion] ||
+            Object.keys(result.unverifiedKeyChanges).length || Object.keys(result.undecryptableKeyChanges).length) throw new Rejected();
+        }
         const { events } = await chat.decryptEventsAsync({ events: [payload.encoded_event] });
         const event = events.length === 1 && (!events[0].originalB64 || events[0].originalB64 === payload.encoded_event)
           ? events[0].event : undefined;
@@ -82,8 +96,8 @@ export function connectedChat(send: typeof fetch = fetch, open = chatSession): C
           expiresAt: ttl > 0 ? new Date(Date.parse(payload.created_at) + ttl) : undefined };
       } finally { chat.free(); }
     },
-    async prepare({ settings, token, conversation, user }, text) {
-      const chat = await open(settings, conversation, token, send);
+    async prepare({ settings, token, conversation, user, beforeRead }, text) {
+      const chat = await chatSession(settings, conversation, token, guarded(send, beforeRead));
       try {
         const payload = await chat.encryptMessageAsync({ conversationId: conversation.replace('-', ':'), senderId: user, text });
         if (payload.restConversationId !== conversation || !payload.requestBody.encoded_message_create_event ||
@@ -99,7 +113,8 @@ export function connectedChat(send: typeof fetch = fetch, open = chatSession): C
 }
 
 // Manual review never imports new messages or fills activation gaps.
-export async function recentChanges({ settings, token, conversation }: Session, send: typeof fetch = fetch) {
+export async function recentChanges({ settings, token, conversation, beforeRead }: Session, transport: typeof fetch = fetch) {
+  const send = guarded(transport, beforeRead);
   const response = await call(send, token, `chat/conversations/${pair.parse(conversation)}/events?max_results=50`);
   const page = z.object({ data: z.array(z.object({ encoded_event: z.string() })),
     meta: z.object({ conversation_key_events: z.array(z.string()).optional() }).optional() }).parse(await response.json());
@@ -125,7 +140,7 @@ export async function acceptRequest(input: Session, send: typeof fetch = fetch) 
 
 export async function installKeys(input: Session, send: typeof fetch, beforePost: () => Promise<void>) {
   const { conversation, token, settings, user } = input;
-  const chat = await chatSession(settings, conversation, token, send);
+  const chat = await chatSession(settings, conversation, token, guarded(send, input.beforeRead));
   try {
     const change = await chat.prepareConversationKeyChangeAsync({ conversationId: conversation.replace('-', ':'), senderId: user });
     if (change.skippedConnectedApps?.length || !change.connectedAppConversationKeys?.length || change.restConversationId !== conversation) throw new Rejected();
