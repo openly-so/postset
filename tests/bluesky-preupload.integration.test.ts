@@ -191,7 +191,7 @@ test('Bluesky pre-upload skips a near-expiry credential without claiming a refre
   } finally { await f.cleanup(); }
 });
 
-test('Bluesky pre-upload reuse timing counts one upload and records intervals without conversion', { skip: !database }, async () => {
+test('Bluesky pre-upload reuse timing counts one upload and records its intervals', { skip: !database }, async () => {
   const f = await fixture();
   try {
     const clock = testClock();
@@ -207,7 +207,7 @@ test('Bluesky pre-upload reuse timing counts one upload and records intervals wi
     assert.equal(counts.upload, 1);
     assert.equal(counts.record, 1);
     assert.equal(log.counts.uploads, 1);
-    assert.equal(log.intervals.convert, null);
+    assert.equal('convert' in log.intervals, false);
     assert.notEqual(log.intervals.preload, null);
     assert.notEqual(log.intervals.read, null);
     assert.notEqual(log.intervals.upload, null);
@@ -237,7 +237,7 @@ test('Bluesky multiple image timing counts each upload once', { skip: !database 
     assert.equal(counts.record, 1);
     assert.equal(log.counts.uploads, 2);
     assert.notEqual(log.intervals.upload, null);
-    assert.equal(log.intervals.convert, null);
+    assert.equal('convert' in log.intervals, false);
     assert.notEqual(log.at.confirmed, null);
   } finally { await f.cleanup(); }
 });
@@ -290,7 +290,7 @@ test('Bluesky timing records 429 and uncertain outcomes without confirmation', {
       return prepared.request();
     });
     assert.deepEqual(recordResult.value, { kind: 'retry', reason: 'provider_rate_limited', after: 5000 });
-    assert.equal(recordResult.log.intervals.create, 3);
+    assert.deepEqual(recordResult.log.intervals.create, { start: 0, ms: 3 });
     assert.equal(recordResult.log.at.confirmed, null);
     assert.ok(recordResult.log.missing.includes('confirmed'));
 
@@ -302,7 +302,7 @@ test('Bluesky timing records 429 and uncertain outcomes without confirmation', {
       return prepared.request();
     });
     assert.deepEqual(unknownResult.value, { kind: 'outcome_unknown' });
-    assert.equal(unknownResult.log.intervals.create, 3);
+    assert.deepEqual(unknownResult.log.intervals.create, { start: 0, ms: 3 });
     assert.equal(unknownResult.log.at.confirmed, null);
     assert.ok(unknownResult.log.missing.includes('confirmed'));
   } finally { await f.cleanup(); }

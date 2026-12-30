@@ -440,13 +440,13 @@ test('X text-only timing records creation and confirmation without upload interv
   assert.equal(log.counts.uploads, 0);
   assert.equal(log.intervals.upload, null);
   assert.equal(log.intervals.read, null);
-  assert.equal(log.intervals.convert, null);
-  assert.equal(log.intervals.create, 7);
+  assert.equal('convert' in log.intervals, false);
+  assert.deepEqual(log.intervals.create, { start: 0, ms: 7 });
   assert.notEqual(log.at.confirmed, null);
   assert.equal(log.missing.includes('confirmed'), false);
 });
 
-test('X image timing records read, conversion, upload and confirmation', async () => {
+test('X image timing records read, upload and confirmation', async () => {
   const clock = testClock();
   const bytes = first;
   const media = [{
@@ -463,10 +463,9 @@ test('X image timing records read, conversion, upload and confirmation', async (
     assert.deepEqual(await requestOf(prepared)(), { kind: 'published', externalId: '900' });
   });
   assert.equal(log.counts.uploads, 1);
-  assert.equal(log.intervals.read, 2);
-  assert.equal(log.intervals.convert, 0);
-  assert.equal(log.intervals.upload, 11);
-  assert.equal(log.intervals.create, 5);
+  assert.deepEqual(log.intervals.read, { start: 0, ms: 2 });
+  assert.deepEqual(log.intervals.upload, { start: 2, ms: 11 });
+  assert.deepEqual(log.intervals.create, { start: 13, ms: 5 });
   assert.notEqual(log.at.confirmed, null);
 });
 
@@ -497,9 +496,9 @@ test('X pre-upload reuse counts one upload and records the reuse wait', async ()
     assert.deepEqual(await requestOf(prepared)(), { kind: 'published', externalId: '900' });
   });
   assert.equal(log.counts.uploads, 1);
-  assert.equal(log.intervals.upload, 12);
-  assert.equal(log.intervals.reuseWait, 7);
-  assert.equal(log.intervals.create, 3);
+  assert.deepEqual(log.intervals.upload, { start: 0, ms: 12 });
+  assert.deepEqual(log.intervals.reuseWait, { start: 5, ms: 7 });
+  assert.deepEqual(log.intervals.create, { start: 12, ms: 3 });
 });
 
 test('X multiple image timing counts each upload once and unions parallel upload intervals', async () => {
@@ -538,7 +537,7 @@ test('X multiple image timing counts each upload once and unions parallel upload
     assert.deepEqual(await requestOf(prepared)(), { kind: 'published', externalId: '900' });
   });
   assert.equal(log.counts.uploads, 3);
-  assert.equal(log.intervals.upload, 30);
+  assert.deepEqual(log.intervals.upload, { start: 0, ms: 30 });
   assert.deepEqual(x.tweets[0].media, ['100', '101', '102']);
 });
 
@@ -582,7 +581,7 @@ test('X expired cached upload timing counts both actual uploads once', async () 
     assert.deepEqual(await requestOf(prepared)(), { kind: 'published', externalId: '900' });
   });
   assert.equal(log.counts.uploads, 2);
-  assert.equal(log.intervals.upload, 8);
+  assert.deepEqual(log.intervals.upload, { start: 0, ms: 8 });
   assert.notEqual(log.intervals.reuseWait, null);
   assert.notEqual(log.at.confirmed, null);
 });
@@ -597,7 +596,7 @@ test('X final creation timing records 429 and uncertain outcomes without confirm
     return requestOf(prepared)();
   });
   assert.deepEqual(limitedValue, { kind: 'retry', reason: 'provider_rate_limited', after: 5000 });
-  assert.equal(limitedLog.intervals.create, 3);
+  assert.deepEqual(limitedLog.intervals.create, { start: 0, ms: 3 });
   assert.equal(limitedLog.at.confirmed, null);
   assert.ok(limitedLog.missing.includes('confirmed'));
 
@@ -610,7 +609,7 @@ test('X final creation timing records 429 and uncertain outcomes without confirm
     return requestOf(prepared)();
   });
   assert.deepEqual(unknownValue, { kind: 'outcome_unknown' });
-  assert.equal(unknownLog.intervals.create, 6);
+  assert.deepEqual(unknownLog.intervals.create, { start: 0, ms: 6 });
   assert.equal(unknownLog.at.confirmed, null);
   assert.ok(unknownLog.missing.includes('confirmed'));
 });

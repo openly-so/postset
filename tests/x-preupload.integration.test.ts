@@ -16,7 +16,7 @@ import {
   workspaceMemberships, workspaces,
 } from '../packages/database/schema.ts';
 import { reviewPost, schedulePost } from '../packages/publishing/schedule.ts';
-import { deliverPublication } from '../packages/publishing/worker.ts';
+import { deliverPublication, dispatchImmediate } from '../packages/publishing/worker.ts';
 import { markPublishAck, runPublishTiming, type PublishTimingLog } from '../packages/publishing/timing.ts';
 import { blueskyProvider } from '../packages/social/bluesky.ts';
 import { blueskyImageScope } from '../packages/social/bluesky-config.ts';
@@ -25,6 +25,7 @@ import type { Storage } from '../packages/storage/index.ts';
 import { dispatchImmediatePublish, preuploadDirectPublish, type DirectPublish } from '../apps/api/cloudflare.ts';
 import { xAdapter } from '../packages/social/x.ts';
 import { testJpeg } from './fixtures/jpeg.ts';
+import { testClock, type TestClock } from './fixtures/timing.ts';
 import { deferred, encoded, mockX, within, xCredential, xMedia, xScopes } from './fixtures/x.ts';
 
 const database = process.env.POSTSET_TEST_DATABASE_URL;
@@ -738,9 +739,10 @@ test('immediate X publish records complete stage timing without sensitive data',
     assert.deepEqual(record.size, { group: 'small', format: 'jpeg' });
     assert.equal(record.counts.images, 1);
     assert.equal(record.counts.uploads, 1);
-    for (const stage of ['validation', 'write', 'claim', 'wait', 'credential', 'preparation', 'reservation', 'send', 'persistence'] as const) {
+    for (const stage of ['validation', 'write', 'wait', 'claim', 'access', 'credential', 'preparation', 'reservation', 'send', 'persistence'] as const) {
       assert.notEqual(record.stages[stage], null, `missing stage ${stage}`);
     }
+    assert.equal(record.stages.fanout, null);
     assert.notEqual(record.at.ack, null);
     assert.notEqual(record.at.txDone, null);
     assert.notEqual(record.at.close, null);
@@ -789,11 +791,81 @@ test('queued immediate publish reports incomplete timing without imputing zero',
     assert.equal(record.at.confirmed, null);
     assert.notEqual(record.stages.validation, null);
     assert.notEqual(record.stages.write, null);
-    for (const stage of ['wait', 'credential', 'preparation', 'reservation', 'send', 'persistence'] as const) {
+    for (const stage of ['claim', 'wait', 'fanout', 'access', 'credential', 'preparation', 'reservation', 'send', 'persistence'] as const) {
       assert.equal(record.stages[stage], null, `queued stage ${stage} must stay null`);
       assert.ok(record.missing.includes(stage));
     }
     assert.ok(record.missing.includes('confirmed'));
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('direct dispatch timing records slow fanout inside wait and keeps publishing when fanout fails', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const x = mockX({ upload: () => Response.json({ data: { id: '101' } }), tweet: () => Response.json({ data: { id: '900' } }, { status: 201 }) });
+    const runtime = {
+      config: f.config, vault: f.vault, storage: f.storage, adapters: { x: x.adapter },
+      publishingEnabled: async () => true, canNormalize: false,
+    };
+    const accounts = [
+      await f.addXAccount({ externalId: '1', token: 'fanout-token-1' }),
+      await f.addXAccount({ externalId: '2', token: 'fanout-token-2' }),
+    ];
+    const asset = await f.addAsset();
+    const runCase = async (id: string, afterClaim?: (clock: TestClock) => () => Promise<void>, advanceBeforeDispatch = 0) => {
+      const clock = testClock();
+      const logs: PublishTimingLog[] = [];
+      const draft = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body: `Fanout ${id}`, mediaIds: [asset.id] });
+      await runPublishTiming({ id, now: clock.now, emit: record => logs.push(record) }, () => withRequestCache(async () => {
+        await schedulePost(f.db, f.owner, draft.id, { revision: 1, when: { type: 'now' },
+          destinations: accounts.map(({ account }) => ({ accountId: account.id, includeMedia: true })) }, runtime);
+        const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
+        assert.ok(known);
+        clock.advance(advanceBeforeDispatch);
+        await dispatchImmediate(f.db, () => runtime, async () => { assert.fail('direct jobs must not be queued'); },
+          afterClaim?.(clock), known);
+      }));
+      return logs;
+    };
+
+    const slow = await runCase('fanout-slow', clock => async () => { clock.advance(10); });
+    assert.equal(slow.length, 2);
+    for (const record of slow) {
+      assert.equal(record.result, 'published');
+      assert.equal(record.complete, true);
+      assert.deepEqual(record.stages.wait, { start: 0, ms: 10 });
+      assert.deepEqual(record.stages.fanout, { start: 0, ms: 10 });
+      assert.ok(record.stages.fanout.start >= record.stages.wait.start);
+      assert.ok(record.stages.fanout.start + record.stages.fanout.ms <= record.stages.wait.start + record.stages.wait.ms);
+    }
+
+    const noFanout = await runCase('fanout-absent', undefined, 3);
+    assert.equal(noFanout.length, 2);
+    for (const record of noFanout) {
+      assert.equal(record.result, 'published');
+      assert.equal(record.stages.fanout, null);
+      assert.deepEqual(record.stages.wait, { start: 0, ms: 3 });
+    }
+
+    const originalError = console.error;
+    const errors: unknown[][] = [];
+    console.error = (...args: unknown[]) => { errors.push(args); };
+    let failed: PublishTimingLog[];
+    try {
+      failed = await runCase('fanout-fail', clock => async () => { clock.advance(4); throw new Error('fixture fanout failure'); });
+    } finally {
+      console.error = originalError;
+    }
+    assert.equal(failed.length, 2);
+    assert.ok(errors.some(args => args[0] === 'Postset claim fanout failed'));
+    for (const record of failed) {
+      assert.equal(record.result, 'published');
+      assert.equal(record.complete, true);
+      assert.deepEqual(record.stages.fanout, { start: 0, ms: 4 });
+      assert.deepEqual(record.stages.wait, { start: 0, ms: 4 });
+    }
   } finally {
     await f.cleanup();
   }

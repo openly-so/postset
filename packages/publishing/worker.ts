@@ -17,7 +17,7 @@ import { attachmentFormatFor } from '../contracts/publishing-formats.ts';
 import { withDeliveryCache } from '../database/request-cache.ts';
 import {
   finishPendingPublishDestinations, finishPublishDestination, markPublishConfirmed, markPublishTxDone, measurePublishStage,
-  publishTimingTime, recordPublishStage, setPublishComplete, setPublishResult, withPublishDestination,
+  publishTimingTime, recordPublishStage, recordPublishWait, setPublishComplete, setPublishResult, withPublishDestination,
 } from './timing.ts';
 
 type Runtime = SocialServices & {
@@ -255,7 +255,17 @@ async function dispatchImmediateRun(
       console.error('Postset direct dispatch callback failed', { code: failureCode(error) });
     }
   }
-  if (afterClaim) await afterClaim().catch(() => console.error('Postset claim fanout failed'));
+  if (afterClaim) {
+    const fanoutStart = publishTimingTime();
+    try {
+      await afterClaim();
+    } catch {
+      console.error('Postset claim fanout failed');
+    } finally {
+      const fanoutEnd = publishTimingTime();
+      for (const jobId of direct) recordPublishStage(jobId, 'fanout', fanoutStart, fanoutEnd);
+    }
+  }
   await Promise.allSettled(direct.map(async jobId => {
     try {
       await deliverPublication(db, jobId, runtimeFor(jobId));
@@ -319,6 +329,7 @@ export function deliverPublication(db: Database, jobId: string, runtime: Runtime
 
 async function deliverPublicationRun(db: Database, jobId: string, runtime: Runtime) {
   const claimStart = publishTimingTime();
+  recordPublishWait(jobId, claimStart);
   const claimed = await claim(db, jobId, new Date());
   recordPublishStage(jobId, 'claim', claimStart, publishTimingTime());
   if (!claimed) {
@@ -326,7 +337,7 @@ async function deliverPublicationRun(db: Database, jobId: string, runtime: Runti
     finishPublishDestination(jobId);
     return;
   }
-  const waitStart = publishTimingTime();
+  const accessStart = publishTimingTime();
   const [enabled, access] = await Promise.all([
     runtime.publishingEnabled(claimed.post.organizationId),
     (async (): Promise<{ permission: 'workspace_inactive' | 'permission_revoked' | undefined; account?: typeof socialAccounts.$inferSelect }> => {
@@ -335,7 +346,7 @@ async function deliverPublicationRun(db: Database, jobId: string, runtime: Runti
       return { permission, account: await socialAccountById(db, claimed.target.accountId) };
     })(),
   ]);
-  recordPublishStage(jobId, 'wait', waitStart, publishTimingTime());
+  recordPublishStage(jobId, 'access', accessStart, publishTimingTime());
   if (!enabled) {
     await finishClaim(db, claimed.job, { kind: 'failed', reason: 'publishing_disabled' });
     return;

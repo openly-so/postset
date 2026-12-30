@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   finishPendingPublishDestinations, finishPublishDestination, markPublishAck, markPublishConfirmed, markPublishTxDone,
-  measurePublishInterval, measurePublishStage, publishTimingEnabled, publishTimingTime, registerPublishDestination,
-  runPublishTiming, setPublishComplete, setPublishResult, withPublishDestination, withPublishDestinationAccount,
-  type PublishTimingLog,
+  measurePublishInterval, measurePublishStage, publishTimingEnabled, publishTimingTime, recordPublishStage, recordPublishWait,
+  registerPublishDestination, runPublishTiming, setPublishComplete, setPublishResult, withPublishDestination,
+  withPublishDestinationAccount, type PublishTimingLog,
 } from '../packages/publishing/timing.ts';
 import { deferred } from './fixtures/x.ts';
 import { testClock } from './fixtures/timing.ts';
@@ -15,7 +15,7 @@ test('publish timing is a no-op when disabled', async () => {
   await runPublishTiming({ enabled: false, now: clock.now, emit: record => logs.push(record) }, async () => {
     registerPublishDestination('job', { accountId: 'acct', provider: 'x', media: [] });
     assert.equal(publishTimingTime(), undefined);
-    assert.equal(await measurePublishStage('job', 'wait', async () => { clock.advance(5); return 'ok'; }), 'ok');
+    assert.equal(await measurePublishStage('job', 'access', async () => { clock.advance(5); return 'ok'; }), 'ok');
     finishPublishDestination('job');
   });
   assert.deepEqual(logs, []);
@@ -66,12 +66,14 @@ test('controlled clock records relative stages, separate marks, and parallel upl
   assert.equal(record.counts.images, 1);
   assert.equal(record.counts.uploads, 0);
   assert.deepEqual(record.at, { ack: 12, confirmed: 174, txDone: 176, close: 177 });
-  assert.equal(record.stages.validation, 3);
-  assert.equal(record.stages.write, 4);
-  assert.equal(record.stages.send, 10);
-  assert.equal(record.intervals.preload, 2);
-  assert.equal(record.intervals.upload, 150);
+  assert.deepEqual(record.stages.validation, { start: 0, ms: 3 });
+  assert.deepEqual(record.stages.write, { start: 3, ms: 4 });
+  assert.deepEqual(record.stages.send, { start: 164, ms: 10 });
+  assert.deepEqual(record.intervals.preload, { start: 12, ms: 2 });
+  assert.deepEqual(record.intervals.upload, { start: 14, ms: 150 });
+  assert.equal('convert' in record.intervals, false);
   assert.equal(record.missing.includes('wait'), true);
+  assert.equal(record.missing.includes('fanout'), true);
   assert.equal(record.missing.includes('confirmed'), false);
   assert.equal(record.missing.includes('ack'), false);
 });
@@ -87,7 +89,7 @@ test('concurrent requests keep separate timing contexts', async () => {
       a.advance(5);
       await interleave.promise;
       a.advance(5);
-      await measurePublishStage('job-a', 'wait', async () => { a.advance(10); });
+      await measurePublishStage('job-a', 'access', async () => { a.advance(10); });
       setPublishResult('job-a', 'published');
       setPublishComplete('job-a', true);
       finishPublishDestination('job-a');
@@ -95,7 +97,7 @@ test('concurrent requests keep separate timing contexts', async () => {
     runPublishTiming({ id: 'req-b', now: b.now, emit: record => logs.push(record) }, async () => {
       registerPublishDestination('job-b', { accountId: 'acct-b', provider: 'bluesky', media: [] });
       b.advance(20);
-      await measurePublishStage('job-b', 'wait', async () => { b.advance(30); });
+      await measurePublishStage('job-b', 'access', async () => { b.advance(30); });
       setPublishResult('job-b', 'failed', 'provider_rejected');
       setPublishComplete('job-b', true);
       finishPublishDestination('job-b');
@@ -106,10 +108,10 @@ test('concurrent requests keep separate timing contexts', async () => {
   const recordA = logs.find(record => record.id === 'req-a')!;
   const recordB = logs.find(record => record.id === 'req-b')!;
   assert.equal(recordA.network, 'x');
-  assert.equal(recordA.stages.wait, 10);
+  assert.deepEqual(recordA.stages.access, { start: 10, ms: 10 });
   assert.equal(recordA.at.close, 20);
   assert.equal(recordB.network, 'bluesky');
-  assert.equal(recordB.stages.wait, 30);
+  assert.deepEqual(recordB.stages.access, { start: 20, ms: 30 });
   assert.equal(recordB.at.close, 50);
   assert.equal(recordB.reason, 'provider_rejected');
 });
@@ -125,7 +127,7 @@ test('unobserved stages stay null and queued work is incomplete', async () => {
   const record = logs[0];
   assert.equal(record.complete, false);
   assert.equal(record.result, 'queued');
-  assert.equal(record.stages.validation, 0);
+  assert.deepEqual(record.stages.validation, { start: 0, ms: 0 });
   assert.equal(record.stages.wait, null);
   assert.equal(record.stages.send, null);
   assert.equal(record.at.confirmed, null);
@@ -185,7 +187,42 @@ test('account destination context routes adapter intervals to the matching desti
   const recordX = logs.find(record => record.network === 'x')!;
   const recordB = logs.find(record => record.network === 'bluesky')!;
   assert.equal(recordX.intervals.upload, null);
-  assert.equal(recordB.intervals.upload, 7);
+  assert.deepEqual(recordB.intervals.upload, { start: 0, ms: 7 });
+});
+
+test('two destinations keep independent spans and overlapping intervals use the union start and duration', async () => {
+  const logs: PublishTimingLog[] = [];
+  const clock = testClock();
+  await runPublishTiming({ id: 'two', now: clock.now, emit: record => logs.push(record) }, () => {
+    registerPublishDestination('job-a', { accountId: 'acct-a', provider: 'x', media: [] }, { validation: [0, 2], write: [2, 5] });
+    registerPublishDestination('job-b', { accountId: 'acct-b', provider: 'bluesky', media: [] }, { validation: [0, 1], write: [1, 3] });
+    recordPublishStage('job-a', 'send', 10, 20);
+    recordPublishStage('job-a', 'send', 15, 30);
+    recordPublishWait('job-a', 7);
+    recordPublishStage('job-b', 'send', 4, 9);
+    recordPublishWait('job-b', 6);
+    finishPendingPublishDestinations('queued');
+  });
+  const recordA = logs.find(record => record.network === 'x')!;
+  const recordB = logs.find(record => record.network === 'bluesky')!;
+  assert.deepEqual(recordA.stages.send, { start: 10, ms: 20 });
+  assert.deepEqual(recordA.stages.wait, { start: 5, ms: 2 });
+  assert.deepEqual(recordB.stages.send, { start: 4, ms: 5 });
+  assert.deepEqual(recordB.stages.wait, { start: 3, ms: 3 });
+});
+
+test('wait is null when either write end or claim start is missing', async () => {
+  const logs: PublishTimingLog[] = [];
+  const clock = testClock();
+  await runPublishTiming({ id: 'wait-missing', now: clock.now, emit: record => logs.push(record) }, () => {
+    registerPublishDestination('job-no-write', { accountId: 'acct-a', provider: 'x', media: [] });
+    recordPublishWait('job-no-write', 5);
+    registerPublishDestination('job-no-claim', { accountId: 'acct-b', provider: 'bluesky', media: [] }, { write: [0, 2] });
+    recordPublishWait('job-no-claim', undefined);
+    finishPendingPublishDestinations('queued');
+  });
+  assert.equal(logs.length, 2);
+  for (const record of logs) assert.equal(record.stages.wait, null);
 });
 
 test('publish timing defaults on for cloud and can be disabled', () => {

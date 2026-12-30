@@ -2,7 +2,7 @@ import { z } from 'zod';
 import twitterText from 'twitter-text';
 import { tokenHash } from '../auth/secrets.ts';
 import { forget, lookup, memoize } from '../database/request-cache.ts';
-import { countPublishUpload, markPublishConfirmed, measurePublishInterval, measurePublishIntervalSync } from '../publishing/timing.ts';
+import { countPublishUpload, markPublishConfirmed, measurePublishInterval } from '../publishing/timing.ts';
 import { endpoint, exchangeToken, ProviderError, rejected, type Adapter, type Credential, type InboxAdapter, type MediaInfo, type PrepareMedia, type PublishResult } from './provider.ts';
 
 const api = 'https://api.x.com/2';
@@ -127,7 +127,7 @@ export function xAdapter(send: typeof fetch = (input, init) => fetch(input, init
       if (state.failure) return { failure: state.failure };
       try {
         const bytes = await measurePublishInterval('read', () => item.read());
-        const image = measurePublishIntervalSync('convert', () => Buffer.from(bytes).toString('base64'));
+        const image = Buffer.from(bytes).toString('base64');
         const response = await measurePublishInterval('upload', () => {
           countPublishUpload();
           return endpoint(send, api + '/media/upload', {

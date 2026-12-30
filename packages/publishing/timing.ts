@@ -1,10 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 export type PublishNetwork = 'x' | 'bluesky' | 'other';
-export type PublishStage = 'validation' | 'write' | 'claim' | 'wait' | 'credential' | 'preparation' | 'reservation' | 'send' | 'persistence';
-export type PublishIntervalName = 'preload' | 'read' | 'convert' | 'upload' | 'reuseWait' | 'create';
+export type PublishStage = 'validation' | 'write' | 'wait' | 'fanout' | 'claim' | 'access' | 'credential' | 'preparation' | 'reservation' | 'send' | 'persistence';
+export type PublishIntervalName = 'preload' | 'read' | 'upload' | 'reuseWait' | 'create';
 export type PublishMarkName = 'ack' | 'txDone' | 'confirmed' | 'close';
 export type PublishSize = { group: 'none' | 'small' | 'medium' | 'large'; format: 'none' | 'jpeg' | 'png' | 'webp' | 'video' | 'mixed' | 'other' };
+export type PublishTimingSpan = { start: number; ms: number };
 
 export type PublishTimingLog = {
   id: string;
@@ -16,8 +17,8 @@ export type PublishTimingLog = {
   missing: string[];
   counts: { images: number; uploads: number };
   at: { ack: number | null; confirmed: number | null; txDone: number | null; close: number | null };
-  stages: Record<PublishStage, number | null>;
-  intervals: Record<PublishIntervalName, number | null>;
+  stages: Record<PublishStage, PublishTimingSpan | null>;
+  intervals: Record<PublishIntervalName, PublishTimingSpan | null>;
 };
 
 export type PublishTimingOptions = {
@@ -46,6 +47,7 @@ type Destination = {
   stages: Partial<Record<PublishStage, Interval[]>>;
   intervals: Partial<Record<PublishIntervalName, Interval[]>>;
   marks: Partial<Record<PublishMarkName, number>>;
+  writeEnd?: number;
   uploads: number;
   result: string;
   reason?: string;
@@ -53,8 +55,8 @@ type Destination = {
   emitted: boolean;
 };
 
-const stages: PublishStage[] = ['validation', 'write', 'claim', 'wait', 'credential', 'preparation', 'reservation', 'send', 'persistence'];
-const intervals: PublishIntervalName[] = ['preload', 'read', 'convert', 'upload', 'reuseWait', 'create'];
+const stages: PublishStage[] = ['validation', 'write', 'wait', 'fanout', 'claim', 'access', 'credential', 'preparation', 'reservation', 'send', 'persistence'];
+const intervals: PublishIntervalName[] = ['preload', 'read', 'upload', 'reuseWait', 'create'];
 const marks: PublishMarkName[] = ['ack', 'confirmed', 'txDone', 'close'];
 const allowedResults: Record<string, true> = {
   published: true, failed: true, retry: true, outcome_unknown: true, queued: true, skipped: true, error: true, not_dispatched: true, unknown: true,
@@ -119,7 +121,7 @@ function addInterval<T extends string>(target: Partial<Record<T, Interval[]>>, n
   list.push({ start, end });
 }
 
-function unionDuration(list: Interval[] | undefined) {
+function unionSpan(list: Interval[] | undefined): PublishTimingSpan | null {
   if (!list?.length) return null;
   const sorted = [...list].sort((a, b) => a.start - b.start);
   let total = 0;
@@ -135,7 +137,7 @@ function unionDuration(list: Interval[] | undefined) {
       end = next.end;
     }
   }
-  return total + (end - start);
+  return { start: sorted[0].start, ms: total + (end - start) };
 }
 
 function currentContext() {
@@ -160,6 +162,8 @@ export function registerPublishDestination(jobId: string, meta: { accountId?: st
       for (const [name, span] of Object.entries(initial)) {
         if (span) addInterval(destination.stages, name as PublishStage, span[0] ?? NaN, span[1] ?? NaN);
       }
+      const writeEnd = initial.write?.[1];
+      if (writeEnd !== undefined && Number.isFinite(writeEnd)) destination.writeEnd = writeEnd;
     }
     context.destinations.set(jobId, destination);
   } catch {
@@ -198,6 +202,17 @@ export function publishTimingTime(): number | undefined {
     return context ? relativeNow(context) : undefined;
   } catch {
     return undefined;
+  }
+}
+
+export function recordPublishWait(jobId: string, claimStart: number | undefined) {
+  try {
+    if (claimStart === undefined) return;
+    const destination = currentContext()?.destinations.get(jobId);
+    if (!destination || destination.writeEnd === undefined) return;
+    addInterval(destination.stages, 'wait', destination.writeEnd, claimStart);
+  } catch {
+    // Measurement is best-effort and must never affect publishing.
   }
 }
 
@@ -255,27 +270,6 @@ export async function measurePublishInterval<T>(name: PublishIntervalName, run: 
   }
 }
 
-export function measurePublishIntervalSync<T>(name: PublishIntervalName, run: () => T): T {
-  let context: PublishTimingContext | undefined;
-  let destination: Destination | undefined;
-  let start: number | undefined;
-  try {
-    context = currentContext();
-    destination = destinationTiming.getStore();
-    start = context ? relativeNow(context) : undefined;
-  } catch {
-    // Measurement is best-effort and must never affect publishing.
-  }
-  try {
-    return run();
-  } finally {
-    try {
-      if (context && destination && start !== undefined) addInterval(destination.intervals, name, start, relativeNow(context));
-    } catch {
-      // Measurement is best-effort and must never affect publishing.
-    }
-  }
-}
 
 export function countPublishUpload() {
   try {
@@ -338,10 +332,10 @@ function emitDestination(context: PublishTimingContext, destination: Destination
   if (destination.emitted) return;
   destination.emitted = true;
   try {
-    const stageDurations = {} as Record<PublishStage, number | null>;
-    for (const name of stages) stageDurations[name] = unionDuration(destination.stages[name]);
-    const intervalDurations = {} as Record<PublishIntervalName, number | null>;
-    for (const name of intervals) intervalDurations[name] = unionDuration(destination.intervals[name]);
+    const stageSpans = {} as Record<PublishStage, PublishTimingSpan | null>;
+    for (const name of stages) stageSpans[name] = unionSpan(destination.stages[name]);
+    const intervalSpans = {} as Record<PublishIntervalName, PublishTimingSpan | null>;
+    for (const name of intervals) intervalSpans[name] = unionSpan(destination.intervals[name]);
     const at = {
       ack: context.ack ?? null,
       confirmed: destination.marks.confirmed ?? null,
@@ -349,14 +343,14 @@ function emitDestination(context: PublishTimingContext, destination: Destination
       close: destination.marks.close ?? null,
     };
     const missing: string[] = [];
-    for (const name of stages) if (stageDurations[name] === null) missing.push(name);
+    for (const name of stages) if (stageSpans[name] === null) missing.push(name);
     for (const name of marks) if (at[name] === null) missing.push(name);
     const record: PublishTimingLog = {
       id: context.id, network: destination.network, size: destination.size, result: destination.result,
       ...(destination.reason ? { reason: destination.reason } : {}),
       complete: destination.complete, missing,
       counts: { images: destination.images, uploads: destination.uploads },
-      at, stages: stageDurations, intervals: intervalDurations,
+      at, stages: stageSpans, intervals: intervalSpans,
     };
     context.emit(record);
   } catch {
