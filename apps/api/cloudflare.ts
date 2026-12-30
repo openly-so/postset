@@ -12,7 +12,8 @@ import { deliverWebhook, fanoutEvents } from '../../packages/webhooks/service.ts
 import { checkProviderPublications, deliverPublication, dispatchImmediate, dispatchPublishing } from '../../packages/publishing/worker.ts';
 import { adapters } from '../../packages/social/index.ts';
 import { blueskyProvider } from '../../packages/social/bluesky.ts';
-import { credentialFor, type SocialAccount } from '../../packages/application/social.ts';
+import { xImageIssue } from '../../packages/social/x.ts';
+import { credentialFor, supportsPublishing, type SocialAccount } from '../../packages/application/social.ts';
 import type { Adapter } from '../../packages/social/provider.ts';
 import { deliverReply, expireBusinessReviews, syncInbox } from '../../packages/inbox/worker.ts';
 import { boundMail, deliverEmail } from '../../packages/email/index.ts';
@@ -69,24 +70,141 @@ function publishingRuntime(
   };
 }
 
-type DirectPublish = { accounts: SocialAccount[]; media: Parameters<typeof mediaForDestination>[3]; jobId: string };
+export type DirectPublish = { accounts: SocialAccount[]; media: Parameters<typeof mediaForDestination>[3]; jobId: string };
+type InjectedAdapters = Adapter | Partial<Record<string, Adapter>>;
 
-/** Starts the Bluesky blob upload while the request's publish work is still running. */
-export async function preuploadDirectPublish(db: Database, vault: Vault, config: Config, storage: Storage,
-  engine: MediaEngine | undefined, direct: DirectPublish, injected?: Adapter) {
+export function directPreuploadAccounts<T extends Pick<SocialAccount, 'provider'>>(accounts: T[], hasEngine: boolean): T[] {
+  return accounts.filter(account => account.provider === 'x' || (account.provider === 'bluesky' && hasEngine));
+}
+
+function injectedAdapter(provider: 'bluesky' | 'x', injected?: InjectedAdapters) {
+  if (!injected) return;
+  if ('id' in injected && typeof (injected as Adapter).id === 'string') {
+    const adapter = injected as Adapter;
+    return adapter.id === provider ? adapter : undefined;
+  }
+  return (injected as Partial<Record<string, Adapter>>)[provider];
+}
+
+async function preuploadBluesky(db: Database, vault: Vault, config: Config, storage: Storage, engine: MediaEngine | undefined,
+  direct: DirectPublish, injected?: InjectedAdapters) {
   if (!config.bluesky || !config.social.bluesky) return;
-  const adapter = injected ?? blueskyProvider(db, vault, config.bluesky).adapter;
+  const accounts = direct.accounts.filter(account => account.provider === 'bluesky');
+  if (!accounts.length) return;
+  const adapter = injectedAdapter('bluesky', injected) ?? blueskyProvider(db, vault, config.bluesky).adapter;
   if (!adapter.preupload) return;
   const client = config.social.bluesky;
   const sources = await mediaForDestination(db, storage, 'bluesky', direct.media, engine);
-  for (const account of direct.accounts) {
+  for (const account of accounts) {
     if (account.status !== 'connected') continue;
-    // Pre-upload is opportunistic: never refresh or claim credentials from this background path.
-    const credential = await credentialFor(db, account, adapter, client, vault, { refresh: false });
-    if (credential.kind !== 'ready') continue;
-    await adapter.preupload({ accountId: account.id, accountGeneration: account.generation,
-      externalId: account.externalId, credential: credential.credential, media: sources });
+    try {
+      // Pre-upload is opportunistic: never refresh or claim credentials from this background path.
+      const credential = await credentialFor(db, account, adapter, client, vault, { refresh: false });
+      if (credential.kind !== 'ready') continue;
+      await adapter.preupload({ accountId: account.id, accountGeneration: account.generation,
+        externalId: account.externalId, credential: credential.credential, media: sources });
+    } catch (error) {
+      console.error('Postset bluesky preupload failed', { code: causeCode(error) });
+    }
   }
+}
+
+async function preuploadX(db: Database, vault: Vault, config: Config, storage: Storage, engine: MediaEngine | undefined,
+  direct: DirectPublish, injected?: InjectedAdapters) {
+  const client = config.social.x;
+  if (!client) return;
+  const adapter = injectedAdapter('x', injected) ?? adapters.x;
+  if (!adapter?.preupload) return;
+  const accounts = direct.accounts.filter(account => account.provider === 'x' && account.status === 'connected' &&
+    supportsPublishing(adapter, client, account.scopes) && account.scopes.includes('media.write'));
+  if (!accounts.length) return;
+  const sources = await mediaForDestination(db, storage, 'x', direct.media, engine);
+  if (xImageIssue(sources)) return;
+  for (const account of accounts) {
+    try {
+      const credential = await credentialFor(db, account, adapter, client, vault, { refresh: false });
+      if (credential.kind !== 'ready') continue;
+      if (!supportsPublishing(adapter, client, credential.credential.scopes) ||
+          !credential.credential.scopes.includes('media.write')) continue;
+      await adapter.preupload({ accountId: account.id, accountGeneration: account.generation,
+        externalId: account.externalId, credential: credential.credential, media: sources });
+    } catch (error) {
+      console.error('Postset X preupload failed', { code: causeCode(error) });
+    }
+  }
+}
+
+/** Starts provider media uploads while the request's publish work is still running. */
+export async function preuploadDirectPublish(db: Database, vault: Vault, config: Config, storage: Storage,
+  engine: MediaEngine | undefined, direct: DirectPublish, injected?: InjectedAdapters) {
+  const providers = new Set(direct.accounts.map(account => account.provider));
+  const tasks: Promise<void>[] = [];
+  if (providers.has('bluesky')) {
+    tasks.push(preuploadBluesky(db, vault, config, storage, engine, direct, injected).catch(error => {
+      console.error('Postset bluesky preupload failed', { code: causeCode(error) });
+    }));
+  }
+  if (providers.has('x')) {
+    tasks.push(preuploadX(db, vault, config, storage, engine, direct, injected).catch(error => {
+      console.error('Postset X preupload failed', { code: causeCode(error) });
+    }));
+  }
+  await Promise.all(tasks);
+}
+
+export async function dispatchImmediatePublish(input: {
+  method: string;
+  path: string;
+  status: number;
+  queue?: { send(message: { jobId: string }): Promise<void> };
+  realtime?: RealtimeBinding;
+  db: Database;
+  vault: Vault;
+  config: Config;
+  storage?: Storage;
+  mediaEngine?: MediaBinding;
+  context: { waitUntil(promise: Promise<unknown>): void };
+  direct?: DirectPublish;
+  known?: { ids: string[]; createdAt: Date; hasVideo: boolean };
+  runtimeFor: (jobId: string) => Parameters<typeof deliverPublication>[2];
+  injected?: InjectedAdapters;
+  onPreupload?: (promise: Promise<unknown>) => void;
+}) {
+  const { method, path, status, queue, realtime, db, vault, config, storage, mediaEngine, context,
+    direct, known, runtimeFor, injected, onPreupload } = input;
+  if (!queue || !shouldDispatchNow(method, path, status)) return;
+  const startPreupload = direct && storage ? () => {
+    try {
+      let engine: MediaEngine | undefined;
+      if (mediaEngine) {
+        try {
+          const shard = parseInt(direct.jobId[0], 16) % 3 || 0;
+          engine = mediaEngine.getByName('media-' + shard);
+        } catch (error) {
+          console.error('Postset media preupload engine failed', { code: causeCode(error) });
+        }
+      }
+      const accounts = directPreuploadAccounts(direct.accounts, engine !== undefined);
+      if (!accounts.length) return;
+      const promise = withDeliveryCache(async () => {
+        try {
+          await preuploadDirectPublish(db, vault, config, storage, engine, { ...direct, accounts }, injected);
+        } catch (error) {
+          console.error('Postset media preupload failed', { code: causeCode(error) });
+        }
+      });
+      onPreupload?.(promise);
+      context.waitUntil(promise);
+    } catch (error) {
+      console.error('Postset media preupload failed', { code: causeCode(error) });
+    }
+  } : undefined;
+  await dispatchImmediate(db, runtimeFor, jobId => queue.send({ jobId }),
+    realtime && (() => fanoutRealtime(db, realtime)), known,
+    startPreupload ? directIds => {
+      if (directIds.includes(direct!.jobId)) startPreupload();
+    } : undefined);
+  if (realtime) await fanoutRealtime(db, realtime);
 }
 
 async function backgroundDatabase(config: ReturnType<typeof loadConfig>) {
@@ -144,33 +262,15 @@ export default {
       });
       const response = await app.fetch(request);
       const direct = await recall<DirectPublish>('direct-publish');
-      if (direct && storage && env.MEDIA_ENGINE) {
-        try {
-          const shard = parseInt(direct.jobId[0], 16) % 3 || 0;
-          const engine = env.MEDIA_ENGINE.getByName('media-' + shard);
-          preupload = withDeliveryCache(async () => {
-            try {
-              await preuploadDirectPublish(connection.db, vault, config, storage, engine, direct);
-            } catch (error) {
-              console.error('Postset bluesky preupload failed', { code: causeCode(error) });
-            }
-          });
-          context.waitUntil(preupload);
-        } catch (error) {
-          console.error('Postset bluesky preupload failed', { code: causeCode(error) });
-        }
-      }
-      if (env.PUBLISH_QUEUE && shouldDispatchNow(request.method, path, response.status)) {
-        const queue = env.PUBLISH_QUEUE;
-        const db = connection.db;
-        const realtime = env.REALTIME;
-        dispatched = (async () => {
-          const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
-          await dispatchImmediate(db, jobId => publishingRuntime(db, vault, config, env, jobId), jobId => queue.send({ jobId }),
-            realtime && (() => fanoutRealtime(db, realtime)), known);
-          if (realtime) await fanoutRealtime(db, realtime);
-        })().catch(error => console.error('Postset immediate dispatch failed', { code: causeCode(error) }));
-      }
+      const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
+      dispatched = dispatchImmediatePublish({
+        method: request.method, path, status: response.status,
+        queue: env.PUBLISH_QUEUE, realtime: env.REALTIME,
+        db: connection.db, vault, config, storage, mediaEngine: env.MEDIA_ENGINE, context,
+        direct, known,
+        runtimeFor: jobId => publishingRuntime(connection.db, vault, config, env, jobId),
+        onPreupload: promise => { preupload = promise; },
+      }).catch(error => console.error('Postset immediate dispatch failed', { code: causeCode(error) }));
       return response;
     } catch (error) {
       const cause = error instanceof Error ? error.cause : undefined;

@@ -118,8 +118,8 @@ export async function schedulePost(db: Database, human: Human, postId: string, r
       const targets = await tx.insert(postTargets).values(inputs).returning();
       const jobs = review ? [] : await enqueue(tx, targets, dueAt);
       const hasVideo = media.some(asset => asset.mimeType.startsWith('video/'));
-      const preuploadAccounts = request.when.type === 'now' && !review && media.length
-        ? accounts.filter(account => account.provider === 'bluesky' &&
+      const preuploadAccounts = request.when.type === 'now' && !review && media.length && !hasVideo
+        ? accounts.filter(account => (account.provider === 'bluesky' || account.provider === 'x') &&
           inputs.some(input => input.accountId === account.id && input.includeMedia))
         : [];
       created = { accounts, preuploadAccounts, media, jobs, createdAt: now, hasVideo };

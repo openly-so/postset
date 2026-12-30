@@ -193,9 +193,16 @@ export async function hasVideo(db: Database, jobId: string) {
  * Deliver fresh text and image jobs directly and hand everything else to the queue.
  * A failed direct delivery falls back to the queue, where claiming is idempotent.
  */
-export async function dispatchImmediate(
+export function dispatchImmediate(
   db: Database, runtimeFor: (jobId: string) => Runtime, send: (jobId: string) => Promise<unknown>, afterClaim?: () => Promise<void>,
-  known?: { ids: string[]; createdAt: Date; hasVideo: boolean },
+  known?: { ids: string[]; createdAt: Date; hasVideo: boolean }, onDirect?: (directIds: string[]) => void,
+) {
+  return withDeliveryCache(() => dispatchImmediateRun(db, runtimeFor, send, afterClaim, known, onDirect));
+}
+
+async function dispatchImmediateRun(
+  db: Database, runtimeFor: (jobId: string) => Runtime, send: (jobId: string) => Promise<unknown>, afterClaim?: () => Promise<void>,
+  known?: { ids: string[]; createdAt: Date; hasVideo: boolean }, onDirect?: (directIds: string[]) => void,
 ) {
   const now = new Date();
   const direct: string[] = [];
@@ -223,6 +230,13 @@ export async function dispatchImmediate(
       await send(jobId);
     }, now);
     queued = result.sent - direct.length;
+  }
+  if (onDirect) {
+    try {
+      onDirect([...direct]);
+    } catch (error) {
+      console.error('Postset direct dispatch callback failed', { code: failureCode(error) });
+    }
   }
   if (afterClaim) await afterClaim().catch(() => console.error('Postset claim fanout failed'));
   await Promise.allSettled(direct.map(async jobId => {
