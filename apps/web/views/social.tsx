@@ -7,6 +7,7 @@ import { NetworkDot } from '../ui.tsx';
 
 export type SocialAccount = {
   id: string; provider: string; label: string; username?: string; status: string; canPublish: boolean; inboxEnabled: boolean; supportsInbox: boolean; publicVideo?: boolean;
+  needsMediaReconnect?: boolean;
   capabilities: z.infer<typeof accountCapabilities>;
   publishingFormats: z.infer<typeof publishingFormats>;
 };

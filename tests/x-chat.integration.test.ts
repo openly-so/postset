@@ -6,7 +6,8 @@ import { eq, sql } from 'drizzle-orm';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import postgres from 'postgres';
 import { incomingSocial } from '../apps/api/incoming-social.ts';
-import { finishConnection } from '../packages/application/social.ts';
+import { beginConnection, finishConnection, listAccounts } from '../packages/application/social.ts';
+import { storeSubscription } from '../packages/billing/service.ts';
 import { purgeTrash, trashWorkspace } from '../packages/application/workspace-lifecycle.ts';
 import { createVault, randomToken } from '../packages/auth/secrets.ts';
 import { rotateStoredSecrets } from '../packages/auth/rotate-secrets.ts';
@@ -15,7 +16,7 @@ import { Rejected } from '../packages/social/x-chat.ts';
 import { loadConfig } from '../packages/config/index.ts';
 import { connect } from '../packages/database/index.ts';
 import { billingCustomers, billingSubscriptions, creditBuckets, creditReservations, organizations, organizationMemberships, planPrices,
-  auditLogs, creditLedger, inboxMessages, inboxThreads, socialAccounts, users, workspaces, xChatItems, xSubscriptions } from '../packages/database/schema.ts';
+  auditLogs, creditLedger, inboxMessages, inboxThreads, socialAccounts, users, workspaces, xChatItems, xReferences, xSubscriptions } from '../packages/database/schema.ts';
 import { acceptChat, chatConversations, manageChat, readChat, replyChat, reconcileSend, unresolvedSends } from '../packages/inbox/x-chat.ts';
 import { reconcileActivity } from '../packages/inbox/x-activity.ts';
 import { context, processChat, recordChange } from '../packages/inbox/x-delivery.ts';
@@ -55,12 +56,17 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     const adapter = xAdapter(async input => String(input).endsWith('/token') ? Response.json({ access_token: 'fixture', scope: granted, expires_in: 3600 })
       : Response.json({ data: { id: identity, username: 'example', name: 'Example' } }));
     const runtime = { config, vault, adapters: { x: adapter } };
-    await db.insert(planPrices).values({ plan: 'pro', interval: 'month', stripePriceId: 'price_chat', currency: 'usd', amount: 1900 });
+    await db.insert(planPrices).values([
+      { plan: 'pro', interval: 'month', stripePriceId: 'price_chat', currency: 'usd', amount: 1900 },
+      { plan: 'starter', interval: 'month', stripePriceId: 'price_starter', currency: 'usd', amount: 900 },
+      { plan: 'agency', interval: 'month', stripePriceId: 'price_agency', currency: 'usd', amount: 4900 },
+    ]);
+    const start = Math.floor(Date.now() / 1000) - 60;
     async function tenant(slug: string, balance: number, manager: typeof owner) {
       const [org] = await db.insert(organizations).values({ slug, name: slug, createdBy: manager.id }).returning();
       await db.insert(organizationMemberships).values({ organizationId: org.id, userId: manager.id, role: 'admin' });
       await db.insert(billingCustomers).values({ organizationId: org.id, stripeCustomerId: `cus_${slug}` });
-      const dates = { organizationId: org.id, startsAt: new Date(Date.now() - 60000) };
+      const dates = { organizationId: org.id, startsAt: new Date(start * 1000) };
       const end = new Date(Date.now() + 86400000);
       await db.insert(billingSubscriptions).values({ ...dates, id: slug, stripePriceId: 'price_chat', status: 'active', endsAt: end });
       await db.insert(creditBuckets).values({ ...dates, key: `monthly:${slug}:${dates.startsAt.toISOString()}`,
@@ -76,6 +82,24 @@ test('X: signed events bill each organization once, isolate periods and reconcil
       return { workspaceId: space.id, accountId: row.id };
     }
     const a = await account(first, 'alpha'), b = await account(first, 'beta'), c = await account(second, 'gamma');
+    const publishing = await account(first, 'publishing');
+    await db.update(socialAccounts).set({ scopes: scopes.split(' ').slice(0, 4) }).where(eq(socialAccounts.id, publishing.accountId));
+    const legacy = (await listAccounts(db, owner, publishing.workspaceId, runtime)).accounts[0];
+    assert.ok(legacy.canPublish && legacy.needsMediaReconnect && legacy.capabilities.publish.allowed);
+    const withoutPrice = await listAccounts(db, owner, publishing.workspaceId,
+      { ...runtime, config: { ...config, policy: { version: 'example', costs: {} } } });
+    assert.equal(withoutPrice.accounts[0].canPublish, true);
+    assert.equal(withoutPrice.accounts[0].capabilities.publish.code, 'publishing_disabled');
+    const login = new URL(await beginConnection(db, owner, publishing.workspaceId, 'x', runtime));
+    granted = scopes.split(' dm.read')[0];
+    assert.equal(login.searchParams.get('scope'), granted);
+    const reconnected = await finishConnection(db, owner, 'x', login.searchParams.get('state')!, 'example', runtime);
+    assert.equal(reconnected.accountId, publishing.accountId);
+    const updated = (await listAccounts(db, owner, publishing.workspaceId, runtime)).accounts[0];
+    assert.equal(updated.needsMediaReconnect, false);
+    assert.equal(updated.capabilities.publish.allowed, true);
+    assert.equal((await manageChat(db, owner, { ...publishing, action: 'status' }, runtime)).state, 'off');
+    granted = scopes;
     const manage = async (ids: typeof a, action: 'status' | 'enable' | 'disable' | 'reactivate', consent?: string) => {
       const actor = ids === c ? other : owner;
       const current = action === 'disable' ? await manageChat(db, actor, { ...ids, action: 'status' }, runtime) : undefined;
@@ -106,8 +130,9 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     granted = scopes.replace(' dm.write', '');
     await assert.rejects(authorize(a), /permissions/);
     granted = scopes;
+    await db.update(billingSubscriptions).set({ stripePriceId: 'price_agency' }).where(eq(billingSubscriptions.organizationId, second));
     for (const ids of [a,b,c]) await authorize(ids);
-    assert.ok((await db.select().from(socialAccounts)).every(row => row.generation === 1));
+    assert.ok((await db.select().from(socialAccounts)).every(row => row.generation === (row.id === publishing.accountId ? 2 : 1)));
     const inventory = new Map<string, Record<string, unknown>>();
     let deleted = 0, serial = 0;
     const api: typeof fetch = async (input, init) => {
@@ -141,6 +166,17 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     await Promise.all([reconcileActivity(db, runtime, api), reconcileActivity(db, runtime, api)]);
     await reconcile();
     assert.equal(serial, 2);
+    const switchPlan = (price: string) => db.transaction(tx => storeSubscription(tx, first, {
+      id: 'first', customer: 'cus_first', livemode: false, status: 'active', cancel_at_period_end: false,
+      trial_start: null, trial_end: null, items: { data: [{ price: { id: price }, current_period_start: start,
+        current_period_end: Math.floor(Date.now() / 1000) + 86400 }] },
+    }));
+    const originalPeriod = (await manage(a, 'status')).period;
+    await switchPlan('price_starter');
+    await reconcile();
+    assert.equal((await manage(a, 'status')).period, originalPeriod);
+    assert.equal((await manage(a, 'status')).sync, 'active');
+    assert.equal((await db.select().from(xReferences).where(eq(xReferences.accountId, publishing.accountId))).length, 0);
     const app = incomingSocial(db, config);
     const signed = (body: string) => {
       const signature = createHmac('sha256', 'test-signing').update(body).digest('base64');
@@ -164,6 +200,8 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     await Promise.all([processChat(db, runtime, chat), processChat(db, runtime, chat)]);
     const rows = await db.select().from(xChatItems);
     assert.equal(rows.length, 3);
+    assert.ok(rows.every(row => row.accountId !== publishing.accountId));
+    await assert.rejects(readChat(db, owner, publishing, runtime));
     assert.ok(!JSON.stringify(rows).includes('synthetic-private'));
     await send('901', 'chat.received', false, new Date(), false, '101');
     assert.equal((await db.select().from(xChatItems).where(eq(xChatItems.sequence, '901'))).length, 0);
@@ -307,6 +345,10 @@ test('X: signed events bill each organization once, isolate periods and reconcil
       { ...ambiguous, prepare: async () => ({ messageId: crypto.randomUUID(), eventB64: echo, requestBody: {} }) });
     const missing = await replyChat(db, other, c, { ...outgoing, id: replyTo.id, requestId: crypto.randomUUID() }, runtime, ambiguous);
     await db.update(billingSubscriptions).set({ status: 'canceled' }).where(eq(billingSubscriptions.organizationId, second));
+    await assert.rejects(readChat(db, other, c, runtime));
+    assert.equal((await manage(c, 'status')).consent, undefined);
+    await send('111');
+    assert.equal((await db.select().from(xChatItems).where(eq(xChatItems.sequence, '111'))).length, 0);
     await reconcile();
     assert.equal((await manage(c, 'status')).state, 'off');
     await assert.rejects(readChat(db, other, c, runtime));
@@ -330,9 +372,17 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     assert.equal((await db.select().from(creditReservations).where(eq(creditReservations.id, missing.id)))[0].status, 'released');
     assert.deepEqual(await unresolvedSends(db, other, null), []);
 
+    await switchPlan('price_chat');
     await db.update(socialAccounts).set({ inboxEnabled: true }).where(eq(socialAccounts.id, b.accountId));
+    const before = serial;
     await reconcile();
+    assert.equal(serial, before);
+    // Seed existing managed public subscriptions using the self-hosted enrollment path.
+    await reconcileActivity(db, { ...runtime, config: { ...config, mode: 'self-hosted' } }, api);
+    const existing = Array.from(inventory.keys());
     assert.deepEqual(Array.from(inventory.values(), row => row.event_type).sort(), ['post.mention.create', 'post.reply.create']);
+    await reconcile();
+    assert.deepEqual(Array.from(inventory.keys()), existing);
     for (const { event_type, tag } of inventory.values()) {
       const created_at = new Date().toISOString();
       const id = event_type === 'post.mention.create' ? '201' : '202';
@@ -615,7 +665,7 @@ test('X: signed events bill each organization once, isolate periods and reconcil
         credentials: await rotated.seal(JSON.stringify(base), accountContext) }).where(eq(socialAccounts.id, good.accountId));
     };
     await disconnect(true);
-    let rotations = 0, lost = false, wrongGrant = false;
+    let rotations = 0, lost = false, wrongGrant = false, stablePage = false;
     const cleanupRuntime = { ...runtime, adapters: { x: xAdapter(async (_, init) => {
       rotations++;
       assert.equal(new URLSearchParams(String(init?.body)).get('refresh_token'), 'single-use');
@@ -624,6 +674,11 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     const clean: typeof fetch = async (input, init) => {
       if (new Headers(init?.headers).get('authorization') !== 'Bearer cleanup-only') wrongGrant = true;
       const response = await api(input, init);
+      if (!stablePage && init?.method === 'GET' && inventory.size === 2) {
+        const firstPage = Array.from(inventory.keys());
+        await reconcileActivity(db, cleanupRuntime, api);
+        stablePage = firstPage.every(id => inventory.has(id));
+      }
       if (!lost && init?.method === 'DELETE') { lost = true; throw new Error('lost'); }
       return response;
     };
@@ -631,8 +686,10 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     await db.update(xSubscriptions).set({ dueAt: new Date(0) });
     await reconcileActivity(db, cleanupRuntime, clean);
     assert.equal(rotations, 1);
+    assert.equal(stablePage, true);
     assert.equal(wrongGrant, false);
-    assert.ok(lost && inventory.size === 0);
+    assert.equal(lost, true);
+    assert.equal(inventory.size, 0);
     assert.ok((await db.select().from(xSubscriptions)).every(row => row.observed === 'absent' && !row.cleanup));
     assert.equal((await manage(good, 'status')).state, 'off');
 

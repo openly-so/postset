@@ -538,7 +538,7 @@ test('workspace Inbox catalog delivers private messages and enforces REST and MC
     const cloudApp = makeApp(db, cloud, vault, undefined, social);
     const organizationId = workspace.organizationId;
     const startsAt = new Date(Date.now() - 60000), endsAt = new Date(Date.now() + 86400000);
-    await db.insert(planPrices).values({ plan: 'pro', interval: 'month', currency: 'usd', amount: 1900, stripePriceId: 'price_fixture' });
+    await db.insert(planPrices).values({ plan: 'starter', interval: 'month', currency: 'usd', amount: 900, stripePriceId: 'price_fixture' });
     await db.insert(billingCustomers).values({ organizationId, stripeCustomerId: 'cus_fixture' });
     await db.insert(billingSubscriptions).values({ organizationId, id: 'sub_fixture', status: 'active', stripePriceId: 'price_fixture', startsAt, endsAt });
     await db.insert(creditBuckets).values({ organizationId, startsAt, expiresAt: endsAt, granted: 3, available: 3, kind: 'standard', key: 'initial' });
@@ -549,6 +549,16 @@ test('workspace Inbox catalog delivers private messages and enforces REST and MC
     const manager = await connectAgent(await agent('Cloud settings', studio('supervisor', [connection.id]), management), management, cloudApp);
     try {
       const viaMcp = (action: string) => manager.tool('manage_x_chat', { ...ids, action });
+      const get = (url: string, status = 200) => expect(call(url, owner, undefined, crypto.randomUUID(), cloudApp), status);
+      const space = (await get(path)).workspace;
+      assert.equal(space.capabilities.inbox.allowed, false);
+      assert.equal(space.capabilities.xChat.allowed, true);
+      await get(`${endpoint}/messages`, 403);
+      await db.update(billingSubscriptions).set({ endsAt: startsAt }).where(eq(billingSubscriptions.organizationId, organizationId));
+      assert.equal((await web()).configured, false);
+      assert.equal((await web()).consent, undefined);
+      await web({ action: 'enable' }, 409);
+      await db.update(billingSubscriptions).set({ endsAt, status: 'trialing' }).where(eq(billingSubscriptions.organizationId, organizationId));
       const initial = await web();
       assert.equal(initial.cost, 3);
       const enabled = await web({ action: 'enable', consent: initial.consent });

@@ -98,6 +98,7 @@ test('REST, app sessions and MCP report effective capabilities from PostgreSQL',
       assert.equal(access.manage.allowed, actor === owner);
       assert.equal(access.reviewPosts.allowed, actor === owner || actor === supervisor);
       assert.equal(access.inbox.allowed, actor !== viewer);
+      assert.equal(access.xChat.allowed, actor !== viewer);
       const { post } = await read(send(postPath(draft.id), actor.cookie));
       assert.equal(post.capabilities.edit.allowed, actor !== viewer);
       const { post: awaiting } = await read(send(postPath(pending.id), actor.cookie));
@@ -305,6 +306,7 @@ test('REST, app sessions and MCP report effective capabilities from PostgreSQL',
     const { workspace: cloudSpace } = await read(send(spacePath, supervisor.cookie, undefined, undefined, cloud));
     assert.equal(cloudSpace.capabilities.schedule.code, 'publishing_disabled');
     assert.equal(cloudSpace.capabilities.inbox.code, 'inbox_unavailable');
+    assert.equal(cloudSpace.capabilities.xChat.allowed, false);
     await db.update(workspaces).set({ status: 'archived' }).where(eq(workspaces.id, workspace.id));
     assert.equal((await read(send(spacePath, supervisor.cookie))).workspace.capabilities.createDraft.code, 'workspace_archived');
     const { paths } = await read(send('/api/v1/openapi.json'));

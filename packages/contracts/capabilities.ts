@@ -9,7 +9,7 @@ export type Capability = z.infer<typeof capability>;
 
 export const workspaceCapabilities = z.object({
   createDraft: capability, reviewPosts: capability, manage: capability, connectAccount: capability,
-  schedule: capability, publish: capability, requestApproval: capability, inbox: capability,
+  schedule: capability, publish: capability, requestApproval: capability, inbox: capability, xChat: capability,
 });
 
 export const draftCapabilities = z.object({

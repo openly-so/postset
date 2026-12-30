@@ -61,6 +61,20 @@ function LabelPill({ label }: { label: Label | null }) {
   return <span className={`ib-label ${label}`}>{labels.find(([value]) => value === label)![1]}</span>;
 }
 
+export function XDirectInbox({ workspace }: { workspace: Workspace }) {
+  const load = useAccounts(workspace.id);
+  const accounts = load?.result?.accounts.filter(account => account.provider === 'x' && account.status !== 'disconnected');
+  return <section className="ib-list card">
+    <header><h1>X direct messages</h1></header>
+    <div className="ib-rows">
+      {load?.error ? <p className="error" role="alert">{load.error}</p> :
+        !accounts ? <p role="status">Loading accounts…</p> :
+        !accounts.length ? <p className="ib-empty">Connect an X account in Settings → Accounts to use direct messages.</p> :
+        accounts.map(account => <XChat key={account.id} account={account} workspaceId={workspace.id} inbox />)}
+    </div>
+  </section>;
+}
+
 export function InboxView({ workspace, identity, openPost }: { workspace: Workspace; identity: Identity; openPost?: (postId: string) => void }) {
   const [threads, setThreads] = useState<Thread[]>();
   const [counts, setCounts] = useState<Counts>();

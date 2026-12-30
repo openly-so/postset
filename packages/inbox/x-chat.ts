@@ -35,7 +35,7 @@ async function scoped(tx: DatabaseTransaction, human: Human, ids: Ids, action: '
     eq(socialAccounts.organizationId, workspace.organizationId), eq(socialAccounts.workspaceId, workspace.id), eq(socialAccounts.provider, 'x'))).for('update');
   if (!account) throw new AppError(404, 'Account unavailable.');
   const [chat] = await tx.select().from(access).where(eq(access.accountId, ids.accountId)).for('update');
-  const entitled = (await entitlement(tx, workspace.organizationId, services.config.mode ?? 'self-hosted')).inbox;
+  const entitled = (await entitlement(tx, workspace.organizationId, services.config.mode ?? 'self-hosted')).xChat;
   if (action !== 'manage' && workspace.role !== 'admin') requireInboxAccess(workspace, entitled);
   const connected = account.status === 'connected' && entitled;
   return { account, workspace, chat, connected };

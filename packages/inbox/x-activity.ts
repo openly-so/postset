@@ -88,24 +88,32 @@ async function refreshReferences(db: Database, services: SocialServices) {
   const application = config.social.x.id;
   await db.transaction(async tx => {
     if (!(await tx.execute(sql`select pg_try_advisory_xact_lock(810015, 36) as locked`))[0].locked) return;
+    // Cloud keeps public polling. Only track existing public references for retention and last-reference cleanup.
+    const cloud = config.mode === 'cloud';
+    const managed = cloud ? tx.select({ id: xReferences.accountId }).from(xReferences)
+      .innerJoin(subs, eq(subs.id, xReferences.subscriptionId)).where(and(eq(subs.application, application), isNull(xReferences.period))) : undefined;
     const accounts = await tx.select({ account: socialAccounts, chat: xChatAccess }).from(socialAccounts)
       .innerJoin(workspaces, eq(workspaces.id, socialAccounts.workspaceId)).innerJoin(organizations, eq(organizations.id, socialAccounts.organizationId))
       .leftJoin(xChatAccess, eq(xChatAccess.accountId, socialAccounts.id)).where(and(eq(socialAccounts.provider, 'x'),
         eq(socialAccounts.status, 'connected'), eq(workspaces.status, 'active'), eq(organizations.status, 'active'),
-        or(eq(socialAccounts.inboxEnabled, true), eq(xChatAccess.state, 'active')))).for('share', { of: socialAccounts });
+        or(managed ? inArray(socialAccounts.id, managed) : eq(socialAccounts.inboxEnabled, true), eq(xChatAccess.state, 'active'))))
+      .for('share', { of: socialAccounts });
     const wanted = new Map<string, Set<string>>();
+    const keepPublic = new Set<string>();
     const checked = new Set<string>();
     for (const { account, chat } of accounts) {
       const { id: accountId, organizationId, workspaceId, externalId } = account;
+      const access = await entitlement(tx, organizationId, config.mode ?? 'self-hosted');
+      const eligible = webhook && numeric.test(webhook) && numeric.test(externalId) && account.credentials;
+      const publicInbox = access.inbox && account.inboxEnabled && account.scopes.includes('tweet.read');
+      if (cloud && publicInbox) keepPublic.add(accountId);
       if (chat && chat.application !== application) continue;
-      const entitled = (await entitlement(tx, organizationId, config.mode ?? 'self-hosted')).inbox;
-      const eligible = entitled && webhook && numeric.test(webhook) && numeric.test(externalId) && account.credentials;
-      const events = eligible && account.inboxEnabled && account.scopes.includes('tweet.read') ? [...publicEvents] : [];
+      const events = !cloud && eligible && publicInbox ? [...publicEvents] : [];
       if (chat?.state === 'active') {
         const [live] = await tx.select().from(xChatAccess).where(and(eq(xChatAccess.accountId, accountId),
           eq(xChatAccess.period, chat.period), eq(xChatAccess.state, 'active'))).for('update');
         if (!live) continue;
-        if (!eligible || chat.consent !== consentVersion(config) || !chatScopes.every(scope => account.scopes.includes(scope))) {
+        if (!access.xChat || !eligible || chat.consent !== consentVersion(config) || !chatScopes.every(scope => account.scopes.includes(scope))) {
           await tx.update(xChatAccess).set({ state: 'off', period: crypto.randomUUID(), updatedAt: new Date() }).where(eq(xChatAccess.period, chat.period));
           await tx.delete(xChatItems).where(and(eq(xChatItems.accountId, accountId), eq(xChatItems.period, chat.period),
             ne(xChatItems.status, 'sending'), ne(xChatItems.status, 'uncertain')));
@@ -143,10 +151,12 @@ async function refreshReferences(db: Database, services: SocialServices) {
     }
     for (const ref of await tx.select().from(xReferences).where(inArray(xReferences.subscriptionId,
       tx.select({ id: subs.id }).from(subs).where(eq(subs.application, application))))) {
+      if (ref.period === null && keepPublic.has(ref.accountId)) continue;
       if (!wanted.get(ref.subscriptionId)?.has(ref.accountId)) await tx.delete(xReferences).where(and(
         eq(xReferences.subscriptionId, ref.subscriptionId), eq(xReferences.accountId, ref.accountId)));
     }
-    for (const sub of await tx.select().from(subs).where(and(eq(subs.desired, true), eq(subs.application, application)))) {
+    for (const sub of await tx.select().from(subs).where(and(eq(subs.desired, true), eq(subs.application, application),
+      cloud ? inArray(subs.event, chatEvents) : undefined))) {
       if (!wanted.has(sub.id)) await tx.update(subs).set({ desired: false, dueAt: new Date(), pendingAt: new Date(),
         version: sub.version + 1, attempts: 0 }).where(eq(subs.id, sub.id));
     }
@@ -161,11 +171,13 @@ async function authorized(db: Database, services: SocialServices, sub: Subscript
     .where(and(eq(xReferences.subscriptionId, sub.id), eq(xReferences.accountId, accountId),
       eq(socialAccounts.status, 'connected'), eq(socialAccounts.provider, 'x'), eq(socialAccounts.externalId, sub.externalId),
       eq(organizations.status, 'active'), eq(workspaces.status, 'active')));
-  if (!row || !(await entitlement(db, row.account.organizationId, services.config.mode ?? 'self-hosted')).inbox) return;
+  if (!row) return;
+  const access = await entitlement(db, row.account.organizationId, services.config.mode ?? 'self-hosted');
   if (chatEvents.includes(sub.event)) {
+    if (!access.xChat) return;
     if (row.chat?.state !== 'active' || row.chat.period !== row.ref.period || row.chat.consent !== consentVersion(services.config) ||
       !chatScopes.every(scope => row.account.scopes.includes(scope))) return;
-  } else if (!row.account.inboxEnabled || !row.account.scopes.includes('tweet.read')) return;
+  } else if (!access.inbox || !row.account.inboxEnabled || !row.account.scopes.includes('tweet.read')) return;
   return row.account;
 }
 
@@ -208,9 +220,17 @@ async function cancellationToken(db: Database, services: SocialServices, sub: Su
 async function synchronize(db: Database, services: SocialServices, row: Subscription, send: typeof fetch) {
   const { config, vault } = services;
   const lease = crypto.randomUUID();
-  const [sub] = await db.update(subs).set({ lease, leaseUntil: new Date(Date.now() + 90000) }).where(and(
-    eq(subs.id, row.id), eq(subs.version, row.version), lte(subs.dueAt, new Date()),
-    or(isNull(subs.lease), lte(subs.leaseUntil, new Date())))).returning();
+  // All event types share a paginated inventory. A concurrent delete can shift a row
+  // past the cursor and falsely confirm removal. Serialize claims, not network I/O in a transaction.
+  const sub = await db.transaction(async tx => {
+    const inventory = await tx.select({ until: subs.leaseUntil }).from(subs)
+      .where(and(eq(subs.application, row.application), eq(subs.externalId, row.externalId))).orderBy(subs.id).for('update');
+    const now = new Date();
+    if (inventory.some(item => item.until && item.until > now)) return;
+    const [claimed] = await tx.update(subs).set({ lease, leaseUntil: new Date(+now + 90000) }).where(and(
+      eq(subs.id, row.id), eq(subs.version, row.version), lte(subs.dueAt, now))).returning();
+    return claimed;
+  });
   if (!sub) return;
   const owned = and(eq(subs.id, sub.id), eq(subs.version, sub.version), eq(subs.lease, lease));
   try {
@@ -281,6 +301,7 @@ export async function reconcileActivity(db: Database, services: SocialServices, 
   if (!services.config.social.x) return;
   await refreshReferences(db, services);
   const due = await db.select().from(subs).where(and(eq(subs.application, services.config.social.x.id), lte(subs.dueAt, new Date()),
+    services.config.mode === 'cloud' ? or(eq(subs.desired, false), inArray(subs.event, chatEvents)) : undefined,
     or(eq(subs.desired, true), ne(subs.observed, 'absent')))).orderBy(subs.desired, subs.dueAt).limit(12);
   for (const row of due) await synchronize(db, services, row, send);
   const [risk] = await db.execute(sql`select

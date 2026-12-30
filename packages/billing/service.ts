@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, inArray, lte, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, isNull, lte, sql } from 'drizzle-orm';
 import { Temporal } from '@js-temporal/polyfill';
 import { z } from 'zod';
 import { AppError, adminFor, type Human } from '../application/identity.ts';
@@ -39,10 +39,10 @@ export async function registerCatalog(tx: DatabaseTransaction, config: StripeCon
 }
 
 export async function entitlement(db: Store, organizationId: string, mode: 'self-hosted' | 'cloud', meteringConfigured = false) {
-  if (mode === 'self-hosted') return { publishing: true, inbox: true, workspaceLimit: null, plan: null, interval: null };
+  if (mode === 'self-hosted') return { publishing: true, inbox: true, xChat: true, workspaceLimit: null, plan: null, interval: null };
   const subscription = await subscriptionFor(db, organizationId);
   const plan = subscription ? plans[subscription.price.plan] : undefined;
-  return { publishing: !!plan && meteringConfigured, inbox: plan?.inbox ?? false, workspaceLimit: plan ? plan.workspaces : 1,
+  return { publishing: !!plan && meteringConfigured, inbox: plan?.inbox ?? false, xChat: !!plan, workspaceLimit: plan ? plan.workspaces : 1,
     plan: subscription?.price.plan ?? null, interval: subscription?.price.interval ?? null };
 }
 
@@ -191,10 +191,12 @@ export async function storeSubscription(tx: DatabaseTransaction, organizationId:
     .returning();
   if (!subscription) throw new AppError(409, 'Stripe subscription organization mismatch.');
   const current = await currentSubscription(tx, organizationId);
-  if (!current || !plans[current.price.plan].inbox) {
+  if (!current) {
     await tx.update(xChatAccess).set({ state: 'off', period: sql`gen_random_uuid()`, updatedAt: new Date() })
       .where(eq(xChatAccess.organizationId, organizationId));
-    await tx.delete(xReferences).where(eq(xReferences.organizationId, organizationId));
+  }
+  if (!current || !plans[current.price.plan].inbox) {
+    await tx.delete(xReferences).where(and(eq(xReferences.organizationId, organizationId), current ? isNull(xReferences.period) : undefined));
   }
   return { subscription, price };
 }

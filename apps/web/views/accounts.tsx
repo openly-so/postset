@@ -108,7 +108,9 @@ export function AccountGroups({ workspace, setup = false, onCount, chooser = fal
             <span className="acc-usage">{usage(account)}</span>
             {provider === 'x' && !setup && canEdit && <XChat account={account} workspaceId={workspace.id} />}
             {reconnect ? <span className="pill pill-red">Reconnect needed</span> : <span className="pill pill-green"><Check size={12} strokeWidth={3} />Connected</span>}
-            {reconnect && account.capabilities.reconnect.allowed && <button type="button" className="btn btn-dark btn-sm" disabled={!!busy} onClick={() => void connect(provider)}>Reconnect</button>}
+            {(reconnect || account.needsMediaReconnect) && account.capabilities.reconnect.allowed &&
+              <button type="button" className="btn btn-dark btn-sm" disabled={!!busy} onClick={() => void connect(provider)}>
+                {reconnect ? 'Reconnect' : 'Reconnect for images'}</button>}
             {account.capabilities.disconnect.allowed && <AccountMenu account={account} workspace={workspace} changed={changed} fail={setError} />}
           </div>;
         })}

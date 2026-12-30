@@ -211,6 +211,7 @@ function accountView<Row extends AccountState & { inboxEnabled: boolean }>(row: 
       }) : capabilities.schedule;
   }
   return { ...account, canPublish: providerPublish.allowed && (!human.delegation || row.provider !== 'tiktok'),
+    needsMediaReconnect: row.provider === 'x' && providerPublish.allowed && !scopes.includes('media.write'),
     supportsInbox: !!client && !!(adapter?.inbox?.permits(scopes, client) || adapter?.directMessages?.permits(scopes, client, 'read')),
     capabilities, publishingFormats, usedBy,
     publicVideo: row.provider === 'youtube' && !!client?.allowPublicVideo };
