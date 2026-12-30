@@ -59,7 +59,7 @@ If Workers cannot reach your SMTP server directly, set `POSTSET_MAIL_VIA_RELAY=t
 
 | Provider | Publishing | Inbox | OAuth settings |
 | --- | --- | --- | --- |
-| X | Text and up to four supported images | Public mentions and replies with authorized API access | `X_CLIENT_ID`, `X_CLIENT_SECRET` |
+| X | Text and up to four supported images | Public mentions and replies; optional one-to-one [X Chat](X-INBOX.md) | `X_CLIENT_ID`, `X_CLIENT_SECRET` |
 | LinkedIn | Text to a member profile with Share on LinkedIn | Unavailable | `LINKEDIN_CLIENT_ID`, `LINKEDIN_CLIENT_SECRET` |
 | Facebook Pages | Text and an optional JPG or PNG on a selected Page | Public comments and replies on recent posts, optional Messenger DMs | `META_APP_ID`, `META_APP_SECRET`, optional `META_INBOX_PERMISSIONS` and `META_MESSAGING_PERMISSIONS` |
 | Instagram | One JPG or a carousel of 2–10 JPGs with an optional caption on a professional account linked to a Page | Public comments and replies on recent posts, optional Instagram DMs | `META_APP_ID`, `META_APP_SECRET`, `META_INSTAGRAM_CONFIG_ID`, optional `META_INBOX_PERMISSIONS` and `META_MESSAGING_PERMISSIONS` |
@@ -70,7 +70,7 @@ If Workers cannot reach your SMTP server directly, set `POSTSET_MAIL_VIA_RELAY=t
 | Google Business Profile | Standard updates on a selected self-hosted location | Reviews and replies | `GOOGLE_BUSINESS_CLIENT_ID`, `GOOGLE_BUSINESS_CLIENT_SECRET` |
 | TikTok | One MP4 via Direct Post or a draft to complete in TikTok | Unavailable | `TIKTOK_CLIENT_KEY`, `TIKTOK_CLIENT_SECRET`, `TIKTOK_DIRECT_POST` or `TIKTOK_DRAFT_UPLOAD` |
 
-Register the exact OAuth redirect `<APP_URL>/api/v1/social/callback/<provider>` for each app. Connect the account in Workspace Settings. Provider scopes, account permissions, and review status determine which operations are available. For X Activity webhook delivery, register `<APP_URL>/webhooks/x` and subscribe to the authorized mention and reply events. Account-level Inbox polling can also be enabled in Settings.
+Register the exact OAuth redirect `<APP_URL>/api/v1/social/callback/<provider>` for each app. Connect the account in Workspace Settings. Provider scopes, account permissions, and review status determine which operations are available. For X Activity, configure the existing `<APP_URL>/webhooks/x` ID. Review [migration 0036, subscription ownership, X Chat setup, MCP permissions and rollback](X-INBOX.md) before upgrading. Chat is off by default. Public mentions use polling when managed subscriptions are not available.
 
 Direct messaging is off by default. Set `META_MESSAGING_PERMISSIONS=true` only after your Meta app is approved for the messaging permissions of the accounts you connect. Facebook Pages require `pages_messaging`, and Instagram requires `instagram_manage_messages`. Both require `pages_manage_metadata`. `META_INBOX_PERMISSIONS` controls public comments independently. Set `BLUESKY_MESSAGING_PERMISSIONS=true` to request Bluesky Chat scopes. Reconnect existing accounts to grant the new permissions and enable Inbox for the accounts you want to sync.
 

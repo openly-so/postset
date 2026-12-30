@@ -32,7 +32,7 @@ export type Client = { id: string; secret: string; inboxPermissions?: boolean; m
   imagePermissions?: boolean; pinterestVideo?: boolean;
   tiktok?: { direct: boolean; upload: boolean; audited: boolean } };
 /** `post` is the external id of the post a comment answers, when the provider reports it. */
-export type InboundMessage = { id: string; thread: string; body: string; author: string; createdAt: Date; post?: string };
+export type InboundMessage = { id: string; thread: string; body: string; author: string; createdAt: Date; post?: string; reply?: boolean };
 export type InboxSyncInput = { externalId: string; credential: Credential; newest?: string; page?: string };
 type InboxPage<Message> = { messages: Message[]; next?: string; newest?: string };
 export type InboxAdapter = {
@@ -64,7 +64,7 @@ export type Adapter = {
   directMessages?: DirectMessageAdapter;
   permitsPublish?(scopes: string[], client: Client): boolean;
   status?(credential: Credential, reference: string): Promise<PublishResult>;
-  authorize(client: Client, input: { redirect: string; state: string; challenge: string }): URL;
+  authorize(client: Client, input: { redirect: string; state: string; challenge: string; xChat?: boolean }): URL;
   exchange(client: Client, input: { redirect: string; code: string; verifier: string }): Promise<Credential>;
   discover?(client: Client, credential: Credential): Promise<Candidate[]>;
   refresh(client: Client, credential: Credential): Promise<Credential>;
@@ -78,7 +78,7 @@ export type Adapter = {
   }): Promise<Preparation>;
 };
 export type SocialAdapters = Partial<Record<string, Adapter>>;
-export type EnabledSocial = Pick<Config, 'appUrl' | 'social'> & Partial<Pick<Config, 'mode' | 'policy'>>;
+export type EnabledSocial = Pick<Config, 'appUrl' | 'social'> & Partial<Pick<Config, 'mode' | 'policy' | 'xActivity'>>;
 
 export class ProviderError extends Error {
   constructor(public temporary: boolean) {

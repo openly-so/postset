@@ -25,6 +25,7 @@ export const destinationCapabilities = z.object({ retry: capability, reconcile: 
 export const accountCapabilities = z.object({
   schedule: capability, publish: capability, requestApproval: capability, reconnect: capability, disconnect: capability,
   enableInbox: capability, disableInbox: capability, readDirectMessages: capability, sendDirectMessages: capability,
+  manageXChat: capability,
 });
 
 const providerCapability = z.object({

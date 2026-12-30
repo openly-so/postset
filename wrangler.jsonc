@@ -2,6 +2,8 @@
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "postset",
   "main": "apps/api/cloudflare.ts",
+  "build": { "command": "node scripts/build-x-chat.mjs" },
+  "alias": { "@xdevplatform/chat-xdk-server": "./.wrangler/x-chat-sdk.js" },
   "compatibility_date": "2026-12-01",
   "compatibility_flags": ["nodejs_compat", "fetch_redirect_error"],
   "assets": {

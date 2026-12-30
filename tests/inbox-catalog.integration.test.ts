@@ -39,7 +39,8 @@ test('workspace Inbox catalog delivers private messages and enforces REST and MC
   const environment = { APP_URL: origin, AUTH_SECRET: randomToken(), DATABASE_URL: url.href,
     META_APP_ID: 'fixture', META_APP_SECRET: 'fixture', META_INBOX_PERMISSIONS: 'true',
     X_CLIENT_ID: 'fixture', X_CLIENT_SECRET: 'fixture' };
-  const config = loadConfig({ ...environment, META_MESSAGING_PERMISSIONS: 'true' }, 'node');
+  const config = loadConfig({ ...environment, META_MESSAGING_PERMISSIONS: 'true', X_ACTIVITY_WEBHOOK_ID: '55', X_CHAT_ENABLED: 'true',
+    X_CHAT_CLIENT_APP_ID: '12', X_CHAT_OWNER_USER_ID: '44', X_CHAT_OWNER_SIGNING_KEY_VERSION: '1', X_CHAT_OWNER_KEYS_BASE64: 'Zml4dHVyZQ==' }, 'node');
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const now = new Date(Date.now() - 60000);
   const updated_time = now.toISOString();
@@ -445,11 +446,11 @@ test('workspace Inbox catalog delivers private messages and enforces REST and MC
         { id: string; clientId: string; name: string }>;
     }
     const studio = (role = 'supervisor', accountScope: string[] | null = null) => [{ workspaceId: workspace.id, role, accountScope }];
-    async function connectAgent(registered: { id: string; clientId: string }) {
+    async function connectAgent(registered: { id: string; clientId: string }, allowed = scopes) {
       const verifier = randomToken(48);
       const { nonce } = await expect(call(api + '/agents/consent', owner, {
         response_type: 'code', client_id: registered.clientId, redirect_uri: redirect, resource, code_challenge_method: 'S256',
-        code_challenge: Buffer.from(await tokenHash(verifier), 'hex').toString('base64url'), scope: scopes.join(' '),
+        code_challenge: Buffer.from(await tokenHash(verifier), 'hex').toString('base64url'), scope: allowed.join(' '),
       }));
       const consent = await expect(call(api + '/agents/' + registered.id + '/authorize', owner, { nonce }));
       const token = await expect(app.request(origin + '/oauth/token', { method: 'POST', body: new URLSearchParams({
@@ -479,6 +480,26 @@ test('workspace Inbox catalog delivers private messages and enforces REST and MC
     const thread = async (id = dm.id) => (await db.select().from(inboxThreads).where(eq(inboxThreads.id, id)))[0];
     const publicPath = conversations + '/' + publicThread.id;
     await expect(call(dmPath + '/resolve', owner, { resolved: false }), 204);
+
+    const management = ['inbox:x_manage'];
+    const settings = await connectAgent(await agent('Settings only', studio('supervisor', [publicAccount.id]), management), management);
+    try {
+      const ids = { workspaceId: workspace.id, accountId: publicAccount.id };
+      const path = `${api}/workspaces/${workspace.id}/accounts/${publicAccount.id}/x-chat`;
+      const interactive = await expect(call(path, owner));
+      assert.ok(interactive.consent);
+      assert.equal(interactive.cost, undefined);
+      const state = await settings.tool('manage_x_chat', { ...ids, action: 'status' });
+      assert.equal(state.state, 'off');
+      assert.ok(!('consent' in state) && !('cost' in state));
+      const requested = await settings.tool('manage_x_chat', { ...ids, action: 'enable' });
+      assert.equal(new URL(requested.url).origin, origin);
+      assert.equal(new URL(requested.url).searchParams.get('xChat'), publicAccount.id);
+      assert.equal((await expect(call(path, owner))).state, 'off');
+      await settings.tool('list_inbox_threads', { workspaceId: workspace.id }, 'insufficient_scope');
+      await expect(call(path + '/messages', owner), 403);
+      assert.equal((await settings.tool('manage_x_chat', { ...ids, action: 'disable' })).state, 'off');
+    } finally { await settings.close(); }
 
     const triage = await agent('Triage bot', studio());
     const editorBot = await agent('Editor bot', studio('editor'));

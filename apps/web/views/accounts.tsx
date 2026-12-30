@@ -3,6 +3,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { request, type Workspace } from '../client.ts';
 import { NetworkDot, PageHeader, WorkspaceMark, networkName } from '../ui.tsx';
 import { AccountDiscovery } from './account-discovery.tsx';
+import { XChat } from './x-chat.tsx';
 import { Modal } from './dashboard.tsx';
 import { useAccounts, type SocialAccount } from './social.tsx';
 
@@ -105,6 +106,7 @@ export function AccountGroups({ workspace, setup = false, onCount, chooser = fal
               <small>{[account.username ? `@${account.username.replace(/^@/, '')}` : provider === 'linkedin' ? 'Company page' : networkName(provider),
                 account.followers != null ? `${compact(account.followers)} followers` : ''].filter(Boolean).join(' · ')}</small></span>
             <span className="acc-usage">{usage(account)}</span>
+            {provider === 'x' && !setup && canEdit && <XChat account={account} workspaceId={workspace.id} />}
             {reconnect ? <span className="pill pill-red">Reconnect needed</span> : <span className="pill pill-green"><Check size={12} strokeWidth={3} />Connected</span>}
             {reconnect && account.capabilities.reconnect.allowed && <button type="button" className="btn btn-dark btn-sm" disabled={!!busy} onClick={() => void connect(provider)}>Reconnect</button>}
             {account.capabilities.disconnect.allowed && <AccountMenu account={account} workspace={workspace} changed={changed} fail={setError} />}

@@ -15,7 +15,7 @@ import { blueskyProvider } from '../../packages/social/bluesky.ts';
 import { xImageIssue } from '../../packages/social/x.ts';
 import { credentialFor, supportsPublishing, type SocialAccount } from '../../packages/application/social.ts';
 import type { Adapter } from '../../packages/social/provider.ts';
-import { deliverReply, expireBusinessReviews, syncInbox } from '../../packages/inbox/worker.ts';
+import { deliverReply, expireBusinessReviews, syncInbox, syncXActivity } from '../../packages/inbox/worker.ts';
 import { boundMail, deliverEmail } from '../../packages/email/index.ts';
 import { s3Storage, type Storage } from '../../packages/storage/index.ts';
 import { connectRealtime, fanoutRealtime, type RealtimeBinding } from '../../packages/realtime/worker.ts';
@@ -311,6 +311,7 @@ export default {
         if (!await deliverReply(connection.db, { adapters, config, vault, mode: config.mode })) break;
       }
       await expireBusinessReviews(connection.db);
+      await syncXActivity(connection.db, { adapters, config, vault, mode: config.mode });
       await collectMetrics(connection.db, { adapters, config, vault });
       if (env.REALTIME) await fanoutRealtime(connection.db, env.REALTIME);
       if (config.storage) await purgeTrash(connection.db, s3Storage(config.storage));

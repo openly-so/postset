@@ -1,4 +1,5 @@
 import { notifyReconnect } from './notifications.ts';
+import { completeChatConsent } from '../inbox/x-consent.ts';
 import { and, eq, gt, inArray, or, lt, isNull, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { networkBrands } from '../contracts/networks.ts';
@@ -162,6 +163,11 @@ function accountActions(account: AccountState & { inboxEnabled: boolean }, human
     disconnect: capabilityFor(() => requireWorkspaceOperation(workspace, 'manage')),
     enableInbox: capabilityFor(() => { onlyHuman(human); requireInboxSync(workspace, inboxEntitled); requireInboxProvider(account, services); }),
     disableInbox: capabilityFor(() => { onlyHuman(human); requireWorkspaceOperation(workspace, 'manage'); }),
+    manageXChat: capabilityFor(() => {
+      if (account.provider !== 'x') throw new AppError(409, 'Use an X account.', 'provider_unavailable');
+      requireScope(human, 'inbox:x_manage');
+      requireWorkspaceOperation(workspace, human.delegation ? 'approve' : 'manage');
+    }),
     readDirectMessages: capabilityFor(() => {
       requireScope(human, 'inbox:read');
       requireInboxAccess(workspace, inboxEntitled);
@@ -376,6 +382,17 @@ export async function finishConnection(db: Database, human: Human, provider: str
     const current = await mutableWorkspace(tx, human, attempt.workspaceId, 'manage');
     if (current.status !== 'active' || current.organizationId !== attempt.organizationId) {
       throw new AppError(409, 'This workspace changed while connecting the account.');
+    }
+    if (attempt.chat) {
+      onlyHuman(human);
+      requireConnectionManagement(current);
+      const profile = candidates[0];
+      if (provider !== 'x' || candidates.length !== 1 || profile.externalId !== attempt.chat.externalId) {
+        throw new AppError(409, 'Authorize the same X account.');
+      }
+      const credentials = await services.vault.seal(JSON.stringify(profile.credentials), accountContext(current.id, 'x', profile.externalId));
+      await completeChatConsent(tx, attempt.chat, human.id, current, services, profile.credentials.scopes, credentials, attempt.expiresAt);
+      return { workspaceId: current.id, accountId: attempt.chat.accountId };
     }
     if (adapter.discover) {
       const id = crypto.randomUUID();

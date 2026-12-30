@@ -1,4 +1,5 @@
 import { restIdempotency } from './idempotency.ts';
+import { acceptChat, chatAction, chatReply, checkHistory, manageChat, readChat, replyChat } from '../../packages/inbox/x-chat.ts';
 import type { OpenAPIHono } from '@hono/zod-openapi';
 import type { Context } from 'hono';
 import { z } from 'zod';
@@ -26,6 +27,29 @@ export function inboxRoutes(
   input: <T>(context: Context, schema: z.ZodType<T>) => Promise<T>,
   ai?: Parameters<typeof suggestReply>[0],
 ) {
+  const chat = '/api/v1/workspaces/:id/accounts/:accountId/x-chat';
+  const chatIds = (context: Context) => {
+    context.header('Cache-Control', 'private, no-store');
+    return { workspaceId: id(context.req.param('id')!), accountId: id(context.req.param('accountId')!) };
+  };
+  app.get(chat, async c => c.json(await manageChat(db, c.get('human'), { ...chatIds(c), action: 'status' }, services)));
+  app.post(chat, async c => {
+    const change = await input(c, z.strictObject({ action: chatAction, consent: z.string().max(512).optional() }));
+    return c.json(await manageChat(db, c.get('human'), { ...chatIds(c), ...change }, services));
+  });
+  app.get(`${chat}/messages`, async c => c.json(await readChat(db, c.get('human'), chatIds(c), services)));
+  app.post(`${chat}/reply`, async c => c.json(await replyChat(db, c.get('human'), chatIds(c), await input(c, chatReply), services)));
+  app.post(`${chat}/history`, async c => {
+    const body = await input(c, z.strictObject({ id: z.uuid(), confirm: z.literal(true) }));
+    await checkHistory(db, c.get('human'), chatIds(c), body.id, services);
+    return c.body(null, 204);
+  });
+  app.post(`${chat}/accept`, async c => {
+    const body = await input(c, z.strictObject({ id: z.uuid(), confirm: z.literal(true) }));
+    await acceptChat(db, c.get('human'), chatIds(c), body.id, services);
+    return c.body(null, 204);
+  });
+
   const conversations = '/api/v1/workspaces/:id/conversations';
   app.get(conversations, async context => {
     const filters = conversationPageQuery.safeParse(context.req.query());

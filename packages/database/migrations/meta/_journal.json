@@ -253,6 +253,13 @@
       "when": 1797644127388,
       "tag": "0035_agent_review_credentials",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1798606360850,
+      "tag": "0036_x_inbox",
+      "breakpoints": true
     }
   ]
 }

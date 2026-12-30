@@ -147,6 +147,11 @@ export function loadConfig(raw: Record<string, unknown>, runtime: Runtime) {
   };
   return {
     runtime, mode, billing: loadStripeConfig(env, mode), policy: loadCreditPolicy(env.POSTSET_CREDIT_POLICY, mode),
+    xActivity: {
+      webhook: String(env.X_ACTIVITY_WEBHOOK_ID ?? ''), enabled: env.X_CHAT_ENABLED === 'true',
+      app: String(env.X_CHAT_CLIENT_APP_ID ?? ''), owner: String(env.X_CHAT_OWNER_USER_ID ?? ''),
+      version: String(env.X_CHAT_OWNER_SIGNING_KEY_VERSION ?? ''), keys: String(env.X_CHAT_OWNER_KEYS_BASE64 ?? ''),
+    },
     appUrl: new URL(appUrl).origin, authSecret, databaseUrl, storage, smtp, push, ai, social, bluesky, googleLogin, legal, gtm,
     tregToken: mode === 'self-hosted' ? env.TREG_TOKEN as string | undefined : undefined,
     rateLimit,

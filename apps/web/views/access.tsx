@@ -138,7 +138,7 @@ function CreateToken({ workspaces, close, done }: { workspaces: Workspace[]; clo
     setBusy(true); setError('');
     try {
       done(await request<Issued>('/api/v1/access', {
-        kind: 'api_key', name: new FormData(event.currentTarget).get('name'), scopes: access === 'read' ? readScopes : [...allScopes],
+        kind: 'api_key', name: new FormData(event.currentTarget).get('name'), scopes: access === 'read' ? readScopes : allScopes.filter(scope => scope !== 'inbox:x_manage'),
         workspaces: [...chosen].map(workspaceId => ({ workspaceId, role: access === 'read' ? 'viewer' : 'editor', accountScope: null, canSelfApprove: access === 'write' && !review })),
       }));
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not create the token.'); setBusy(false); }
@@ -218,7 +218,8 @@ function RegisterAgent({ workspaces, close, done }: { workspaces: Workspace[]; c
     setBusy(true); setError('');
     try {
       done(await request<Issued>('/api/v1/access', {
-        kind: 'agent', name: form.get('name'), redirectUri: form.get('redirect'), scopes: role === 'viewer' ? readScopes : [...allScopes],
+        kind: 'agent', name: form.get('name'), redirectUri: form.get('redirect'), scopes: role === 'viewer' ? readScopes :
+          allScopes.filter(scope => scope !== 'inbox:x_manage' || role === 'supervisor' && form.has('xManage')),
         workspaces: [...chosen].map(workspaceId => ({ workspaceId, role, accountScope: null, canSelfApprove: false })),
       }));
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not register the agent.'); setBusy(false); }
@@ -232,6 +233,7 @@ function RegisterAgent({ workspaces, close, done }: { workspaces: Workspace[]; c
     })} /></div>
     <label className="field">Role<select className="input select" value={role} onChange={event => setRole(event.target.value as Grant['role'])}>
       <option value="editor">Editor</option><option value="supervisor">Supervisor</option><option value="viewer">Viewer</option></select></label>
+    {role === 'supervisor' && <label><input type="checkbox" name="xManage" /> Manage X direct message settings only. Activation still requires an admin.</label>}
     {error && <p className="error" role="alert">{error}</p>}
     <div className="sec-dialog-actions"><button type="button" className="btn" onClick={close}>Cancel</button>
       <button className="btn btn-dark" disabled={busy}>{busy ? 'Registering…' : 'Register agent'}</button></div>
@@ -335,6 +337,7 @@ export function OAuthConsent() {
             <span className="oc-off">{roleName(workspace.role)}{workspace.status !== 'active' ? ' · Read only' : workspace.canSelfApprove ? ' · Auto-approve' : ''}
               {' · '}{workspace.accounts ? `${workspace.accounts.length} account${workspace.accounts.length === 1 ? '' : 's'}` : 'All accounts'}</span></div></div>)}</div></div>}
         {consent && <p className="oc-note"><Shield size={15} /><span>{roleText[firstRole](consent.name)}</span></p>}
+        {consent?.scopes.includes('inbox:x_manage') && <p className="oc-note">This agent can check or disable X direct messages. It cannot read them, reply, or approve activation.</p>}
         {error && <p role="alert" className="error">{error}</p>}
       </div>
       {consent && <footer className="oc-foot"><span>You can change or revoke access anytime in Settings › MCP.</span>

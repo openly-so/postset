@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { AppError, adminFor, type Human } from '../application/identity.ts';
 import { type Interval, type Plan, plans } from '../contracts/billing.ts';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
-import { billingCustomers, billingSubscriptions, creditBuckets, creditLedger, planPrices, stripeEvents, workspaces } from '../database/schema.ts';
+import { billingCustomers, billingSubscriptions, creditBuckets, creditLedger, planPrices, stripeEvents, workspaces, xChatAccess } from '../database/schema.ts';
 import type { StripeConfig } from './config.ts';
 import { memoize } from '../database/request-cache.ts';
 import { stripeClient, type Stripe } from './stripe.ts';
@@ -190,6 +190,11 @@ export async function storeSubscription(tx: DatabaseTransaction, organizationId:
     .onConflictDoUpdate({ target: billingSubscriptions.id, set: fields, setWhere: eq(billingSubscriptions.organizationId, organizationId) })
     .returning();
   if (!subscription) throw new AppError(409, 'Stripe subscription organization mismatch.');
+  const current = await currentSubscription(tx, organizationId);
+  if (!current || !plans[current.price.plan].inbox) {
+    await tx.update(xChatAccess).set({ state: 'off', period: sql`gen_random_uuid()`, updatedAt: new Date() })
+      .where(eq(xChatAccess.organizationId, organizationId));
+  }
   return { subscription, price };
 }
 

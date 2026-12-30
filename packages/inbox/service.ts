@@ -311,7 +311,7 @@ export async function storeInbound(tx: DatabaseTransaction, account: Account, in
   const values = {
     accountId: account.id, workspaceId: account.workspaceId, organizationId: account.organizationId, externalId: threadExternalId,
     author: direct ? input.participant || input.author : input.author, snippet: input.body, updatedAt: input.createdAt,
-    kind: direct ? 'message' as const : account.provider === 'google_business' ? 'review' as const : target ? 'comment' as const : 'mention' as const,
+    kind: direct ? 'message' as const : account.provider === 'google_business' ? 'review' as const : target || input.reply ? 'comment' as const : 'mention' as const,
     postTargetId: target?.id,
   };
   const [created] = await tx.insert(inboxThreads).values(values).onConflictDoNothing().returning();

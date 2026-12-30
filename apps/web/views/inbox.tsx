@@ -8,6 +8,7 @@ import { Avatar, NetworkDot, networkName } from '../ui.tsx';
 import { AccountFilter, RailSlot } from './calendar.tsx';
 import { useAccounts } from './social.tsx';
 import { ReconcileForm } from './reconcile.tsx';
+import { XChat } from './x-chat.tsx';
 
 type Label = 'question' | 'lead' | 'praise' | 'complaint';
 type Kind = 'comment' | 'mention' | 'message' | 'review';
@@ -223,6 +224,8 @@ export function InboxView({ workspace, identity, openPost }: { workspace: Worksp
           title={sort === 'latest' ? 'Newest first' : 'Oldest first'} onClick={() => setSort(sort === 'latest' ? 'oldest' : 'latest')}>
           {sort === 'latest' ? <ArrowDownWideNarrow size={15} /> : <ArrowUpNarrowWide size={15} />}</button></div>
       <div className="ib-rows">
+        {accounts.filter(account => account.provider === 'x' && !hidden.has(account.id)).map(account =>
+          <XChat key={account.id} account={account} workspaceId={workspace.id} inbox />)}
         {listed.map(thread => <button key={thread.id} type="button" className={`ib-row ${active?.id === thread.id ? 'chosen' : ''} ${thread.unread ? 'unread' : ''}`}
           aria-current={active?.id === thread.id || undefined} onClick={() => choose(thread)}>
           <Person name={thread.author} provider={thread.provider} />

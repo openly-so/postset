@@ -70,7 +70,7 @@ export async function authorizationConsent(db: Database, human: Human, input: z.
   if (!client) {
     if (!input.client_id.startsWith('https://')) throw new AppError(400, 'This OAuth client and callback must be authorized in Settings.', 'invalid_client');
     const document = await verifyClientDocument(input.client_id, input.redirect_uri, read);
-    const scopes = requested ?? [...allScopes];
+    const scopes = requested ?? allScopes.filter(scope => scope !== 'inbox:x_manage');
     if (!scopes.length || scopes.some(scope => !(allScopes as readonly string[]).includes(scope))) throw new AppError(400, 'This agent asked for unknown scopes.', 'invalid_scope');
     const spaces = await db.select({ id: workspaces.id, name: workspaces.name, image: workspaces.image }).from(workspaces)
       .where(and(eq(workspaces.organizationId, admin.organizationId), eq(workspaces.status, 'active'))).orderBy(workspaces.name);

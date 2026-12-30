@@ -8,6 +8,7 @@ const api = 'https://api.x.com/2';
 const imageTypes = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const resultId = z.object({ data: z.object({ id: z.string().regex(/^\d+$/), expires_after_secs: z.number().nonnegative().optional() }) });
 const scopes = ['tweet.read', 'users.read', 'tweet.write', 'offline.access', 'media.write'];
+export const chatScopes = [...scopes, 'dm.read', 'dm.write'];
 const imageLimit = 5_000_000;
 
 export function xImageIssue(media: MediaInfo[]) {
@@ -179,11 +180,11 @@ export function xAdapter(send: typeof fetch = (input, init) => fetch(input, init
 
   return {
     id: 'x', label: 'X', publishScope: 'tweet.write', inbox: xInbox(send),
-    authorize(client, { redirect, state, challenge }) {
+    authorize(client, { redirect, state, challenge, xChat }) {
       const url = new URL('https://x.com/i/oauth2/authorize');
       url.search = new URLSearchParams({
         response_type: 'code', client_id: client.id, redirect_uri: redirect, state,
-        code_challenge: challenge, code_challenge_method: 'S256', scope: scopes.join(' '),
+        code_challenge: challenge, code_challenge_method: 'S256', scope: (xChat ? chatScopes : scopes).join(' '),
       }).toString();
       return url;
     },
