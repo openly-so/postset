@@ -171,8 +171,10 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     identity = '99';
     await assert.rejects(authorize(a));
     identity = '88';
-    granted = scopes.replace(' dm.write', '');
-    await assert.rejects(authorize(a), /permissions/);
+    for (const variant of [scopes, scopes.replace('media.write', 'media')]) {
+      granted = variant.replace(' dm.write', '');
+      await assert.rejects(authorize(a), /permissions/);
+    }
     granted = scopes;
     await db.update(billingSubscriptions).set({ stripePriceId: 'price_agency' }).where(eq(billingSubscriptions.organizationId, second));
     for (const ids of [a,b,c]) await authorize(ids);
@@ -645,6 +647,27 @@ test('X: signed events bill each organization once, isolate periods and reconcil
         assert.equal((await db.select().from(creditBuckets).where(eq(creditBuckets.organizationId, first)))[0].available, 9);
       });
     }
+
+    await t.test('X Chat accepts the media scope alias for consent, receive, and send', async () => {
+      const mediaScopes = scopes.replace('media.write', 'media');
+      await manage(good, 'disable');
+      await reconcile();
+      granted = mediaScopes;
+      await authorize(good);
+      assert.equal((await manage(good, 'status')).state, 'active');
+      await reconcile();
+      await send('490', 'chat.received');
+      await processChat(db, runtime, { ...chat, decode: async () => ({ text: 'media alias', messageId: crypto.randomUUID() }) });
+      const [incoming] = (await readChat(db, owner, good, runtime)).filter(row => row.text === 'media alias');
+      assert.ok(incoming);
+      const receipt = await replyChat(db, owner, good, { id: incoming.id, requestId: crypto.randomUUID(), text: 'media alias reply' }, runtime, {
+        ...chat, prepare: async () => ({ messageId: crypto.randomUUID(), requestBody: {} }), send: async () => '491',
+      });
+      assert.equal(receipt.status, 'sent');
+      assert.equal((await manage(good, 'status')).state, 'active');
+      await db.update(creditBuckets).set({ available: 12 }).where(eq(creditBuckets.organizationId, first));
+      granted = scopes;
+    });
 
     for (const [sequence, change] of [['520','valid'], ['521','deleted'], ['522','expired']] as const) {
       await t.test(`last-credit reply checks its target after reservation (${change})`, async () => {

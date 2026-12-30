@@ -9,6 +9,9 @@ const imageTypes = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const resultId = z.object({ data: z.object({ id: z.string().regex(/^\d+$/), expires_after_secs: z.number().nonnegative().optional() }) });
 const scopes = ['tweet.read', 'users.read', 'tweet.write', 'offline.access', 'media.write'];
 export const chatScopes = [...scopes, 'dm.read', 'dm.write'];
+// X returns `media` for the deprecated `media.write` alias.
+export const xGranted = (granted: string[], required: string[]) => required.every(scope =>
+  granted.includes(scope) || scope === 'media.write' && granted.includes('media'));
 const imageLimit = 5_000_000;
 
 export function xImageIssue(media: MediaInfo[]) {
@@ -211,12 +214,11 @@ export function xAdapter(send: typeof fetch = (input, init) => fetch(input, init
       if (!twitterText.parseTweet(body).valid) return 'X requires text within the standard post length limit.';
       const issue = xImageIssue(media);
       if (issue) return issue;
-      if (media.length && !scopes.includes('media.write')) return 'Reconnect X and grant media write access.';
+      if (media.length && !xGranted(scopes, ['media.write'])) return 'Reconnect X and grant media write access.';
       return null;
     },
     async preupload({ accountId, accountGeneration, credential, media }) {
-      if (!media.length || xImageIssue(media) || !credential.scopes.includes('tweet.write') ||
-          !credential.scopes.includes('media.write')) return;
+      if (!media.length || xImageIssue(media) || !xGranted(credential.scopes, ['tweet.write', 'media.write'])) return;
       const keyed = media.flatMap((item, index) => item.cacheKey ? [{ item, index }] : []);
       if (!keyed.length) return;
       const credentialHash = await tokenHash(credential.accessToken);

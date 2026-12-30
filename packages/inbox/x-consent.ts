@@ -5,7 +5,7 @@ import type { SocialServices } from '../application/social.ts';
 import { entitlement } from '../billing/service.ts';
 import type { DatabaseTransaction } from '../database/index.ts';
 import { creditBuckets, socialAccounts, socialOAuthAttempts, xChatAccess } from '../database/schema.ts';
-import { chatScopes } from '../social/x.ts';
+import { chatScopes, xGranted } from '../social/x.ts';
 import type { EnabledSocial } from '../social/provider.ts';
 import { publishEvent } from '../publishing/state.ts';
 
@@ -70,7 +70,7 @@ export async function completeChatConsent(tx: DatabaseTransaction, intent: NonNu
     eq(socialAccounts.workspaceId, workspace.id), eq(socialAccounts.organizationId, workspace.organizationId),
     eq(socialAccounts.status, 'connected'), eq(socialAccounts.provider, 'x'))).for('update');
   if (!account || account.externalId !== intent.externalId || account.generation !== intent.generation || expires <= new Date() ||
-      intent.consent !== consentVersion(config) || !chatScopes.every(scope => scopes.includes(scope))) {
+      intent.consent !== consentVersion(config) || !xGranted(scopes, chatScopes)) {
     throw new AppError(409, 'X authorization changed or required permissions are missing.');
   }
   const cost = await mayActivate(tx, account.organizationId, config);

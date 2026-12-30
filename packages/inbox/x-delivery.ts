@@ -9,7 +9,7 @@ import type { Config } from '../config/index.ts';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
 import { organizations, socialAccounts, workspaces, xChatAccess as access, xChatItems as items, xOperations, xReferences, xSubscriptions as subs } from '../database/schema.ts';
 import { publishEvent } from '../publishing/state.ts';
-import { chatScopes } from '../social/x.ts';
+import { chatScopes, xGranted } from '../social/x.ts';
 import { chatPayload, connectedChat, directPair, type Chat, type Decoded } from '../social/x-chat.ts';
 import { affordable, consentVersion, costOfDM, numeric } from './x-consent.ts';
 import { echoDigest, finishSend, lockUsage } from './x-receipts.ts';
@@ -66,7 +66,7 @@ export async function stageChat(db: Database, config: Config, raw: unknown) {
     const deliveries = new Map<string, boolean>();
     let originalEligible = false;
     for (const { ref, account, chat } of targets) {
-      if (Math.min(+createdAt,+at) < Math.max(+ref.since,+chat.since) || !chatScopes.every(scope => account.scopes.includes(scope)) ||
+      if (Math.min(+createdAt,+at) < Math.max(+ref.since,+chat.since) || !xGranted(account.scopes, chatScopes) ||
           !(await entitlement(tx, ref.organizationId, config.mode)).inbox) continue;
       if (origin?.accountId === account.id) {
         if (origin.period !== chat.period) continue;
@@ -97,7 +97,7 @@ export async function sessionFor(db: Database, account: SocialAccount, services:
   const { config } = services;
   if (!consentVersion(config) || !directPair(conversation, account.externalId)) return;
   const credential = await credentialFor(db, account, services.adapters.x!, config.social.x, services.vault);
-  if (credential.kind !== 'ready' || !chatScopes.every(scope => credential.credential.scopes.includes(scope))) return;
+  if (credential.kind !== 'ready' || !xGranted(credential.credential.scopes, chatScopes)) return;
   return { token: credential.credential.accessToken, conversation, user: account.externalId, settings: config.xActivity! };
 }
 
@@ -285,7 +285,7 @@ async function eligible(tx: DatabaseTransaction, services: SocialServices, group
     await pauseUnaffordable(tx, group.org);
     return [];
   }
-  return rows.filter(({ account }) => chatScopes.every(scope => account.scopes.includes(scope)));
+  return rows.filter(({ account }) => xGranted(account.scopes, chatScopes));
 }
 
 export async function processChat(db: Database, services: SocialServices, chat: Chat = connectedChat()) {

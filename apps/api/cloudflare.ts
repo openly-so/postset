@@ -12,7 +12,7 @@ import { deliverWebhook, fanoutEvents } from '../../packages/webhooks/service.ts
 import { checkProviderPublications, deliverPublication, dispatchImmediate, dispatchPublishing } from '../../packages/publishing/worker.ts';
 import { adapters } from '../../packages/social/index.ts';
 import { blueskyProvider } from '../../packages/social/bluesky.ts';
-import { xImageIssue } from '../../packages/social/x.ts';
+import { xGranted, xImageIssue } from '../../packages/social/x.ts';
 import { credentialFor, supportsPublishing, type SocialAccount } from '../../packages/application/social.ts';
 import type { Adapter } from '../../packages/social/provider.ts';
 import { deliverReply, expireBusinessReviews, syncInbox, syncXActivity } from '../../packages/inbox/worker.ts';
@@ -116,7 +116,7 @@ async function preuploadX(db: Database, vault: Vault, config: Config, storage: S
   const adapter = injectedAdapter('x', injected) ?? adapters.x;
   if (!adapter?.preupload) return;
   const accounts = direct.accounts.filter(account => account.provider === 'x' && account.status === 'connected' &&
-    supportsPublishing(adapter, client, account.scopes) && account.scopes.includes('media.write'));
+    supportsPublishing(adapter, client, account.scopes) && xGranted(account.scopes, ['media.write']));
   if (!accounts.length) return;
   const sources = await mediaForDestination(db, storage, 'x', direct.media, engine);
   if (xImageIssue(sources)) return;
@@ -125,7 +125,7 @@ async function preuploadX(db: Database, vault: Vault, config: Config, storage: S
       const credential = await credentialFor(db, account, adapter, client, vault, { refresh: false });
       if (credential.kind !== 'ready') continue;
       if (!supportsPublishing(adapter, client, credential.credential.scopes) ||
-          !credential.credential.scopes.includes('media.write')) continue;
+          !xGranted(credential.credential.scopes, ['media.write'])) continue;
       await adapter.preupload({ accountId: account.id, accountGeneration: account.generation,
         externalId: account.externalId, credential: credential.credential, media: sources });
     } catch (error) {

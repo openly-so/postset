@@ -7,7 +7,7 @@ import { pauseUnaffordable } from '../billing/x-pause.ts';
 import type { Database } from '../database/index.ts';
 import { organizations, socialAccounts, workspaces, xChatAccess, xChatItems, xOperations, xReferences, xSubscriptions as subs } from '../database/schema.ts';
 import { credentialSchema, ProviderError } from '../social/provider.ts';
-import { chatScopes } from '../social/x.ts';
+import { chatScopes, xGranted } from '../social/x.ts';
 import { chatEvents, consentVersion, numeric, publicEvents, verifyActivityApp } from './x-consent.ts';
 import { expireChatItem, retention } from './x-delivery.ts';
 
@@ -126,7 +126,7 @@ async function refreshReferences(db: Database, services: SocialServices) {
         const [live] = await tx.select().from(xChatAccess).where(and(eq(xChatAccess.accountId, accountId),
           eq(xChatAccess.period, chat.period), eq(xChatAccess.state, 'active'))).for('update');
         if (!live) continue;
-        if (!access.inbox || !eligible || chat.consent !== consentVersion(config) || !chatScopes.every(scope => account.scopes.includes(scope))) {
+        if (!access.inbox || !eligible || chat.consent !== consentVersion(config) || !xGranted(account.scopes, chatScopes)) {
           await tx.update(xChatAccess).set({ state: 'off', period: crypto.randomUUID(), updatedAt: new Date() }).where(eq(xChatAccess.period, chat.period));
           await tx.delete(xChatItems).where(and(eq(xChatItems.accountId, accountId), eq(xChatItems.period, chat.period),
             ne(xChatItems.status, 'sending'), ne(xChatItems.status, 'uncertain')));
@@ -190,7 +190,7 @@ async function authorized(db: Database, services: SocialServices, sub: Subscript
   if (!access.inbox) return;
   if (chatEvents.includes(sub.event)) {
     if (row.chat?.state !== 'active' || row.chat.period !== row.ref.period || row.chat.consent !== consentVersion(services.config) ||
-      !chatScopes.every(scope => row.account.scopes.includes(scope))) return;
+      !xGranted(row.account.scopes, chatScopes)) return;
   } else if (!row.account.inboxEnabled || !row.account.scopes.includes('tweet.read')) return;
   return row.account;
 }
