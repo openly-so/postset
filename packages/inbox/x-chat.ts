@@ -15,12 +15,12 @@ import { publishEvent } from '../publishing/state.ts';
 import { chatScopes } from '../social/x.ts';
 import { acceptRequest, installKeys, connectedChat, recentChanges, Rejected, type Chat } from '../social/x-chat.ts';
 import { chatEvents, consentVersion, costOfDM, mayActivate } from './x-consent.ts';
-import { context, recordChange, retention, sessionFor } from './x-delivery.ts';
+import { context, recordChange, retention, sessionFor, updateReplyContent } from './x-delivery.ts';
 import { echoDigest, finishSend, lockUsage } from './x-receipts.ts';
 
 export const chatAccount = z.object({ workspaceId: z.uuid(), accountId: z.uuid() });
 export const chatAction = z.enum(['status','enable','reactivate','disable']);
-export const chatReply = z.strictObject({ id: z.uuid(), requestId: z.uuid(), text: z.string().trim().min(1).max(4000) });
+export const chatReply = z.strictObject({ id: z.uuid(), requestId: z.uuid(), text: z.string().trim().min(1).max(4000), checkOnly: z.literal(true).optional() });
 type Ids = z.infer<typeof chatAccount>;
 type Action = z.infer<typeof chatAction>;
 type Management = { period?: string; state: 'off' | 'pending' | 'active' | 'paused'; sync: 'off' | 'syncing' | 'active' | 'removing' | 'error';
@@ -114,18 +114,19 @@ export async function manageChat(db: Database, human: Human, input: Ids & { acti
   });
 }
 
-async function privateAccess(tx: DatabaseTransaction, human: Human, ids: Ids, services: SocialServices, write: boolean) {
+async function privateAccess(tx: DatabaseTransaction, human: Human, ids: Ids, services: SocialServices, write: boolean, lastCredit = false) {
   onlyHuman(human);
   const result = await scoped(tx, human, ids, write ? 'compose' : 'read', services);
   const { account, chat, connected } = result;
-  if (!connected || !chat || (chat.state !== 'active' && (write || chat.state !== 'paused')) || chat.consent !== consentVersion(services.config) ||
+  if (!connected || !chat || (chat.state !== 'active' && (chat.state !== 'paused' || write && !lastCredit)) || chat.consent !== consentVersion(services.config) ||
     !chatScopes.every(scope => account.scopes.includes(scope))) throw new AppError(403, 'Direct messages are not active.');
-  const links = write ? await tx.select({ tag: subs.tag, event: subs.event }).from(xReferences)
+  const requireLinks = write && chat.state === 'active';
+  const links = requireLinks ? await tx.select({ tag: subs.tag, event: subs.event }).from(xReferences)
     .innerJoin(subs, eq(subs.id, xReferences.subscriptionId)).where(and(eq(xReferences.accountId, account.id),
       eq(xReferences.period, chat.period), eq(subs.application, chat.application), eq(subs.webhook, services.config.xActivity!.webhook),
       eq(subs.externalId, account.externalId), eq(subs.desired, true), eq(subs.observed, 'present'),
       inArray(subs.event, chatEvents), gt(subs.expiresAt, new Date()))).for('share', { of: subs }) : [];
-  if (write && !chatEvents.every(event => links.some(link => link.event === event))) {
+  if (requireLinks && !chatEvents.every(event => links.some(link => link.event === event))) {
     throw new AppError(409, 'Wait for both X subscriptions to synchronize.');
   }
   return { ...result, chat, tag: links.find(link => link.event === 'chat.sent')?.tag };
@@ -167,8 +168,8 @@ export async function readChat(db: Database, human: Human, ids: Ids, services: S
   });
 }
 
-async function replyTarget(tx: DatabaseTransaction, human: Human, ids: Ids, services: SocialServices, id: string) {
-  const { account, chat, tag } = await privateAccess(tx, human, ids, services, true);
+async function replyTarget(tx: DatabaseTransaction, human: Human, ids: Ids, services: SocialServices, id: string, lastCredit = false) {
+  const { account, chat, tag } = await privateAccess(tx, human, ids, services, true, lastCredit);
   const [target] = await tx.select().from(items).where(and(eq(items.id, id), eq(items.accountId, account.id), eq(items.period, chat.period),
     eq(items.status, 'received'), eq(items.direction, 'inbound'), gt(items.expiresAt, new Date())));
   if (!target) throw new AppError(404, 'Incoming message not found.');
@@ -240,7 +241,13 @@ export async function acceptChat(db: Database, human: Human, ids: Ids, id: strin
   });
 }
 
-export async function replyChat(db: Database, human: Human, ids: Ids, input: z.infer<typeof chatReply>, services: SocialServices, chat: Chat = connectedChat()) {
+type Reply = z.infer<typeof chatReply>;
+type ReplyReceipt = { id: string; status: typeof operations.$inferSelect['status'] };
+export function replyChat(db: Database, human: Human, ids: Ids, input: Omit<Reply, 'checkOnly'> & { checkOnly?: undefined },
+  services: SocialServices, chat?: Chat): Promise<ReplyReceipt>;
+export function replyChat(db: Database, human: Human, ids: Ids, input: Reply, services: SocialServices, chat?: Chat):
+  Promise<ReplyReceipt | { status: 'not_found' }>;
+export async function replyChat(db: Database, human: Human, ids: Ids, input: Reply, services: SocialServices, chat: Chat = connectedChat()) {
   onlyHuman(human);
   const { organizationId } = await workspaceAccess(db, human, ids.workspaceId, 'compose');
   const digest = await tokenHash(JSON.stringify([ids.workspaceId, ids.accountId, input.id, input.text]));
@@ -256,6 +263,7 @@ export async function replyChat(db: Database, human: Human, ids: Ids, input: z.i
       }
       return { prior: { id: prior.id, status: prior.status } };
     }
+    if (input.checkOnly) return { prior: { status: 'not_found' as const } };
     const { account, target } = await replyTarget(tx, human, ids, services, input.id);
     if (target.request && !target.accepted) throw new AppError(409, 'Accept this request before replying.');
     const id = crypto.randomUUID();
@@ -277,7 +285,8 @@ export async function replyChat(db: Database, human: Human, ids: Ids, input: z.i
     const prepared = await chat.prepare({ ...session, beforeRead }, input.text).catch(() => { throw new AppError(409, 'Could not verify encryption for this conversation.'); });
     const reserved = await db.transaction(async tx => {
       await lockUsage(tx, organizationId);
-      const { tag } = await replyTarget(tx, human, ids, services, input.id);
+      const { tag, target: current } = await replyTarget(tx, human, ids, services, input.id);
+      if (current.period !== period || current.conversation !== conversation || current.request && !current.accepted) throw new AppError(409, 'Reply target changed.');
       const [claimed] = await tx.update(operations).set({ status: 'sending', tag,
         echoDigest: prepared.eventB64 ? await echoDigest(config.xActivity!.webhook, conversation, prepared.eventB64) : null })
         .where(and(eq(operations.id, id), eq(operations.status, 'preparing'))).returning();
@@ -291,27 +300,35 @@ export async function replyChat(db: Database, human: Human, ids: Ids, input: z.i
       const scope = { ...ids, id, organizationId };
       await tx.insert(items).values({ ...scope, externalId: account.externalId, period, conversation, messageId: prepared.messageId, direction: 'outbound',
         encrypted: await services.vault.seal(JSON.stringify({ text: input.text }), context(scope)), status: 'sending', expiresAt: new Date(Date.now() + retention) });
-      return true;
+      const [currentAccess] = await tx.select({ state: access.state }).from(access).where(eq(access.accountId, account.id));
+      return { lastCredit: currentAccess.state === 'paused' };
     });
     if (!reserved) throw new AppError(409, 'Insufficient credits.');
     let outcome: 'sent' | 'failed' | 'uncertain' = 'sent';
     let sequence: string | undefined;
     let attempted = false;
     try {
-      // The reservation itself can pause the last-credit period. It cannot authorize a different one.
+      // Only a pause caused by this reservation can bypass subscription references, never write authorization.
       await db.transaction(async tx => {
-        const { chat: current } = await privateAccess(tx, human, ids, services, false);
-        if (current.period !== period) throw new Rejected();
-        if (current.state === 'active') await replyTarget(tx, human, ids, services, input.id);
+        const { target: current } = await replyTarget(tx, human, ids, services, input.id, reserved.lastCredit);
+        if (current.period !== period || current.conversation !== conversation || current.request && !current.accepted) throw new Rejected();
+        const [claim] = await tx.select({ id: operations.id }).from(operations).where(and(eq(operations.id, id), eq(operations.status, 'sending')));
+        if (!claim) throw new Rejected();
       });
       attempted = true;
       sequence = await chat.send(session, prepared);
     } catch (error) { outcome = !attempted || error instanceof Rejected ? 'failed' : 'uncertain'; }
     return await db.transaction(async tx => {
       await lockUsage(tx, organizationId);
-      const changed = await finishSend(tx, id, outcome, sequence);
-      if (changed) await publishEvent(tx, account, 'inbox.x.changed', { accountId: account.id });
+      const changed = await finishSend(tx, id, outcome);
       const [receipt] = await tx.select({ status: operations.status }).from(operations).where(eq(operations.id, id));
+      if (changed || receipt.status === 'sent' && sequence) {
+        const [current] = await tx.select({ state: access.state, period: access.period }).from(access).where(eq(access.accountId, account.id));
+        const active = current?.state === 'active' && current.period === period;
+        if (receipt.status === 'sent') await updateReplyContent(tx, services.vault, id, 'sent', { sequence, deadline: active ? undefined : new Date(0) });
+        else if (receipt.status === 'failed' || receipt.status === 'uncertain') await updateReplyContent(tx, services.vault, id, receipt.status);
+        await publishEvent(tx, account, 'inbox.x.changed', { accountId: account.id });
+      }
       return { id, status: receipt.status };
     });
   } catch (error) {
@@ -354,6 +371,7 @@ export function reconcileSend(db: Database, human: Human, ids: Ids | null, raw: 
     if (record.status === input.outcome) return;
     if (record.status !== 'uncertain') throw new AppError(409, 'Reply is not awaiting reconciliation.');
     await finishSend(tx, record.id, input.outcome);
+    await tx.update(items).set({ status: input.outcome }).where(and(eq(items.id, record.id), inArray(items.status, ['sending','uncertain'])));
     await tx.insert(auditLogs).values({ actorId: human.id, organizationId,
       action: `x_chat.${input.evidence}.${input.outcome}`, subjectId: record.id });
     if (ids) await publishEvent(tx, { ...ids, organizationId, id: record.id }, 'inbox.x.changed', { accountId: ids.accountId });

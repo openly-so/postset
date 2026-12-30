@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { request } from '../client.ts';
+import { RequestError, request } from '../client.ts';
 import { realtimeEvent } from '../realtime.ts';
 import { Modal } from './dashboard.tsx';
 import type { SocialAccount } from './social.tsx';
@@ -10,6 +10,9 @@ type Message = { id: string; direction: string; status: string; text: string; re
   acceptance: string | null; attachment: boolean; createdAt: string };
 type Props = { workspaceId: string; account: SocialAccount; inbox?: boolean; filter?: 'request' | 'message' };
 type Action = (path: string, body: object) => Promise<boolean>;
+type Attempt = { id: string; requestId: string; state: 'checking' | 'failed' | 'unknown' | 'preparing' | 'sending' | 'uncertain' | 'not_found' };
+type ReplyResult = { status: Attempt['state'] | 'sent' };
+type Perform = <T>(path: string, body: object) => Promise<{ value?: T; error?: unknown } | undefined>;
 
 export function XChat(props: Props) {
   const base = `/api/v1/workspaces/${props.workspaceId}/accounts/${props.account.id}/x-chat`;
@@ -33,7 +36,7 @@ function AccountChat({ base, account, inbox, filter }: Props & { base: string })
     let live = true;
     void request<Status>(base).then(next => {
       if (!live) return;
-      if (next.period !== status?.period || next.state !== status?.state || next.canReply !== status?.canReply) {
+      if (next.period !== status?.period || next.state === 'off' && status?.state !== 'off') {
         epoch.current++; setBusy(false); setError('');
       }
       setStatus(next);
@@ -44,18 +47,25 @@ function AccountChat({ base, account, inbox, filter }: Props & { base: string })
     return () => { live = false; };
   }, [base, open, revision]);
   useEffect(() => () => { epoch.current++; }, []);
-  const act: Action = async (path, body) => {
+  const perform: Perform = async <T,>(path: string, body: object) => {
     const action = ++epoch.current;
     setBusy(true); setError('');
     try {
-      const result = await request<Status | undefined>(base + path, body);
-      if (epoch.current !== action) return false;
-      if (result?.url) { location.assign(result.url); return false; }
-      refresh(); return true;
-    } catch (reason) {
-      if (epoch.current === action) setError(reason instanceof Error ? reason.message : 'Could not update direct messages.');
-      return false;
+      const value = await request<T>(base + path, body);
+      if (epoch.current === action) { refresh(); return { value }; }
+    } catch (error) {
+      if (epoch.current === action) return { error };
     } finally { if (epoch.current === action) setBusy(false); }
+  };
+  const act: Action = async (path, body) => {
+    const result = await perform<Status>(path, body);
+    if (!result) return false;
+    if (result.error) {
+      setError(result.error instanceof Error ? result.error.message : 'Could not update direct messages.');
+      return false;
+    }
+    if (result.value?.url) { location.assign(result.value.url); return false; }
+    return true;
   };
   const paused = status?.state === 'paused';
   const current = status?.state === 'active';
@@ -80,7 +90,7 @@ function AccountChat({ base, account, inbox, filter }: Props & { base: string })
               onClick={() => void act('', { action: paused ? 'reactivate' : 'enable', consent: status.consent })}>
               {paused ? 'I agree · Reactivate' : 'I agree · Enable direct messages'}</button>
           </>}
-          {inbox && (current || paused) && <Conversations key={`${status.period}:${status.state}:${status.canReply}`} {...{ base, status, busy, act, revision, filter }} />}
+          {inbox && (current || paused) && <Conversations key={status.period} {...{ base, status, busy, act, perform, revision, filter }} />}
           {status.canManage && <Reconciliation {...{ base, revision, busy, act }} />}
           {status.canManage && status.state !== 'off' && <button type="button" className="btn" disabled={busy} onClick={() => {
             if (confirm('Turn off direct messages and remove local history for this account? This won’t delete messages on X.')) void act('', { action: 'disable', period: status.period });
@@ -114,7 +124,7 @@ export function Reconciliation({ base, revision, busy, act }: Omit<Controls, 'ac
   </fieldset>);
 }
 
-function Conversations(props: Controls & { status: Status; filter?: Props['filter'] }) {
+function Conversations(props: Controls & { status: Status; perform: Perform; filter?: Props['filter'] }) {
   const { base, status, busy, filter } = props;
   const [choices, setChoices] = useState<string[]>();
   const [selected, setSelected] = useState<string>();
@@ -138,26 +148,57 @@ function Conversations(props: Controls & { status: Status; filter?: Props['filte
     {selected && choices.includes(selected) && <Conversation key={selected} {...props} conversation={selected} />}</>;
 }
 
-function Conversation({ base, busy, act, status, conversation }: Controls & { status: Status; conversation: string }) {
+function Conversation({ base, busy, act, perform, status, conversation }: Controls & { status: Status; conversation: string; perform: Perform }) {
   const [rows, setRows] = useState<Message[]>([]);
   const [before, setBefore] = useState<string[]>([]);
   const [text, setText] = useState('');
   const [notice, setNotice] = useState('');
-  const requestId = useRef(crypto.randomUUID());
+  const [attempt, setAttempt] = useState<Attempt>();
   const [error, setError] = useState(false);
   useEffect(() => {
     let live = true;
     void request<Message[]>(base + '/messages', { conversation, period: status.period, before: before.at(-1) }).then(next => {
-      if (live) { setError(false); setRows(next); if (!next.length) setText(''); }
-    }).catch(() => { if (live) { setRows([]); setText(''); setError(true); } });
+      if (live) { setError(false); setRows(next); }
+    }).catch(() => { if (live) { setRows([]); setError(true); } });
     return () => { live = false; };
   }, [base, status, conversation, before]);
-  const incoming = rows.find(row => row.direction === 'inbound' && row.status === 'received');
+  const page = rows.slice(0, 50);
+  const incoming = page.find(row => row.direction === 'inbound' && row.status === 'received');
   const pending = incoming?.request && !incoming.accepted;
+  const checking = !!attempt && !['failed','not_found'].includes(attempt.state);
+  const send = async (checkOnly: boolean) => {
+    const id = attempt?.id ?? incoming?.id;
+    if (busy || !id || !text.trim() || !checkOnly && !status.canReply) return;
+    const requestId = !attempt || !checkOnly && attempt.state === 'failed' ? crypto.randomUUID() : attempt.requestId;
+    setAttempt({ id, requestId, state: 'checking' });
+    setNotice('');
+    const result = await perform<ReplyResult>('/reply', { id, requestId, text, ...(checkOnly && { checkOnly: true }) });
+    if (!result) return;
+    switch (result.value?.status) {
+      case 'sent':
+        setText(''); setAttempt(undefined); setNotice('Encrypted reply sent.'); return;
+      case 'preparing':
+      case 'sending':
+        setNotice('Postset is still processing this reply. Check its status before trying again.'); break;
+      case 'uncertain':
+        setNotice('Postset could not confirm delivery. Check X before sending another reply.'); break;
+      case 'failed':
+        setNotice('The reply was not sent. Your draft is still here.'); break;
+      case 'not_found':
+        setNotice('Postset has no record of this attempt. You can retry the original reply.'); break;
+      default:
+        if (!checkOnly && result.error instanceof RequestError && result.error.status >= 400 && result.error.status < 500) {
+          setAttempt({ id, requestId, state: 'failed' });
+          setNotice(result.error.message); return;
+        }
+        setNotice('Could not confirm the reply. Check its status before trying again.');
+    }
+    setAttempt({ id, requestId, state: result.value?.status ?? 'unknown' });
+  };
   return <>
     {error && <p role="alert">Conversation unavailable.</p>}
-    {notice && <p role="status">{notice}</p>}
-    <div className="x-chat-log">{rows.slice(0, 50).reverse().map(row => <article key={row.id}>
+    <div role="status">{notice && <p>{notice}</p>}</div>
+    <div className="x-chat-log">{page.reverse().map(row => <article key={row.id}>
       <small>{row.direction === 'outbound' ? 'You' : 'Received'} · {new Date(row.createdAt).toLocaleString()} · {row.status}</small>
       {row.request && <p><b>Request · Unencrypted at source</b></p>}
       <p dir="auto">{row.text}</p>{row.attachment && <p>Open X to view this attachment.</p>}
@@ -165,13 +206,15 @@ function Conversation({ base, busy, act, status, conversation }: Controls & { st
     </article>)}</div>
     {!!before.length && <button className="btn" disabled={busy} onClick={() => { setRows([]); setBefore(before.slice(0,-1)); }}>Newer messages</button>}
     {rows.length > 50 && <button className="btn" disabled={busy} onClick={() => { setBefore([...before, rows[49].id]); setRows([]); }}>Older messages</button>}
-    {incoming && status.canReply && (pending ? <button className="btn" disabled={busy || !!incoming.acceptance && incoming.acceptance !== 'needs_keys'} onClick={() => {
+    {incoming && status.canReply && pending && !attempt && <button className="btn" disabled={busy || !!incoming.acceptance && incoming.acceptance !== 'needs_keys'} onClick={() => {
       if (confirm('Accept this request and enable encrypted replies? This moves it to your main inbox on X.')) void act('/accept', { id: incoming.id, confirm: true });
-    }}>{incoming.acceptance === 'needs_keys' ? 'Finish encryption setup' : incoming.acceptance ? 'Check acceptance in X' : 'Accept request on X'}</button> : <form onSubmit={event => {
-      event.preventDefault(); if (busy) return;
-      void act('/reply', { id: incoming.id, text, requestId: requestId.current }).then(done => { if (done) { setText(''); requestId.current = crypto.randomUUID(); } });
-    }}><label className="field">Reply to {conversation}<textarea className="input" disabled={busy} maxLength={4000} required value={text} onChange={event => { setText(event.target.value); requestId.current = crypto.randomUUID(); }} /></label>
-      <button className="btn btn-dark" disabled={busy || !text.trim()}>Send encrypted reply{status.cost !== undefined ? ` · ${status.cost} credits` : ''}</button></form>)}
+    }}>{incoming.acceptance === 'needs_keys' ? 'Finish encryption setup' : incoming.acceptance ? 'Check acceptance in X' : 'Accept request on X'}</button>}
+    {(attempt || incoming && !pending && status.canReply) && <form onSubmit={event => { event.preventDefault(); void send(checking); }}>
+      <label className="field">Reply to {conversation}<textarea className="input" disabled={busy} readOnly={checking || attempt?.state === 'not_found' || !status.canReply}
+        maxLength={4000} required value={text} onChange={event => setText(event.target.value)} /></label>
+      {checking ? <button className="btn" disabled={busy}>Check reply status</button> : status.canReply &&
+        <button className="btn btn-dark" disabled={busy || !text.trim()}>{attempt ? 'Retry encrypted reply' : 'Send encrypted reply'}{status.cost !== undefined ? ` · ${status.cost} credits` : ''}</button>}
+    </form>}
     {incoming && status.canReply && !pending && <button className="btn" disabled={busy} onClick={() => {
       if (confirm('Check recent history on X for changes? This may incur X API usage and mark messages delivered. Older messages may not decrypt. This won’t fill gaps from a pause.')) {
         void act('/history', { id: incoming.id, confirm: true }).then(done => { if (done) setNotice('Checked recent changes to retained messages.'); });

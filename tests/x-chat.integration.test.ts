@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import postgres from 'postgres';
 import { incomingSocial } from '../apps/api/incoming-social.ts';
@@ -15,7 +15,7 @@ import { Rejected } from '../packages/social/x-chat.ts';
 import { loadConfig } from '../packages/config/index.ts';
 import { connect } from '../packages/database/index.ts';
 import { billingCustomers, billingSubscriptions, creditBuckets, creditReservations, organizations, organizationMemberships, planPrices,
-  auditLogs, inboxMessages, inboxThreads, socialAccounts, users, workspaces, xChatItems, xSubscriptions } from '../packages/database/schema.ts';
+  auditLogs, creditLedger, inboxMessages, inboxThreads, socialAccounts, users, workspaces, xChatItems, xSubscriptions } from '../packages/database/schema.ts';
 import { acceptChat, chatConversations, manageChat, readChat, replyChat, reconcileSend, unresolvedSends } from '../packages/inbox/x-chat.ts';
 import { reconcileActivity } from '../packages/inbox/x-activity.ts';
 import { context, processChat, recordChange } from '../packages/inbox/x-delivery.ts';
@@ -207,8 +207,10 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     const ambiguous = { ...chat, prepare: async () => ({ messageId: crypto.randomUUID(), requestBody: {} }),
       send: async () => { throw new Error('connection lost'); } };
     assert.equal((await replyChat(db, other, c, outgoing, runtime, ambiguous)).status, 'uncertain');
-    const offline = { ...ambiguous, prepare: async () => { throw new Error('must not prepare again'); } };
+    const offline = { ...ambiguous, prepare: async () => { assert.fail('must not prepare again'); } };
     assert.equal((await replyChat(db, other, c, outgoing, runtime, offline)).status, 'uncertain');
+    assert.equal((await replyChat(db, other, c, { ...outgoing, checkOnly: true }, runtime, offline)).status, 'uncertain');
+    assert.deepEqual(await replyChat(db, other, c, { ...outgoing, requestId: crypto.randomUUID(), checkOnly: true }, runtime, offline), { status: 'not_found' });
     await assert.rejects(replyChat(db, other, c, { ...outgoing, text: 'different' }, runtime, offline), /another reply/);
     const [unknown] = await unresolvedSends(db, other, c);
     await assert.rejects(unresolvedSends(db, owner, c));
@@ -453,6 +455,113 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     const older = await readChat(db, owner, good, runtime, { ...page, before: recent[49].id });
     assert.equal(older[0].id, recent[50].id);
     assert.equal(new Set([...recent.slice(0, 50), ...older].map(row => row.id)).size, 101);
+
+    for (const [sequence, order] of [['501','http'], ['502','queued'], ['503','echo'], ['504','no-sequence']] as const) {
+      await t.test(`local reply retains the shortest verified TTL (${order})`, async () => {
+        await db.update(creditBuckets).set({ available: 12 }).where(eq(creditBuckets.organizationId, first));
+        const signedId = crypto.randomUUID();
+        const encoded = `signed-${sequence}`;
+        const prepare = async () => ({ messageId: signedId, eventB64: encoded, requestBody: {} });
+        const deadline = new Date(Date.now() + 30000);
+        const echoTag = Array.from(inventory.values()).find(row => row.event_type === 'chat.sent')!.tag;
+        const created_at = new Date().toISOString();
+        const echo = (event_uuid: string = sequence, encoded_event = encoded) => signed(JSON.stringify({ data: {
+          event_type: 'chat.sent', event_uuid, tag: echoTag, created_at, filter: { user_id: '88' },
+          payload: { id: sequence, created_at, sender_id: '88', conversation_id: '77-88', encoded_event },
+        } }));
+        const decode = async () => ({ messageId: signedId, text: 'synthetic local reply', expiresAt: deadline });
+        const receipt = await replyChat(db, owner, good, { id: recent[0].id, requestId: crypto.randomUUID(), text: 'synthetic local reply' }, runtime, {
+          prepare, decode, send: async () => {
+            if (order === 'queued' || order === 'echo') await echo();
+            if (order === 'echo') await processChat(db, runtime, { ...chat, decode });
+            return order === 'no-sequence' ? undefined : sequence;
+          },
+        });
+        assert.equal(receipt.status, 'sent');
+        if (order === 'http') await echo();
+        if (order === 'no-sequence') await echo(sequence, 'rewrapped');
+        await processChat(db, runtime, { ...chat, decode });
+        const [local] = await db.select().from(xChatItems).where(eq(xChatItems.id, receipt.id));
+        assert.equal(local.sequence, sequence);
+        assert.equal(+local.expiresAt, +deadline);
+
+        await echo(crypto.randomUUID());
+        await processChat(db, runtime, { ...chat, decode: async () => ({ ...await decode(), expiresAt: new Date(+deadline + 60000) }) });
+        assert.equal(+(await db.select().from(xChatItems).where(eq(xChatItems.id, receipt.id)))[0].expiresAt, +deadline);
+        await send(String(Number(sequence) + 20), 'chat.sent');
+        await processChat(db, runtime, { ...chat, decode: async () => ({ text: 'edited local reply', edit: sequence }) });
+        assert.equal((await readChat(db, owner, good, runtime)).find(row => row.id === receipt.id)?.text, 'edited local reply');
+        if (order === 'http') {
+          await echo(crypto.randomUUID());
+          await processChat(db, runtime, { ...chat, decode: async () => ({ ...await decode(), expiresAt: new Date(0) }) });
+          const [marker] = await db.select().from(xChatItems).where(eq(xChatItems.id, receipt.id));
+          assert.equal(marker.status, 'change');
+          assert.equal(await rotated.open(marker.encrypted, context(marker)), '{}');
+          assert.ok(!(await readChat(db, owner, good, runtime)).some(row => row.id === receipt.id));
+        }
+        await apply(String(Number(sequence) + 10), { text: '', deleted: [sequence] });
+        await echo(crypto.randomUUID());
+        await processChat(db, runtime, { ...chat, decode });
+        assert.ok(!(await readChat(db, owner, good, runtime)).some(row => row.id === receipt.id || row.text === 'synthetic local reply'));
+        const [reservation] = await db.select().from(creditReservations).where(eq(creditReservations.id, receipt.id));
+        assert.equal(reservation.status, 'captured');
+        const ledger = await db.select().from(creditLedger).where(sql`${creditLedger.operation} like ${`%:${receipt.id}:%`}`);
+        assert.deepEqual(ledger.map(row => row.amount).sort(), [-3, 0]);
+        assert.equal((await db.select().from(creditBuckets).where(eq(creditBuckets.organizationId, first)))[0].available, 9);
+      });
+    }
+
+    for (const [sequence, change] of [['520','valid'], ['521','deleted'], ['522','expired']] as const) {
+      await t.test(`last-credit reply checks its target after reservation (${change})`, async () => {
+        await db.update(creditBuckets).set({ available: 12 }).where(eq(creditBuckets.organizationId, first));
+        if ((await manage(good, 'status')).state === 'paused') { await reconcile(); await authorize(good); await reconcile(); }
+        const ready = await manage(good, 'status');
+        assert.equal(ready.canReply, true);
+        const target = { ...good, id: crypto.randomUUID(), organizationId: first, period: ready.period!,
+          conversation: '77-88', externalId: '88', status: 'received' as const, direction: 'inbound' as const,
+          sequence, expiresAt: new Date(Date.now() + 600000) };
+        await db.insert(xChatItems).values({ ...target, encrypted: await rotated.seal('{"text":"last-credit target"}', context(target)) });
+        if (change !== 'valid') {
+          const mutation = change === 'deleted' ? sql`DELETE FROM x_chat_items WHERE sequence = TG_ARGV[0];`
+            : sql`UPDATE x_chat_items SET expires_at = now() WHERE sequence = TG_ARGV[0];`;
+          await db.execute(sql`CREATE OR REPLACE FUNCTION fixture_invalidate_target() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN IF NEW.status = 'sending' THEN ${mutation} END IF; RETURN NEW; END $$`);
+          await db.execute(sql`CREATE TRIGGER fixture_invalidate_target BEFORE INSERT ON x_chat_items
+            FOR EACH ROW EXECUTE FUNCTION fixture_invalidate_target('${sql.raw(sequence)}')`);
+        }
+        try {
+          await db.update(creditBuckets).set({ available: 3 }).where(eq(creditBuckets.organizationId, first));
+          let sends = 0;
+          let privateReads = 0;
+          const echoTag = Array.from(inventory.values()).find(row => row.event_type === 'chat.sent')!.tag;
+          const created_at = new Date().toISOString();
+          const receipt = await replyChat(db, owner, good, { id: target.id, requestId: crypto.randomUUID(), text: 'last credit' }, runtime, {
+            ...chat, prepare: async () => ({ messageId: crypto.randomUUID(), eventB64: 'last-credit-event', requestBody: {} }),
+            send: async () => {
+              sends++;
+              await signed(JSON.stringify({ data: { event_type: 'chat.sent', event_uuid: '529', tag: echoTag, created_at, filter: { user_id: '88' },
+                payload: { id: '529', created_at, sender_id: '88', conversation_id: '77-88', encoded_event: 'last-credit-event' } } }));
+              await processChat(db, runtime, { ...chat, decode: async () => { privateReads++; return { text: 'last credit' }; } });
+              return '529';
+            },
+          });
+          assert.equal(privateReads, 0);
+          if (change === 'valid') assert.ok(!(await readChat(db, owner, good, runtime)).some(row => row.id === receipt.id));
+          assert.equal((await manage(good, 'status')).state, 'paused');
+          assert.equal(sends, change === 'valid' ? 1 : 0);
+          assert.equal(receipt.status, change === 'valid' ? 'sent' : 'failed');
+          assert.equal((await db.select().from(creditReservations).where(eq(creditReservations.id, receipt.id)))[0].status,
+            change === 'valid' ? 'captured' : 'released');
+          assert.equal((await db.select().from(creditBuckets).where(eq(creditBuckets.organizationId, first)))[0].available,
+            change === 'valid' ? 0 : 3);
+        } finally {
+          if (change !== 'valid') await db.execute(sql`DROP TRIGGER fixture_invalidate_target ON x_chat_items`);
+        }
+      });
+    }
+    await reconcile();
+    await db.update(creditBuckets).set({ available: 9 }).where(eq(creditBuckets.organizationId, first));
+    if ((await manage(good, 'status')).state === 'paused') { await authorize(good); await reconcile(); }
     await db.update(xSubscriptions).set({ dueAt: new Date(0) });
     await reconcileActivity(db, runtime, async () => new Response(null, { status: 401 }));
     assert.equal((await manage(good, 'status')).state, 'off');

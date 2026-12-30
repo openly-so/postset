@@ -19,6 +19,8 @@ export type Item = typeof items.$inferSelect;
 export function context(item: Pick<Item, 'id' | 'organizationId' | 'workspaceId' | 'accountId'>) {
   return `x-chat:${item.organizationId}:${item.workspaceId}:${item.accountId}:${item.id}`;
 }
+// A queued outbound envelope and the local reply may both need the same provider sequence.
+const outboundQueue = 'out:';
 const delivery = z.object({ data: z.object({ event_type: z.enum(['chat.received','chat.sent']), event_uuid: z.string().min(1).max(80),
   tag: z.uuid(), filter: z.strictObject({ user_id: z.string().regex(numeric), qualifiers: z.strictObject({ conversation_type: z.literal('direct') }).optional() }),
   created_at: z.iso.datetime({ offset: true }), payload: chatPayload }) });
@@ -38,18 +40,20 @@ export async function stageChat(db: Database, config: Config, raw: unknown) {
   if (!directPair(payload.conversation_id, user) || !payload.conversation_id.split('-').includes(payload.sender_id) ||
     inbound === (payload.sender_id === user) || Math.max(+createdAt, +at) > now + 30000) return;
   await db.transaction(async tx => {
-    if (!inbound) {
+    let origin: typeof xOperations.$inferSelect | undefined;
+    if (!inbound && !payload.is_message_request) {
       const digest = await echoDigest(config.xActivity.webhook, payload.conversation_id, payload.encoded_event);
-      const [receipt] = await tx.select().from(xOperations).where(and(eq(xOperations.application, config.social.x.id),
+      [origin] = await tx.select().from(xOperations).where(and(eq(xOperations.application, config.social.x.id),
         eq(xOperations.tag, event.tag), eq(xOperations.externalId, user), eq(xOperations.echoDigest, digest),
-        eq(xOperations.operation, 'x_send'), inArray(xOperations.status, ['sending','uncertain'])));
-      if (receipt) {
-        await lockUsage(tx, receipt.organizationId);
-        await finishSend(tx, receipt.id, 'sent', payload.id);
+        eq(xOperations.operation, 'x_send'), inArray(xOperations.status, ['sending','uncertain','sent']))).limit(1);
+      if (origin) {
+        await lockUsage(tx, origin.organizationId);
+        await finishSend(tx, origin.id, 'sent');
       }
     }
-    if (!version || Math.min(+createdAt, +at) < now - retention) return;
-    const targets = await tx.select({ ref: xReferences, account: socialAccounts, chat: access }).from(subs)
+    const timely = Math.min(+createdAt, +at) >= now - retention;
+    if ((!version || !timely) && !origin) return;
+    const targets = !version || !timely ? [] : await tx.select({ ref: xReferences, account: socialAccounts, chat: access }).from(subs)
       .innerJoin(xReferences, eq(xReferences.subscriptionId, subs.id)).innerJoin(access, and(eq(access.accountId, xReferences.accountId), eq(access.period, xReferences.period)))
       .innerJoin(socialAccounts, eq(socialAccounts.id, access.accountId)).innerJoin(workspaces, eq(workspaces.id, access.workspaceId))
       .innerJoin(organizations, eq(organizations.id, access.organizationId)).where(and(eq(subs.tag, event.tag), eq(subs.application, config.social.x.id),
@@ -57,12 +61,17 @@ export async function stageChat(db: Database, config: Config, raw: unknown) {
         eq(subs.externalId, user), eq(socialAccounts.externalId, user), eq(socialAccounts.provider, 'x'),
         eq(socialAccounts.status, 'connected'), eq(access.state, 'active'), eq(access.consent, version), eq(workspaces.status, 'active'),
         eq(organizations.status, 'active'))).orderBy(access.organizationId, access.accountId).for('share', { of: access });
-    if (!targets.length) return;
+    if (!targets.length && !origin) return;
     const vault = await createVault(config.encryptionKey);
     const deliveries = new Map<string, boolean>();
+    let originalEligible = false;
     for (const { ref, account, chat } of targets) {
       if (Math.min(+createdAt,+at) < Math.max(+ref.since,+chat.since) || !chatScopes.every(scope => account.scopes.includes(scope)) ||
           !(await entitlement(tx, ref.organizationId, config.mode)).inbox) continue;
+      if (origin?.accountId === account.id) {
+        if (origin.period !== chat.period) continue;
+        originalEligible = true;
+      }
       if (!deliveries.has(ref.organizationId)) {
         const [fresh] = await tx.insert(xOperations).values({ organizationId: ref.organizationId, externalId: user,
           application: config.social.x.id, operation: 'x_event', messageId: JSON.stringify([config.social.x.id, event.event_uuid]) })
@@ -71,10 +80,16 @@ export async function stageChat(db: Database, config: Config, raw: unknown) {
       }
       if (!deliveries.get(ref.organizationId)) continue;
       const scope = { id: crypto.randomUUID(), organizationId: ref.organizationId, workspaceId: ref.workspaceId, accountId: ref.accountId };
-      await tx.insert(items).values({ ...scope, externalId: user, period: chat.period, sequence: payload.id, conversation: payload.conversation_id,
+      await tx.insert(items).values({ ...scope, externalId: user, period: chat.period,
+        sequence: inbound ? payload.id : outboundQueue + payload.id, conversation: payload.conversation_id,
         request: payload.is_message_request, direction: inbound ? 'inbound' : 'outbound', createdAt, expiresAt: new Date(+createdAt + retention),
-        tag: event.tag, status: 'pending', encrypted: await vault.seal(JSON.stringify(payload), context(scope)) }).onConflictDoNothing();
+        tag: event.tag, targets: origin?.accountId === account.id ? [origin.id] : null,
+        status: 'pending', encrypted: await vault.seal(JSON.stringify(payload), context(scope)) }).onConflictDoNothing();
     }
+    // Exact authenticated bytes can settle offline. Without an authorized decoder, keep no reply body.
+    if (origin) await updateReplyContent(tx, vault, origin.id, 'sent', {
+      sequence: payload.id, deadline: originalEligible ? undefined : new Date(0), conversation: payload.conversation_id, period: origin.period,
+    });
   });
 }
 
@@ -144,14 +159,61 @@ export async function recordChange(tx: DatabaseTransaction, services: SocialServ
     targets, request: !!change.deleted, encrypted, createdAt, expiresAt }).onConflictDoNothing();
 }
 
-async function latestChange(tx: DatabaseTransaction, services: SocialServices, item: Item) {
+type Vault = SocialServices['vault'];
+async function latestChange(tx: DatabaseTransaction, vault: Vault, item: Item) {
   const [latest] = await tx.select().from(items).where(and(eq(items.accountId, item.accountId), eq(items.period, item.period),
     eq(items.conversation, item.conversation), eq(items.status, 'change'), gt(items.expiresAt, new Date()), arrayContains(items.targets, [item.sequence!]),
     sql`(${items.request} or ${items.direction} = ${item.direction})`))
     .orderBy(desc(items.request), desc(sql`${items.sequence}::numeric`)).limit(1);
   if (!latest) return;
   if (latest.request) return null;
-  return { sequence: latest.sequence!, value: JSON.parse(await services.vault.open(latest.encrypted, context(latest))) as { text: string } };
+  return { sequence: latest.sequence!, value: JSON.parse(await vault.open(latest.encrypted, context(latest))) as { text: string } };
+}
+
+export async function expireChatItem(tx: DatabaseTransaction, vault: Vault, item: Item) {
+  const expiresAt = new Date(+item.createdAt + retention);
+  if (expiresAt <= new Date() || (!item.sequence && !item.messageId)) {
+    await tx.delete(items).where(eq(items.id, item.id));
+    return;
+  }
+  await tx.update(items).set({ status: 'change', encrypted: await vault.seal('{}', context(item)), request: true,
+    sequence: item.sequence, targets: item.sequence ? [item.sequence] : null, expiresAt }).where(eq(items.id, item.id));
+}
+
+async function mergeReply(tx: DatabaseTransaction, vault: Vault, item: Item, sequence?: string, deadline?: Date) {
+  if (item.sequence && sequence && item.sequence !== sequence ||
+      !['sending','uncertain','sent'].includes(item.status)) return;
+  if (!item.sequence && sequence) {
+    const [occupied] = await tx.select({ id: items.id }).from(items).where(and(eq(items.accountId, item.accountId), eq(items.sequence, sequence)));
+    if (occupied) return;
+    item = { ...item, sequence };
+  }
+  const expiresAt = deadline && deadline < item.expiresAt ? deadline : item.expiresAt;
+  const change = item.sequence ? await latestChange(tx, vault, item) : undefined;
+  if (change === null) {
+    await tx.delete(items).where(eq(items.id, item.id));
+    return;
+  }
+  if (expiresAt <= new Date()) {
+    await expireChatItem(tx, vault, item);
+    return;
+  }
+  const newer = change && BigInt(change.sequence) > BigInt(item.targets?.[0] ?? 0);
+  if (change) await tx.delete(items).where(and(eq(items.accountId, item.accountId), eq(items.period, item.period),
+    eq(items.conversation, item.conversation), eq(items.status, 'change'), eq(items.request, false), arrayContains(items.targets, [item.sequence!])));
+  await tx.update(items).set({ status: 'sent', sequence: item.sequence, expiresAt,
+    ...(newer && { targets: [change.sequence], encrypted: await vault.seal(JSON.stringify(change.value), context(item)) }),
+  }).where(eq(items.id, item.id));
+}
+
+export async function updateReplyContent(tx: DatabaseTransaction, vault: Vault, id: string, outcome: 'sent' | 'failed' | 'uncertain',
+  match?: { sequence?: string; deadline?: Date; conversation?: string; period?: string | null }) {
+  const [item] = await tx.select().from(items).where(and(eq(items.id, id), eq(items.direction, 'outbound'),
+    match?.conversation ? eq(items.conversation, match.conversation) : undefined,
+    match?.period ? eq(items.period, match.period) : undefined)).for('update');
+  if (!item) return;
+  if (outcome === 'sent') await mergeReply(tx, vault, item, match?.sequence, match?.deadline);
+  else if (item.status === 'sending' || item.status === 'uncertain') await tx.update(items).set({ status: outcome }).where(eq(items.id, item.id));
 }
 
 async function apply(tx: DatabaseTransaction, services: SocialServices, item: Item, decoded: Decoded) {
@@ -161,24 +223,39 @@ async function apply(tx: DatabaseTransaction, services: SocialServices, item: It
     await recordChange(tx, services, item, { ...decoded, sequence: item.sequence! });
     return;
   }
-  const change = await latestChange(tx, services, item);
-  if (change === null) { await remove(); return; }
+  const expiresAt = decoded.expiresAt && decoded.expiresAt < item.expiresAt ? decoded.expiresAt : item.expiresAt;
   if (decoded.messageId) {
     const [existing] = await tx.select().from(items).where(and(eq(items.accountId, item.accountId), eq(items.direction, item.direction),
       eq(items.messageId, decoded.messageId))).for('update');
     if (existing) {
       await remove();
-      if (item.direction === 'outbound' && existing.conversation === item.conversation && existing.period === item.period) {
-        await finishSend(tx, existing.id, 'sent', item.sequence!);
+      if (item.direction === 'outbound' && (!item.targets || item.targets[0] === existing.id) &&
+          existing.conversation === item.conversation && existing.period === item.period &&
+          (!existing.sequence || existing.sequence === item.sequence)) {
+        await finishSend(tx, existing.id, 'sent');
+        await mergeReply(tx, services.vault, existing, item.sequence!, expiresAt);
       }
       return;
     }
   }
-  const expiresAt = decoded.expiresAt && decoded.expiresAt < item.expiresAt ? decoded.expiresAt : item.expiresAt;
-  if (expiresAt <= new Date()) { await remove(); return; }
+  // An echo known to be ours must not import the reply again after the original body is purged.
+  if (item.targets) { await remove(); return; }
+  const change = await latestChange(tx, services.vault, item);
+  if (change === null) { await remove(); return; }
+  if (expiresAt <= new Date()) {
+    await remove();
+    await recordChange(tx, services, item, { sequence: item.sequence!, deleted: [item.sequence!], text: '' });
+    return;
+  }
+  // An unrelated signed message must not replace a row already using the provider sequence.
+  if (item.direction === 'outbound' && (await tx.select({ id: items.id }).from(items)
+    .where(and(eq(items.accountId, item.accountId), eq(items.sequence, item.sequence!))).limit(1)).length) {
+    await remove();
+    return;
+  }
   if (change) await tx.delete(items).where(and(eq(items.accountId, item.accountId), eq(items.period, item.period),
     eq(items.status, 'change'), eq(items.request, false), arrayContains(items.targets, [item.sequence!])));
-  await tx.update(items).set({ claim: null, status: item.direction === 'inbound' ? 'received' : 'sent', messageId: decoded.messageId, expiresAt,
+  await tx.update(items).set({ claim: null, status: item.direction === 'inbound' ? 'received' : 'sent', sequence: item.sequence, messageId: decoded.messageId, expiresAt,
     targets: change ? [change.sequence] : null,
     encrypted: await services.vault.seal(JSON.stringify(change?.value ?? { text: decoded.text, attachment: decoded.attachment }), context(item)) }).where(eq(items.id, item.id));
 }
@@ -259,7 +336,8 @@ export async function processChat(db: Database, services: SocialServices, chat: 
       }
       const locked = await tx.select({ id: items.id }).from(items).where(owned).for('update');
       if (!locked.some(row => row.id === item.id)) return;
-      if (decoded.expiresAt && decoded.expiresAt <= new Date()) {
+      const providerSequence = sequence.startsWith(outboundQueue) ? sequence.slice(outboundQueue.length) : sequence;
+      if (item.direction === 'inbound' && decoded.expiresAt && decoded.expiresAt <= new Date()) {
         await tx.delete(items).where(owned);
         if (!decoded.edit && !decoded.deleted) for (const row of active) {
           await recordChange(tx, services, row.item, { sequence, deleted: [sequence], text: '' });
@@ -267,12 +345,12 @@ export async function processChat(db: Database, services: SocialServices, chat: 
         return;
       }
       if (item.direction === 'inbound' && !decoded.edit && !decoded.deleted &&
-          (!decoded.messageId || await latestChange(tx, services, item) === null || !await chargeReceipt(tx, services, item, decoded.messageId))) {
+          (!decoded.messageId || await latestChange(tx, services.vault, item) === null || !await chargeReceipt(tx, services, item, decoded.messageId))) {
         await tx.delete(items).where(owned);
         return;
       }
       for (const row of active) {
-        await apply(tx, services, row.item, decoded);
+        await apply(tx, services, providerSequence === sequence ? row.item : { ...row.item, sequence: providerSequence }, decoded);
         await publishEvent(tx, row.account, 'inbox.x.changed', { accountId: row.account.id });
       }
       await tx.delete(items).where(owned);

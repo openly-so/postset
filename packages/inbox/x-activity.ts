@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, lte, ne, or, sql } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNull, lte, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { credentialFor, type SocialServices } from '../application/social.ts';
 import { cancellation, rotateCleanup } from '../application/x-cleanup.ts';
@@ -9,7 +9,7 @@ import { organizations, socialAccounts, workspaces, xChatAccess, xChatItems, xOp
 import { credentialSchema, ProviderError } from '../social/provider.ts';
 import { chatScopes } from '../social/x.ts';
 import { chatEvents, consentVersion, numeric, publicEvents } from './x-consent.ts';
-import { context, retention } from './x-delivery.ts';
+import { expireChatItem, retention } from './x-delivery.ts';
 
 const endpoint = 'https://api.x.com/2/activity/subscriptions';
 const hour = 3600000;
@@ -269,15 +269,10 @@ export async function reconcileActivity(db: Database, services: SocialServices, 
   const oldest = new Date(+now - retention);
   await db.delete(xOperations).where(and(eq(xOperations.operation, 'x_event'), lte(xOperations.createdAt, oldest)));
   await db.transaction(async tx => {
-    // When the provider TTL is shorter than our replay window, retain only the sequence tombstone.
+    // Keep only an identifier for the remaining replay window, including replies awaiting their sequence.
     const expired = await tx.select().from(xChatItems).where(and(lte(xChatItems.expiresAt, now),
-      inArray(xChatItems.status, ['received','sent']), sql`${xChatItems.sequence} is not null`,
-      sql`${xChatItems.createdAt} > ${oldest.toISOString()}::timestamptz`)).for('update');
-    for (const row of expired) {
-      const sealed = await services.vault.seal('{}', context(row));
-      await tx.update(xChatItems).set({ status: 'change', encrypted: sealed, request: true, messageId: null,
-        targets: [row.sequence!], expiresAt: new Date(+row.createdAt + retention) }).where(eq(xChatItems.id, row.id));
-    }
+      inArray(xChatItems.status, ['received','sent']), gt(xChatItems.createdAt, oldest))).for('update');
+    for (const row of expired) await expireChatItem(tx, services.vault, row);
     await tx.delete(xChatItems).where(lte(xChatItems.expiresAt, now));
   });
   await db.update(xChatItems).set({ status: 'uncertain' }).where(and(eq(xChatItems.status, 'sending'), lte(xChatItems.createdAt, cutoff)));

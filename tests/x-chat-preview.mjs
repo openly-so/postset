@@ -2,22 +2,53 @@ import { build } from 'esbuild';
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 
-// Standalone visual fixture, never imported by the application. Press F2 to simulate a new sender.
+// Standalone visual fixture, never imported by the application.
 const js = await build({ loader: { '.html': 'text' }, jsx: 'automatic', bundle: true, write: false,
   define: { 'process.env.NODE_ENV': '"production"' }, stdin: { resolveDir: process.cwd(), loader: 'tsx', contents: `
     import {createRoot} from 'react-dom/client';
     import {XChat} from './apps/web/views/x-chat.tsx';
     import {WorkspaceRecovery} from './apps/web/views/workspace-lifecycle.tsx';
     import {realtimeEvent} from './apps/web/realtime.ts';
-    let choices=['11-22'];
+    let choices=['11-22'], newer=false, release;
+    const scenario=new URLSearchParams(location.search).get('reply');
+    const requests=[];
+    let receipt, sends=0;
+    window.replyFixture={requests, get sends(){return sends}, finish:()=>release?.()};
     window.addEventListener('keydown', e=>{
-      if(e.key==='F2') choices=['11-33','11-22']; else if(e.key==='F3') choices=['11-33']; else return;
+      if(e.key==='F2') choices=['11-33','11-22']; else if(e.key==='F3') choices=['11-33']; else if(e.key==='F4') newer=true; else return;
       window.dispatchEvent(new Event(realtimeEvent));
     });
+    const incoming=(id,text)=>({id,direction:'inbound',status:'received',text,createdAt:'2026-03-20T10:00:00Z'});
     window.fetch=async (url, opts)=>{
       const input=opts?.body ? JSON.parse(opts.body):{};
       if(url.endsWith('/conversations'))return Response.json(choices);
-      if(url.endsWith('/messages'))return Response.json([{id:'delivery',direction:'inbound',status:'received',text:input.conversation==='11-22'?'What time does the studio open?':'Do you offer evening classes?',createdAt:'2026-03-20T10:00:00Z'}]);
+      if(url.endsWith('/messages')){
+        const original=incoming('delivery',input.conversation==='11-22'?'What time does the studio open?':'Do you offer evening classes?');
+        if(scenario==='sentinel' && !input.before)return Response.json([...Array.from({length:50},(_,i)=>({
+          ...incoming('out-'+i,'Retained reply'), direction:'outbound',status:'sent',
+        })),original]);
+        return Response.json(newer ? [incoming('new-delivery','Is the studio open tomorrow?'),original] : [original]);
+      }
+      if(url.endsWith('/reply')){
+        requests.push(input);
+        if(receipt?.requestId===input.requestId){
+          if(input.id!==receipt.id || input.text!==receipt.text)return Response.json({message:'Reply identity changed.'},{status:409});
+          return Response.json({id:'local-reply',status:receipt.status});
+        }
+        if(input.checkOnly)return Response.json({status:'not_found'});
+        if(scenario==='lost-before' && requests.length===1) throw new TypeError('Synthetic request lost before arrival');
+        sends++;
+        receipt={...input,status: scenario==='failed' && sends===1 ? 'failed' : scenario==='uncertain' ? 'uncertain' :
+          scenario==='delayed' ? 'preparing' : 'sent'};
+        if(scenario==='delayed' || scenario==='lost') release=()=>{receipt.status='sent'};
+        if(scenario==='lost' && sends===1){
+          newer=true;
+          receipt.status='sending';
+          window.dispatchEvent(new Event(realtimeEvent));
+          throw new TypeError('Synthetic response lost');
+        }
+        return Response.json({id:'local-reply',status:receipt.status});
+      }
       if(url.endsWith('/workspace-trash'))return Response.json({workspaces:[]});
       if(url.endsWith('/workspace-transfers'))return Response.json({transfers:[]});
       if(url.endsWith('/organization/x-chat/unresolved'))return Response.json([{id:'00000000-0000-4000-8000-000000000001',accountId:'example-studio',createdAt:'2026-03-20T10:00:00Z'}]);
