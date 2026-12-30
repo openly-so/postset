@@ -17,6 +17,7 @@ import {
 } from '../social/provider.ts';
 import { publishEvent } from '../publishing/state.ts';
 import { tiktokCreator } from '../social/tiktok.ts';
+import { xGranted } from '../social/x.ts';
 import type { Capability } from '../contracts/capabilities.ts';
 import { attachmentFormatFor, attachmentFormats, type AttachmentFormat } from '../contracts/publishing-formats.ts';
 import { blueskyImageScope } from '../social/bluesky-config.ts';
@@ -238,7 +239,7 @@ function accountView<Row extends AccountState & { inboxEnabled: boolean; chatCon
       }) : capabilities.schedule;
   }
   return { ...account, canPublish: providerPublish.allowed && (!human.delegation || row.provider !== 'tiktok'),
-    needsMediaReconnect: row.provider === 'x' && providerPublish.allowed && !scopes.includes('media.write'),
+    needsMediaReconnect: row.provider === 'x' && providerPublish.allowed && !xGranted(scopes, ['media.write']),
     supportsInbox: !!client && !!(adapter?.inbox?.permits(scopes, client) || adapter?.directMessages?.permits(scopes, client, 'read')),
     capabilities, publishingFormats, usedBy,
     publicVideo: row.provider === 'youtube' && !!client?.allowPublicVideo };

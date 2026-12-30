@@ -3,7 +3,7 @@ import test from 'node:test';
 import { directPreuploadAccounts } from '../apps/api/cloudflare.ts';
 import { withDeliveryCache } from '../packages/database/request-cache.ts';
 import type { Preparation } from '../packages/social/provider.ts';
-import { deferred, encoded, flush, mockX, within, xCredential, xMedia } from './fixtures/x.ts';
+import { deferred, encoded, flush, mockX, within, xCredential, xMedia, xScopes } from './fixtures/x.ts';
 
 const first = new Uint8Array([1, 2, 3, 4]);
 const second = new Uint8Array([5, 6, 7, 8]);
@@ -19,6 +19,21 @@ test('X direct pre-upload accounts do not depend on the media engine binding', (
   const accounts = [{ provider: 'x' }, { provider: 'bluesky' }, { provider: 'facebook' }];
   assert.deepEqual(directPreuploadAccounts(accounts, false).map(account => account.provider), ['x']);
   assert.deepEqual(directPreuploadAccounts(accounts, true).map(account => account.provider), ['x', 'bluesky']);
+});
+
+test('X accepts the media scope alias for validation and pre-upload', async () => {
+  const media = [xMedia(first, 'asset-1')];
+  const mediaScopes = ['tweet.read', 'users.read', 'tweet.write', 'offline.access', 'media'];
+  const x = mockX({ upload: () => Response.json({ data: { id: '101' } }) });
+  assert.equal(x.adapter.validate('With image', media, mediaScopes), null);
+  assert.equal(x.adapter.validate('With image', media, xScopes), null);
+  assert.equal(x.adapter.validate('With image', media, ['tweet.read', 'tweet.write']), 'Reconnect X and grant media write access.');
+  await withDeliveryCache(async () => {
+    await x.adapter.preupload!({ accountId: 'account-media', accountGeneration: 1, externalId: '1',
+      credential: xCredential('token-media', mediaScopes), media });
+  });
+  assert.equal(x.uploads.length, 1);
+  assert.equal(x.uploads[0].token, 'token-media');
 });
 
 test('X prepare keeps the text-only path without upload requests', async () => {

@@ -6,7 +6,7 @@ import postgres from 'postgres';
 import { createDraft } from '../packages/application/drafts.ts';
 import { objectKey } from '../packages/application/media.ts';
 import { createVault, randomToken } from '../packages/auth/secrets.ts';
-import { listAccounts } from '../packages/application/social.ts';
+import { beginConnection, finishConnection, listAccounts } from '../packages/application/social.ts';
 import { loadCreditPolicy } from '../packages/billing/policy.ts';
 import { loadConfig } from '../packages/config/index.ts';
 import { connect } from '../packages/database/index.ts';
@@ -22,8 +22,9 @@ import { blueskyImageScope } from '../packages/social/bluesky-config.ts';
 import type { Credential } from '../packages/social/provider.ts';
 import type { Storage } from '../packages/storage/index.ts';
 import { dispatchImmediatePublish, preuploadDirectPublish, type DirectPublish } from '../apps/api/cloudflare.ts';
+import { xAdapter } from '../packages/social/x.ts';
 import { testJpeg } from './fixtures/jpeg.ts';
-import { deferred, encoded, mockX, within, xCredential, xScopes } from './fixtures/x.ts';
+import { deferred, encoded, mockX, within, xCredential, xMedia, xScopes } from './fixtures/x.ts';
 
 const database = process.env.POSTSET_TEST_DATABASE_URL;
 const origin = 'https://postset.x-preupload.fixture.invalid';
@@ -121,6 +122,39 @@ async function fixture(options: { requiresApproval?: boolean; x?: boolean; blues
     },
   };
 }
+
+test('X OAuth token with media scope connects, validates media, and pre-uploads without reconnect', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const mediaScopes = ['tweet.read', 'users.read', 'tweet.write', 'offline.access', 'media'];
+    const adapter = xAdapter(async input => {
+      const pathname = new URL(String(input)).pathname;
+      if (pathname === '/2/oauth2/token') return Response.json({ access_token: 'media-token', scope: mediaScopes.join(' '), expires_in: 3600 });
+      if (pathname === '/2/users/me') return Response.json({ data: { id: '42', name: 'Media', username: 'media' } });
+      throw new Error(`Unexpected X request: ${pathname}`);
+    });
+    const runtime = { config: f.config, vault: f.vault, adapters: { x: adapter } };
+    const login = new URL(await beginConnection(f.db, f.owner, f.workspace.id, 'x', runtime));
+    const connected = await finishConnection(f.db, f.owner, 'x', login.searchParams.get('state')!, 'example', runtime);
+    assert.ok(connected.accountId);
+    const accounts = (await listAccounts(f.db, f.owner, f.workspace.id, runtime)).accounts;
+    assert.equal(accounts.length, 1);
+    assert.equal(accounts[0].needsMediaReconnect, false);
+    assert.equal(accounts[0].canPublish, true);
+    const [row] = await f.db.select().from(socialAccounts).where(eq(socialAccounts.id, connected.accountId));
+    assert.deepEqual(row.scopes, mediaScopes);
+    assert.equal(adapter.validate('With image', [xMedia(defaultBytes, 'asset-1')], row.scopes), null);
+    const asset = await f.addAsset();
+    const x = mockX({ upload: () => Response.json({ data: { id: '101' } }) });
+    await withDeliveryCache(() => preuploadDirectPublish(f.db, f.vault, f.config, f.storage, undefined, {
+      accounts: [row], media: [asset], jobId,
+    }, x.adapter));
+    assert.equal(x.uploads.length, 1);
+    assert.equal(x.uploads[0].token, 'media-token');
+  } finally {
+    await f.cleanup();
+  }
+});
 
 test('X link pricing reserves the final destination cost before uploads and settles each attempt', { skip: !database }, async () => {
   const f = await fixture();

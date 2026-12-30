@@ -12,7 +12,7 @@ import type { Database, DatabaseTransaction } from '../database/index.ts';
 import { auditLogs, socialAccounts, socialOAuthAttempts, xChatAccess as access, xChatItems as items, xOperations as operations, xReferences, xSubscriptions as subs } from '../database/schema.ts';
 import { credentialSchema } from '../social/provider.ts';
 import { publishEvent } from '../publishing/state.ts';
-import { chatScopes } from '../social/x.ts';
+import { chatScopes, xGranted } from '../social/x.ts';
 import { acceptRequest, installKeys, connectedChat, recentChanges, Rejected, type Chat } from '../social/x-chat.ts';
 import { chatEvents, consentVersion, costOfDM, mayActivate, verifyActivityApp } from './x-consent.ts';
 import { context, recordChange, retention, sessionFor, updateReplyContent } from './x-delivery.ts';
@@ -60,7 +60,7 @@ export async function manageChat(db: Database, human: Human, input: Ids & { acti
       row.webhook === config.xActivity?.webhook && links.some(ref => ref.accountId === accountId &&
       ref.period === chat?.period && ref.subscriptionId === row.id)).length === 2;
     const removing = !!chat && resources.some(row => !links.some(ref => ref.subscriptionId === row.id && ref.accountId !== accountId));
-    const active = state === 'active' && configured && chat.consent === version && chatScopes.every(scope => account.scopes.includes(scope));
+    const active = state === 'active' && configured && chat.consent === version && xGranted(account.scopes, chatScopes);
     const response: Management = { configured, canManage, period: chat?.period,
       canReply: !human.delegation && active && subscribed && ['admin','editor','supervisor'].includes(workspace.role),
       state: state === 'active' && !active ? 'off' : state,
@@ -89,10 +89,10 @@ export async function manageChat(db: Database, human: Human, input: Ids & { acti
     const cost = await mayActivate(tx, organizationId, config);
     const period = crypto.randomUUID();
     let reusable = false;
-    if (account.credentials && chatScopes.every(scope => account.scopes.includes(scope))) {
+    if (account.credentials && xGranted(account.scopes, chatScopes)) {
       const sealed = await vault.open(account.credentials, `social:${workspaceId}:x:${account.externalId}`);
       const credential = credentialSchema.parse(JSON.parse(sealed));
-      reusable = chatScopes.every(scope => credential.scopes.includes(scope)) &&
+      reusable = xGranted(credential.scopes, chatScopes) &&
         (!!credential.refreshToken || credential.expiresAt > Date.now() + 120000);
     }
     const accessRow: typeof access.$inferInsert = { accountId, workspaceId, organizationId, period, application: config.social.x.id,
@@ -129,7 +129,7 @@ async function privateAccess(tx: DatabaseTransaction, human: Human, ids: Ids, se
   const result = await scoped(tx, human, ids, write ? 'compose' : 'read', services);
   const { account, chat, connected } = result;
   if (!connected || !chat || (chat.state !== 'active' && (chat.state !== 'paused' || write && !lastCredit)) || chat.consent !== consentVersion(services.config) ||
-    !chatScopes.every(scope => account.scopes.includes(scope))) throw new AppError(403, 'Direct messages are not active.');
+    !xGranted(account.scopes, chatScopes)) throw new AppError(403, 'Direct messages are not active.');
   const requireLinks = write && chat.state === 'active';
   const links = requireLinks ? await tx.select({ tag: subs.tag, event: subs.event }).from(xReferences)
     .innerJoin(subs, eq(subs.id, xReferences.subscriptionId)).where(and(eq(xReferences.accountId, account.id),
