@@ -14,12 +14,13 @@ import {
   workspaceMemberships, workspaces,
 } from '../packages/database/schema.ts';
 import { reviewPost, schedulePost } from '../packages/publishing/schedule.ts';
-import { dispatchImmediate } from '../packages/publishing/worker.ts';
+import { deliverPublication } from '../packages/publishing/worker.ts';
 import { blueskyProvider } from '../packages/social/bluesky.ts';
 import { blueskyImageScope } from '../packages/social/bluesky-config.ts';
 import type { Credential } from '../packages/social/provider.ts';
 import type { Storage } from '../packages/storage/index.ts';
-import { preuploadDirectPublish, type DirectPublish } from '../apps/api/cloudflare.ts';
+import { dispatchImmediatePublish, preuploadDirectPublish, type DirectPublish } from '../apps/api/cloudflare.ts';
+import { testJpeg } from './fixtures/jpeg.ts';
 import { deferred, encoded, mockX, within, xCredential, xScopes } from './fixtures/x.ts';
 
 const database = process.env.POSTSET_TEST_DATABASE_URL;
@@ -29,6 +30,14 @@ const pds = 'https://fixture.host.bsky.network';
 const did = 'did:plc:abcdefghijklmnopqrstuvwx';
 const defaultBytes = Uint8Array.from([1, 2, 3, 4]);
 const jobId = 'a0000000-0000-0000-0000-000000000000';
+
+function captureWaitUntil() {
+  const promises: Promise<unknown>[] = [];
+  return {
+    promises,
+    context: { waitUntil(promise: Promise<unknown>) { promises.push(promise); } },
+  };
+}
 
 async function makeKey() {
   const { privateKey } = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
@@ -215,7 +224,7 @@ test('X direct pre-upload generates variants through mediaForDestination when th
   }
 });
 
-test('X direct pre-upload and first-attempt direct delivery share one upload in the same request', { skip: !database }, async () => {
+test('direct dispatch starts X pre-upload before delivery and shares one upload', { skip: !database }, async () => {
   const f = await fixture();
   try {
     const asset = await f.addAsset();
@@ -226,6 +235,9 @@ test('X direct pre-upload and first-attempt direct delivery share one upload in 
     const draft = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body: 'Direct X post', mediaIds: [asset.id] });
     const services = { adapters: { x: x.adapter }, config: f.config, vault: f.vault, canNormalize: false };
     const runtime = { ...services, storage: f.storage, publishingEnabled: async () => true };
+    const queued: string[] = [];
+    const waits = captureWaitUntil();
+    let preupload: Promise<unknown> | undefined;
     try {
       await withRequestCache(async () => {
         await schedulePost(f.db, f.owner, draft.id, {
@@ -236,20 +248,196 @@ test('X direct pre-upload and first-attempt direct delivery share one upload in 
         assert.deepEqual(direct.accounts.map(item => item.id), [account.account.id]);
         const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
         assert.ok(known);
-        const preupload = withDeliveryCache(() => preuploadDirectPublish(f.db, f.vault, f.config, f.storage, undefined, direct, x.adapter));
-        const dispatch = dispatchImmediate(f.db, () => runtime, async () => assert.fail('direct post must not queue'), undefined, known);
+        const dispatch = dispatchImmediatePublish({
+          method: 'POST', path: '/api/v1/workspaces/7f1c/posts/9d2e/publish', status: 200,
+          queue: { async send(message) { queued.push(message.jobId); } },
+          db: f.db, vault: f.vault, config: f.config, storage: f.storage, context: waits.context,
+          direct, known, runtimeFor: () => runtime, injected: x.adapter,
+          onPreupload: promise => { preupload = promise; },
+        });
         await within(started.promise, 500, 'X upload start');
+        assert.ok(preupload);
         gate.resolve();
-        await Promise.all([preupload, dispatch]);
+        await Promise.all([dispatch, preupload]);
       });
     } finally {
       gate.resolve();
     }
+    assert.deepEqual(queued, []);
+    assert.equal(waits.promises.length, 1);
     assert.equal(x.uploads.length, 1);
     assert.equal(x.tweets.length, 1);
     assert.deepEqual(x.tweets[0].media, ['404']);
     const [target] = await f.db.select().from(postTargets).where(eq(postTargets.postId, draft.id));
     assert.equal(target.status, 'published');
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('direct dispatch keeps Bluesky pre-upload in the immediate path', { skip: !database }, async () => {
+  const f = await fixture({ x: false, bluesky: true });
+  try {
+    const asset = await f.addAsset();
+    const blueskyCredential: Credential = {
+      accessToken: 'fixture-bluesky', scopes: ['atproto', 'repo:app.bsky.feed.post?action=create', blueskyImageScope],
+      expiresAt: Date.now() + 3600000,
+    };
+    const blueskyAccount = await f.addBlueskyAccount(blueskyCredential);
+    const normalized = testJpeg(1);
+    let conversions = 0;
+    const engine = { async fetch(request: Request) {
+      assert.equal(new URL(request.url).pathname, '/jpeg-x-v1');
+      conversions++;
+      return new Response(normalized, { headers: { 'content-type': 'image/jpeg' } });
+    } };
+    let preuploads = 0;
+    let prepares = 0;
+    const bluesky = {
+      ...mockX().adapter, id: 'bluesky' as const, label: 'Bluesky',
+      publishScope: 'repo:app.bsky.feed.post?action=create',
+      validate: () => null,
+      preupload: async () => { preuploads++; },
+      prepare: async () => {
+        prepares++;
+        return { async request() { return { kind: 'published' as const, externalId: `at://${did}/app.bsky.feed.post/fixture` }; } };
+      },
+    };
+    const draft = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body: 'Bluesky direct', mediaIds: [asset.id] });
+    const services = { adapters: { bluesky }, config: f.config, vault: f.vault, canNormalize: true };
+    const runtime = { ...services, storage: f.storage, mediaEngine: engine, publishingEnabled: async () => true };
+    const queued: string[] = [];
+    const waits = captureWaitUntil();
+    let preupload: Promise<unknown> | undefined;
+    await withRequestCache(async () => {
+      await schedulePost(f.db, f.owner, draft.id, {
+        revision: 1, when: { type: 'now' }, destinations: [{ accountId: blueskyAccount.account.id, includeMedia: true }],
+      }, services);
+      const direct = await recall<DirectPublish>('direct-publish');
+      assert.ok(direct);
+      const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
+      assert.ok(known);
+      await dispatchImmediatePublish({
+        method: 'POST', path: '/api/v1/workspaces/7f1c/posts/9d2e/publish', status: 200,
+        queue: { async send(message) { queued.push(message.jobId); } },
+        db: f.db, vault: f.vault, config: f.config, storage: f.storage,
+        mediaEngine: { getByName: () => engine }, context: waits.context,
+        direct, known, runtimeFor: () => runtime, injected: bluesky,
+        onPreupload: promise => { preupload = promise; },
+      });
+      await preupload;
+    });
+    assert.deepEqual(queued, []);
+    assert.equal(waits.promises.length, 1);
+    assert.equal(conversions, 1);
+    assert.equal(preuploads, 1);
+    assert.equal(prepares, 1);
+    const [target] = await f.db.select().from(postTargets).where(eq(postTargets.postId, draft.id));
+    assert.equal(target.status, 'published');
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('expired known jobs queue without pre-upload and upload once on later delivery', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const asset = await f.addAsset();
+    const account = await f.addXAccount({ externalId: '1', token: 'expired-known-token' });
+    const x = mockX({ upload: () => Response.json({ data: { id: '606' } }) });
+    const draft = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body: 'Expired known job', mediaIds: [asset.id] });
+    const services = { adapters: { x: x.adapter }, config: f.config, vault: f.vault, canNormalize: false };
+    const runtime = { ...services, storage: f.storage, publishingEnabled: async () => true };
+    const queued: string[] = [];
+    const waits = captureWaitUntil();
+    let preupload: Promise<unknown> | undefined;
+    let jobId = '';
+    await withRequestCache(async () => {
+      await schedulePost(f.db, f.owner, draft.id, {
+        revision: 1, when: { type: 'now' }, destinations: [{ accountId: account.account.id, includeMedia: true }],
+      }, services);
+      const direct = await recall<DirectPublish>('direct-publish');
+      assert.ok(direct);
+      jobId = direct.jobId;
+      const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
+      assert.ok(known);
+      await dispatchImmediatePublish({
+        method: 'POST', path: '/api/v1/workspaces/7f1c/posts/9d2e/publish', status: 200,
+        queue: { async send(message) { queued.push(message.jobId); } },
+        db: f.db, vault: f.vault, config: f.config, storage: f.storage, context: waits.context,
+        direct, known: { ...known, createdAt: new Date(Date.now() - 20000) },
+        runtimeFor: () => runtime, injected: x.adapter,
+        onPreupload: promise => { preupload = promise; },
+      });
+    });
+    assert.deepEqual(queued, [jobId]);
+    assert.equal(preupload, undefined);
+    assert.equal(waits.promises.length, 0);
+    assert.equal(x.uploads.length, 0);
+    const [queuedTarget] = await f.db.select().from(postTargets).where(eq(postTargets.postId, draft.id));
+    assert.equal(queuedTarget.status, 'scheduled');
+    await deliverPublication(f.db, jobId, runtime);
+    assert.equal(x.uploads.length, 1);
+    assert.equal(x.tweets.length, 1);
+    assert.deepEqual(x.tweets[0].media, ['606']);
+    const [target] = await f.db.select().from(postTargets).where(eq(postTargets.postId, draft.id));
+    assert.equal(target.status, 'published');
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('no queue binding or non-eligible response starts no pre-upload', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const asset = await f.addAsset();
+    const account = await f.addXAccount({ externalId: '1', token: 'not-dispatched-token' });
+    const x = mockX();
+    const draft = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body: 'No immediate dispatch', mediaIds: [asset.id] });
+    const services = { adapters: { x: x.adapter }, config: f.config, vault: f.vault, canNormalize: false };
+    const runtime = { ...services, storage: f.storage, publishingEnabled: async () => true };
+    await withRequestCache(async () => {
+      await schedulePost(f.db, f.owner, draft.id, {
+        revision: 1, when: { type: 'now' }, destinations: [{ accountId: account.account.id, includeMedia: true }],
+      }, services);
+      const direct = await recall<DirectPublish>('direct-publish');
+      assert.ok(direct);
+      const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
+      assert.ok(known);
+      let captured: Promise<unknown> | undefined;
+      const noBindingWaits = captureWaitUntil();
+      await dispatchImmediatePublish({
+        method: 'POST', path: '/api/v1/workspaces/7f1c/posts/9d2e/publish', status: 200,
+        db: f.db, vault: f.vault, config: f.config, storage: f.storage, context: noBindingWaits.context,
+        direct, known, runtimeFor: () => runtime, injected: x.adapter,
+        onPreupload: promise => { captured = promise; },
+      });
+      assert.equal(captured, undefined);
+      assert.equal(noBindingWaits.promises.length, 0);
+
+      const queued: string[] = [];
+      const queue = { async send(message: { jobId: string }) { queued.push(message.jobId); } };
+      const nonEligible = [
+        { method: 'POST', path: '/api/v1/workspaces/7f1c/posts/9d2e/publish', status: 400 },
+        { method: 'GET', path: '/api/v1/workspaces/7f1c/posts/9d2e/publish', status: 200 },
+        { method: 'POST', path: '/api/v1/workspaces/7f1c/posts/9d2e/publish/extra', status: 200 },
+      ];
+      for (const request of nonEligible) {
+        const waits = captureWaitUntil();
+        await dispatchImmediatePublish({
+          ...request, queue, db: f.db, vault: f.vault, config: f.config, storage: f.storage, context: waits.context,
+          direct, known, runtimeFor: () => runtime, injected: x.adapter,
+          onPreupload: promise => { captured = promise; },
+        });
+        assert.equal(captured, undefined);
+        assert.equal(waits.promises.length, 0);
+      }
+      assert.deepEqual(queued, []);
+    });
+    assert.equal(x.uploads.length, 0);
+    assert.equal(x.tweets.length, 0);
+    const [target] = await f.db.select().from(postTargets).where(eq(postTargets.postId, draft.id));
+    assert.equal(target.status, 'scheduled');
   } finally {
     await f.cleanup();
   }
@@ -264,6 +452,8 @@ test('X direct delivery keeps a pre-upload failure cached and retries without a 
     const draft = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body: 'Failing X post', mediaIds: [asset.id] });
     const services = { adapters: { x: x.adapter }, config: f.config, vault: f.vault, canNormalize: false };
     const runtime = { ...services, storage: f.storage, publishingEnabled: async () => true };
+    const waits = captureWaitUntil();
+    let preupload: Promise<unknown> | undefined;
     await withRequestCache(async () => {
       await schedulePost(f.db, f.owner, draft.id, {
         revision: 1, when: { type: 'now' }, destinations: [{ accountId: account.account.id, includeMedia: true }],
@@ -272,9 +462,16 @@ test('X direct delivery keeps a pre-upload failure cached and retries without a 
       assert.ok(direct);
       const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
       assert.ok(known);
-      await withDeliveryCache(() => preuploadDirectPublish(f.db, f.vault, f.config, f.storage, undefined, direct, x.adapter));
-      await dispatchImmediate(f.db, () => runtime, async () => assert.fail('direct post must not queue'), undefined, known);
+      await dispatchImmediatePublish({
+        method: 'POST', path: '/api/v1/workspaces/7f1c/posts/9d2e/publish', status: 200,
+        queue: { async send() { assert.fail('direct post must not queue'); } },
+        db: f.db, vault: f.vault, config: f.config, storage: f.storage, context: waits.context,
+        direct, known, runtimeFor: () => runtime, injected: x.adapter,
+        onPreupload: promise => { preupload = promise; },
+      });
+      await preupload;
     });
+    assert.equal(waits.promises.length, 1);
     assert.equal(x.uploads.length, 1);
     assert.equal(x.tweets.length, 0);
     const [target] = await f.db.select().from(postTargets).where(eq(postTargets.postId, draft.id));

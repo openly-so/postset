@@ -152,6 +152,61 @@ export async function preuploadDirectPublish(db: Database, vault: Vault, config:
   await Promise.all(tasks);
 }
 
+export async function dispatchImmediatePublish(input: {
+  method: string;
+  path: string;
+  status: number;
+  queue?: { send(message: { jobId: string }): Promise<void> };
+  realtime?: RealtimeBinding;
+  db: Database;
+  vault: Vault;
+  config: Config;
+  storage?: Storage;
+  mediaEngine?: MediaBinding;
+  context: { waitUntil(promise: Promise<unknown>): void };
+  direct?: DirectPublish;
+  known?: { ids: string[]; createdAt: Date; hasVideo: boolean };
+  runtimeFor: (jobId: string) => Parameters<typeof deliverPublication>[2];
+  injected?: InjectedAdapters;
+  onPreupload?: (promise: Promise<unknown>) => void;
+}) {
+  const { method, path, status, queue, realtime, db, vault, config, storage, mediaEngine, context,
+    direct, known, runtimeFor, injected, onPreupload } = input;
+  if (!queue || !shouldDispatchNow(method, path, status)) return;
+  const startPreupload = direct && storage ? () => {
+    try {
+      let engine: MediaEngine | undefined;
+      if (mediaEngine) {
+        try {
+          const shard = parseInt(direct.jobId[0], 16) % 3 || 0;
+          engine = mediaEngine.getByName('media-' + shard);
+        } catch (error) {
+          console.error('Postset media preupload engine failed', { code: causeCode(error) });
+        }
+      }
+      const accounts = directPreuploadAccounts(direct.accounts, engine !== undefined);
+      if (!accounts.length) return;
+      const promise = withDeliveryCache(async () => {
+        try {
+          await preuploadDirectPublish(db, vault, config, storage, engine, { ...direct, accounts }, injected);
+        } catch (error) {
+          console.error('Postset media preupload failed', { code: causeCode(error) });
+        }
+      });
+      onPreupload?.(promise);
+      context.waitUntil(promise);
+    } catch (error) {
+      console.error('Postset media preupload failed', { code: causeCode(error) });
+    }
+  } : undefined;
+  await dispatchImmediate(db, runtimeFor, jobId => queue.send({ jobId }),
+    realtime && (() => fanoutRealtime(db, realtime)), known,
+    startPreupload ? directIds => {
+      if (directIds.includes(direct!.jobId)) startPreupload();
+    } : undefined);
+  if (realtime) await fanoutRealtime(db, realtime);
+}
+
 async function backgroundDatabase(config: ReturnType<typeof loadConfig>) {
   const vault = await createVault(config.encryptionKey, config.previousEncryptionKey);
   for (let attempt = 0; ; attempt++) {
@@ -207,43 +262,15 @@ export default {
       });
       const response = await app.fetch(request);
       const direct = await recall<DirectPublish>('direct-publish');
-      if (direct && storage) {
-        let engine: MediaEngine | undefined;
-        if (env.MEDIA_ENGINE) {
-          try {
-            const shard = parseInt(direct.jobId[0], 16) % 3 || 0;
-            engine = env.MEDIA_ENGINE.getByName('media-' + shard);
-          } catch (error) {
-            console.error('Postset media preupload engine failed', { code: causeCode(error) });
-          }
-        }
-        const accounts = directPreuploadAccounts(direct.accounts, engine !== undefined);
-        if (accounts.length) {
-          try {
-            preupload = withDeliveryCache(async () => {
-              try {
-                await preuploadDirectPublish(connection.db, vault, config, storage, engine, { ...direct, accounts });
-              } catch (error) {
-                console.error('Postset media preupload failed', { code: causeCode(error) });
-              }
-            });
-            context.waitUntil(preupload);
-          } catch (error) {
-            console.error('Postset media preupload failed', { code: causeCode(error) });
-          }
-        }
-      }
-      if (env.PUBLISH_QUEUE && shouldDispatchNow(request.method, path, response.status)) {
-        const queue = env.PUBLISH_QUEUE;
-        const db = connection.db;
-        const realtime = env.REALTIME;
-        dispatched = (async () => {
-          const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
-          await dispatchImmediate(db, jobId => publishingRuntime(db, vault, config, env, jobId), jobId => queue.send({ jobId }),
-            realtime && (() => fanoutRealtime(db, realtime)), known);
-          if (realtime) await fanoutRealtime(db, realtime);
-        })().catch(error => console.error('Postset immediate dispatch failed', { code: causeCode(error) }));
-      }
+      const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
+      dispatched = dispatchImmediatePublish({
+        method: request.method, path, status: response.status,
+        queue: env.PUBLISH_QUEUE, realtime: env.REALTIME,
+        db: connection.db, vault, config, storage, mediaEngine: env.MEDIA_ENGINE, context,
+        direct, known,
+        runtimeFor: jobId => publishingRuntime(connection.db, vault, config, env, jobId),
+        onPreupload: promise => { preupload = promise; },
+      }).catch(error => console.error('Postset immediate dispatch failed', { code: causeCode(error) }));
       return response;
     } catch (error) {
       const cause = error instanceof Error ? error.cause : undefined;
