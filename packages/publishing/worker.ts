@@ -193,7 +193,14 @@ export async function hasVideo(db: Database, jobId: string) {
  * Deliver fresh text and image jobs directly and hand everything else to the queue.
  * A failed direct delivery falls back to the queue, where claiming is idempotent.
  */
-export async function dispatchImmediate(
+export function dispatchImmediate(
+  db: Database, runtimeFor: (jobId: string) => Runtime, send: (jobId: string) => Promise<unknown>, afterClaim?: () => Promise<void>,
+  known?: { ids: string[]; createdAt: Date; hasVideo: boolean },
+) {
+  return withDeliveryCache(() => dispatchImmediateRun(db, runtimeFor, send, afterClaim, known));
+}
+
+async function dispatchImmediateRun(
   db: Database, runtimeFor: (jobId: string) => Runtime, send: (jobId: string) => Promise<unknown>, afterClaim?: () => Promise<void>,
   known?: { ids: string[]; createdAt: Date; hasVideo: boolean },
 ) {

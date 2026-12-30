@@ -1,11 +1,19 @@
 import { z } from 'zod';
 import twitterText from 'twitter-text';
-import { endpoint, exchangeToken, ProviderError, rejected, type Adapter, type InboxAdapter } from './provider.ts';
+import { tokenHash } from '../auth/secrets.ts';
+import { forget, lookup, memoize } from '../database/request-cache.ts';
+import { endpoint, exchangeToken, ProviderError, rejected, type Adapter, type Credential, type InboxAdapter, type MediaInfo, type PrepareMedia, type PublishResult } from './provider.ts';
 
 const api = 'https://api.x.com/2';
 const imageTypes = new Set(['image/jpeg', 'image/png', 'image/webp']);
-const resultId = z.object({ data: z.object({ id: z.string().regex(/^\d+$/) }) });
+const resultId = z.object({ data: z.object({ id: z.string().regex(/^\d+$/), expires_after_secs: z.number().nonnegative().optional() }) });
 const scopes = ['tweet.read', 'users.read', 'tweet.write', 'offline.access', 'media.write'];
+const imageLimit = 5_000_000;
+
+export function xImageIssue(media: MediaInfo[]) {
+  return media.some(item => !imageTypes.has(item.mimeType) || item.size > imageLimit)
+    ? 'X accepts JPG, PNG or WebP images up to 5 MB in this composer.' : null;
+}
 
 const mentionId = z.string().regex(/^[0-9]{1,19}$/);
 const mentionsSchema = z.object({
@@ -59,6 +67,116 @@ function xInbox(send: typeof fetch): InboxAdapter {
 }
 
 export function xAdapter(send: typeof fetch = (input, init) => fetch(input, init)): Adapter {
+  type PrepareFailure = Exclude<PublishResult, { kind: 'published' | 'outcome_unknown' }>;
+  type UploadOutcome = { mediaId: string; expiresAt?: number } | { failure: PrepareFailure };
+  type UploadState = { failure?: PrepareFailure };
+  type UploadLimiter = <T>(task: () => Promise<T>) => Promise<T>;
+  type BatchResult = { failure: PrepareFailure } | { outcomes: UploadOutcome[] };
+  const uploadLimitKey = 'x-media-upload-limit';
+
+  function failurePriority(failure: PrepareFailure) {
+    switch (failure.reason) {
+      case 'reauthorization_required': return 5;
+      case 'provider_rejected': return 4;
+      case 'provider_rate_limited': return 3;
+      case 'provider_unavailable': return 2;
+      case 'media_unavailable': return 1;
+      default: return 0;
+    }
+  }
+
+  function pickFailure(current: PrepareFailure | undefined, next: PrepareFailure): PrepareFailure {
+    if (!current) return next;
+    const difference = failurePriority(next) - failurePriority(current);
+    if (difference) return difference > 0 ? next : current;
+    if (current.kind === 'retry' && next.kind === 'retry' && current.reason === 'provider_rate_limited' &&
+        next.reason === 'provider_rate_limited' && (next.after ?? 0) > (current.after ?? 0)) return next;
+    return current;
+  }
+
+  function createUploadLimiter(max: number): UploadLimiter {
+    let active = 0;
+    const waiters: (() => void)[] = [];
+    return async task => {
+      if (active < max) active++;
+      else await new Promise<void>(resolve => waiters.push(resolve));
+      try { return await task(); }
+      finally {
+        const next = waiters.shift();
+        if (next) next();
+        else active--;
+      }
+    };
+  }
+
+  function uploadLimiter() {
+    return memoize(uploadLimitKey, async () => createUploadLimiter(2));
+  }
+
+  function uploadKey(accountId: string, accountGeneration: number, credentialHash: string, cacheKey: string, index: number) {
+    return `x-media-upload:${accountId}:${accountGeneration}:${credentialHash}:${cacheKey}:${index}`;
+  }
+
+  async function uploadImage(item: PrepareMedia, credential: Credential, limiter: UploadLimiter, state: UploadState): Promise<UploadOutcome> {
+    return limiter(async () => {
+      if (state.failure) return { failure: state.failure };
+      try {
+        const image = Buffer.from(await item.read()).toString('base64');
+        const response = await endpoint(send, api + '/media/upload', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${credential.accessToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ media: image, media_category: 'tweet_image' }),
+        });
+        if (!response.ok) {
+          const failure = rejected(response, false);
+          state.failure = pickFailure(state.failure, failure);
+          return { failure };
+        }
+        const data = resultId.parse(await response.json()).data;
+        return { mediaId: data.id,
+          ...(data.expires_after_secs !== undefined ? { expiresAt: Date.now() + data.expires_after_secs * 1000 } : {}) };
+      } catch {
+        const failure: PrepareFailure = { kind: 'retry', reason: 'media_unavailable' };
+        state.failure = pickFailure(state.failure, failure);
+        return { failure };
+      }
+    });
+  }
+
+  async function resolveUpload(item: PrepareMedia, index: number, credential: Credential, limiter: UploadLimiter,
+    state: UploadState, reuse?: { accountId: string; accountGeneration: number; credentialHash: string }): Promise<UploadOutcome> {
+    if (!reuse || !item.cacheKey) return uploadImage(item, credential, limiter, state);
+    const key = uploadKey(reuse.accountId, reuse.accountGeneration, reuse.credentialHash, item.cacheKey, index);
+    const existing = lookup<UploadOutcome>(key);
+    if (existing) {
+      const outcome = await existing;
+      if (!('mediaId' in outcome) || outcome.expiresAt === undefined || outcome.expiresAt > Date.now()) return outcome;
+      if (lookup(key) === existing) forget(key);
+    }
+    return memoize(key, () => uploadImage(item, credential, limiter, state));
+  }
+
+  async function uploadBatch(count: number, run: (position: number, state: UploadState) => Promise<UploadOutcome>): Promise<BatchResult> {
+    const outcomes = new Array<UploadOutcome>(count);
+    const state: UploadState = {};
+    let next = 0;
+    async function worker() {
+      while (!state.failure) {
+        const index = next++;
+        if (index >= count) return;
+        const outcome = await run(index, state);
+        outcomes[index] = outcome;
+        if ('failure' in outcome) {
+          state.failure = pickFailure(state.failure, outcome.failure);
+          return;
+        }
+        await Promise.resolve();
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(2, count) }, () => worker()));
+    return state.failure ? { failure: state.failure } : { outcomes };
+  }
+
   return {
     id: 'x', label: 'X', publishScope: 'tweet.write', inbox: xInbox(send),
     authorize(client, { redirect, state, challenge }) {
@@ -90,26 +208,47 @@ export function xAdapter(send: typeof fetch = (input, init) => fetch(input, init
     },
     validate(body, media, scopes) {
       if (!twitterText.parseTweet(body).valid) return 'X requires text within the standard post length limit.';
-      if (media.some(item => !imageTypes.has(item.mimeType) || item.size > 5_000_000)) return 'X accepts JPG, PNG or WebP images up to 5 MB in this composer.';
+      const issue = xImageIssue(media);
+      if (issue) return issue;
       if (media.length && !scopes.includes('media.write')) return 'Reconnect X and grant media write access.';
       return null;
     },
-    async prepare({ body, credential, media }) {
+    async preupload({ accountId, accountGeneration, credential, media }) {
+      if (!media.length || xImageIssue(media) || !credential.scopes.includes('tweet.write') ||
+          !credential.scopes.includes('media.write')) return;
+      const keyed = media.flatMap((item, index) => item.cacheKey ? [{ item, index }] : []);
+      if (!keyed.length) return;
+      const credentialHash = await tokenHash(credential.accessToken);
+      const limiter = await uploadLimiter();
+      await uploadBatch(keyed.length, (position, state) => {
+        const { item, index } = keyed[position];
+        return resolveUpload(item, index, credential, limiter, state,
+          { accountId, accountGeneration, credentialHash });
+      });
+    },
+    async prepare({ body, credential, media, accountId, accountGeneration, attempt }) {
       const headers = { Authorization: `Bearer ${credential.accessToken}`, 'Content-Type': 'application/json' };
-      const mediaIds: string[] = [];
-      for (const item of media) {
-        try {
-          const image = Buffer.from(await item.read()).toString('base64');
-          const response = await endpoint(send, api + '/media/upload', {
-            method: 'POST', headers, body: JSON.stringify({ media: image, media_category: 'tweet_image' }),
-          });
-          if (!response.ok) return rejected(response, false);
-          mediaIds.push(resultId.parse(await response.json()).data.id);
-        } catch {
-          return { kind: 'retry', reason: 'media_unavailable' };
+      const images: { mediaId: string; expiresAt?: number }[] = [];
+      if (media.length) {
+        const reuse = attempt === 1 && accountId !== undefined && accountGeneration !== undefined
+          ? { accountId, accountGeneration, credentialHash: await tokenHash(credential.accessToken) } : undefined;
+        const limiter = await uploadLimiter();
+        const batch = await uploadBatch(media.length, (index, state) =>
+          resolveUpload(media[index], index, credential, limiter, state, reuse));
+        if ('failure' in batch) return batch.failure;
+        for (const outcome of batch.outcomes) {
+          if ('failure' in outcome) return outcome.failure;
+          if (outcome.expiresAt !== undefined && outcome.expiresAt <= Date.now()) {
+            return { kind: 'retry', reason: 'media_unavailable' };
+          }
+          images.push(outcome);
         }
       }
       return { async request() {
+        if (images.some(image => image.expiresAt !== undefined && image.expiresAt <= Date.now())) {
+          return { kind: 'retry', reason: 'media_unavailable' };
+        }
+        const mediaIds = images.map(image => image.mediaId);
         try {
           const response = await endpoint(send, api + '/tweets', {
             method: 'POST', headers,

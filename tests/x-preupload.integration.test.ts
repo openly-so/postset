@@ -1,0 +1,408 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { eq } from 'drizzle-orm';
+import { migrate } from 'drizzle-orm/postgres-js/migrator';
+import postgres from 'postgres';
+import { createDraft } from '../packages/application/drafts.ts';
+import { objectKey } from '../packages/application/media.ts';
+import { createVault, randomToken } from '../packages/auth/secrets.ts';
+import { loadConfig } from '../packages/config/index.ts';
+import { connect } from '../packages/database/index.ts';
+import { withDeliveryCache, withRequestCache, recall } from '../packages/database/request-cache.ts';
+import {
+  blueskySessions, mediaAssets, organizations, organizationMemberships, postTargets, scheduledJobs, socialAccounts, users,
+  workspaceMemberships, workspaces,
+} from '../packages/database/schema.ts';
+import { reviewPost, schedulePost } from '../packages/publishing/schedule.ts';
+import { dispatchImmediate } from '../packages/publishing/worker.ts';
+import { blueskyProvider } from '../packages/social/bluesky.ts';
+import { blueskyImageScope } from '../packages/social/bluesky-config.ts';
+import type { Credential } from '../packages/social/provider.ts';
+import type { Storage } from '../packages/storage/index.ts';
+import { preuploadDirectPublish, type DirectPublish } from '../apps/api/cloudflare.ts';
+import { deferred, encoded, mockX, within, xCredential, xScopes } from './fixtures/x.ts';
+
+const database = process.env.POSTSET_TEST_DATABASE_URL;
+const origin = 'https://postset.x-preupload.fixture.invalid';
+const issuer = 'https://bsky.social';
+const pds = 'https://fixture.host.bsky.network';
+const did = 'did:plc:abcdefghijklmnopqrstuvwx';
+const defaultBytes = Uint8Array.from([1, 2, 3, 4]);
+const jobId = 'a0000000-0000-0000-0000-000000000000';
+
+async function makeKey() {
+  const { privateKey } = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  return { ...await crypto.subtle.exportKey('jwk', privateKey), alg: 'ES256', kid: 'fixture-key' };
+}
+
+async function fixture(options: { requiresApproval?: boolean; x?: boolean; bluesky?: boolean } = {}) {
+  const name = `postset_x_preupload_${crypto.randomUUID().replaceAll('-', '')}`;
+  const admin = postgres(database!, { max: 1 });
+  const url = new URL(database!);
+  url.pathname = name;
+  await admin.unsafe(`create database "${name}"`);
+  const { db, close } = connect(url.href, 5);
+  await migrate(db, { migrationsFolder: 'packages/database/migrations' });
+  const [owner] = await db.insert(users).values({
+    id: 'owner', name: 'Owner', email: 'owner@x-preupload.fixture.invalid', emailVerified: true,
+  }).returning();
+  const [organization] = await db.insert(organizations).values({ name: 'Studio', slug: 'studio', createdBy: owner.id }).returning();
+  await db.insert(organizationMemberships).values({ organizationId: organization.id, role: 'admin', userId: owner.id });
+  const [workspace] = await db.insert(workspaces).values({
+    organizationId: organization.id, name: 'Desk', slug: 'desk', timezone: 'UTC', createdBy: owner.id,
+    requiresApproval: options.requiresApproval ?? false,
+  }).returning();
+  const env: Record<string, string> = { APP_URL: origin, AUTH_SECRET: randomToken(), DATABASE_URL: url.href };
+  if (options.x !== false) { env.X_CLIENT_ID = 'fixture-x'; env.X_CLIENT_SECRET = 'fixture-x-secret'; }
+  if (options.bluesky) {
+    env.BLUESKY_PRIVATE_JWK = JSON.stringify(await makeKey());
+    env.BLUESKY_IMAGE_PERMISSIONS = 'true';
+  }
+  const config = loadConfig(env, 'node');
+  const vault = await createVault(randomToken());
+  const contents = new Map<string, Uint8Array<ArrayBuffer>>();
+  const storage: Storage = {
+    async get(key) {
+      const value = contents.get(key);
+      return value ? { size: value.length, stream: new Response(value).body! } : null;
+    },
+    async put(key, bytes) { contents.set(key, Uint8Array.from(bytes)); },
+    async delete(key) { contents.delete(key); },
+  };
+  async function addAsset(bytes: Uint8Array<ArrayBuffer> = defaultBytes, mimeType = 'image/jpeg', filename = 'photo.jpg') {
+    const sha256 = Buffer.from(await crypto.subtle.digest('SHA-256', bytes)).toString('hex');
+    const [asset] = await db.insert(mediaAssets).values({
+      workspaceId: workspace.id, organizationId: organization.id, createdBy: owner.id, filename, mimeType,
+      size: bytes.length, sha256, status: 'ready', expiresAt: new Date(Date.now() + 3600000),
+    }).returning();
+    contents.set(objectKey(asset), bytes);
+    return asset;
+  }
+  async function addXAccount(options: {
+    externalId?: string; token?: string; scopes?: string[]; credentialScopes?: string[]; expiresAt?: number;
+    status?: 'connected' | 'reauthorization_required' | 'disconnected';
+  } = {}) {
+    const externalId = options.externalId ?? '1';
+    const credential = xCredential(options.token ?? `fixture-x-${externalId}`, options.credentialScopes ?? xScopes, options.expiresAt);
+    const encrypted = await vault.seal(JSON.stringify(credential), `social:${workspace.id}:x:${externalId}`);
+    const [account] = await db.insert(socialAccounts).values({
+      provider: 'x', externalId, workspaceId: workspace.id, organizationId: organization.id,
+      label: `X ${externalId}`, username: `user-${externalId}`, scopes: options.scopes ?? credential.scopes,
+      status: options.status ?? 'connected', credentials: options.status === 'disconnected' ? null : encrypted,
+    }).returning();
+    return { account, credential, encrypted };
+  }
+  async function addBlueskyAccount(credential: Credential) {
+    const encrypted = await vault.seal(JSON.stringify(credential), `social:${workspace.id}:bluesky:${did}`);
+    const [account] = await db.insert(socialAccounts).values({
+      provider: 'bluesky', externalId: did, workspaceId: workspace.id, organizationId: organization.id,
+      label: 'Bluesky', username: 'fixture.bsky.social', scopes: credential.scopes,
+      status: 'connected', credentials: encrypted,
+    }).returning();
+    return { account, encrypted };
+  }
+  return {
+    db, close, admin, name, owner, organization, workspace, config, vault, storage, contents, addAsset, addXAccount, addBlueskyAccount,
+    async cleanup() {
+      await close();
+      await admin.unsafe(`drop database "${name}"`).catch(() => undefined);
+      await admin.end();
+    },
+  };
+}
+
+test('X direct pre-upload uses valid originals without MEDIA_ENGINE and skips unusable accounts', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const asset = await f.addAsset();
+    const valid = await f.addXAccount({ externalId: '1', token: 'valid-token' });
+    const expiring = await f.addXAccount({ externalId: '2', token: 'expiring-token', expiresAt: Date.now() + 1000 });
+    const missingScope = await f.addXAccount({
+      externalId: '3', token: 'missing-scope', scopes: ['tweet.read', 'users.read', 'tweet.write', 'offline.access'],
+    });
+    const missingCredentialScope = await f.addXAccount({
+      externalId: '4', token: 'missing-credential-scope',
+      credentialScopes: ['tweet.read', 'users.read', 'tweet.write', 'offline.access'],
+    });
+    const disconnected = await f.addXAccount({ externalId: '5', status: 'disconnected' });
+    const x = mockX({ upload: () => Response.json({ data: { id: '101' } }) });
+    await withDeliveryCache(() => preuploadDirectPublish(f.db, f.vault, f.config, f.storage, undefined, {
+      accounts: [valid.account, expiring.account, missingScope.account, missingCredentialScope.account, disconnected.account],
+      media: [asset], jobId,
+    }, x.adapter));
+    assert.equal(x.uploads.length, 1);
+    assert.equal(x.uploads[0].token, 'valid-token');
+    assert.equal(x.uploads[0].media, encoded(defaultBytes));
+    assert.equal(x.uploads[0].category, 'tweet_image');
+    assert.equal(x.tweets.length, 0);
+    const [stored] = await f.db.select().from(socialAccounts).where(eq(socialAccounts.id, expiring.account.id));
+    assert.equal(stored.refreshClaim, null);
+    assert.equal(stored.refreshUntil, null);
+    assert.equal(stored.status, 'connected');
+    assert.equal(stored.credentials, expiring.encrypted);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('X and Bluesky direct pre-upload remain independent when either config is missing or fails', { skip: !database }, async () => {
+  const withoutX = await fixture({ x: false, bluesky: true });
+  const withoutBluesky = await fixture({ x: true, bluesky: true });
+  try {
+    const asset = await withoutX.addAsset();
+    const xAccount = await withoutX.addXAccount({ externalId: '1' });
+    const blueskyCredential: Credential = {
+      accessToken: 'fixture-bluesky', scopes: ['atproto', 'repo:app.bsky.feed.post?action=create', blueskyImageScope],
+      expiresAt: Date.now() + 3600000,
+    };
+    const blueskyAccount = await withoutX.addBlueskyAccount(blueskyCredential);
+    let blueskyCalls = 0;
+    const x = mockX();
+    const bluesky = { ...x.adapter, id: 'bluesky' as const, label: 'Bluesky',
+      publishScope: 'repo:app.bsky.feed.post?action=create',
+      preupload: async () => { blueskyCalls++; } };
+    await withDeliveryCache(() => preuploadDirectPublish(withoutX.db, withoutX.vault, withoutX.config, withoutX.storage, undefined,
+      { accounts: [blueskyAccount.account, xAccount.account], media: [asset], jobId }, { bluesky, x: x.adapter }));
+    assert.equal(blueskyCalls, 1);
+    assert.equal(x.uploads.length, 0);
+
+    const secondAsset = await withoutBluesky.addAsset();
+    const secondX = await withoutBluesky.addXAccount({ externalId: '2', token: 'second-x-token' });
+    const secondBlueskyAccount = await withoutBluesky.addBlueskyAccount(blueskyCredential);
+    let failingBlueskyCalls = 0;
+    const failingBluesky = { ...x.adapter, id: 'bluesky' as const, label: 'Bluesky',
+      publishScope: 'repo:app.bsky.feed.post?action=create',
+      preupload: async () => { failingBlueskyCalls++; throw new Error('fixture bluesky failure'); } };
+    const secondXMock = mockX({ upload: () => Response.json({ data: { id: '202' } }) });
+    await withDeliveryCache(() => preuploadDirectPublish(withoutBluesky.db, withoutBluesky.vault, withoutBluesky.config,
+      withoutBluesky.storage, undefined, { accounts: [secondBlueskyAccount.account, secondX.account], media: [secondAsset], jobId },
+      { bluesky: failingBluesky, x: secondXMock.adapter }));
+    assert.equal(failingBlueskyCalls, 1);
+    assert.equal(secondXMock.uploads.length, 1);
+    assert.equal(secondXMock.uploads[0].token, 'second-x-token');
+  } finally {
+    await withoutX.cleanup();
+    await withoutBluesky.cleanup();
+  }
+});
+
+test('X direct pre-upload generates variants through mediaForDestination when the engine is available', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const large = new Uint8Array(5_000_004);
+    large.set([255, 216, 255, 217]);
+    const asset = await f.addAsset(large);
+    const account = await f.addXAccount({ externalId: '1' });
+    const normalized = Uint8Array.from([255, 216, 255, 217]);
+    let conversions = 0;
+    const engine = { async fetch(request: Request) {
+      assert.equal(new URL(request.url).pathname, '/jpeg-x-v1');
+      assert.equal(request.headers.get('content-type'), 'image/jpeg');
+      conversions++;
+      return new Response(normalized, { headers: { 'content-type': 'image/jpeg' } });
+    } };
+    const x = mockX({ upload: () => Response.json({ data: { id: '303' } }) });
+    await withDeliveryCache(() => preuploadDirectPublish(f.db, f.vault, f.config, f.storage, undefined,
+      { accounts: [account.account], media: [asset], jobId }, x.adapter));
+    assert.equal(x.uploads.length, 0);
+    await withDeliveryCache(() => preuploadDirectPublish(f.db, f.vault, f.config, f.storage, engine,
+      { accounts: [account.account], media: [asset], jobId }, x.adapter));
+    assert.equal(conversions, 1);
+    assert.equal(x.uploads.length, 1);
+    assert.equal(x.uploads[0].media, encoded(normalized));
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('X direct pre-upload and first-attempt direct delivery share one upload in the same request', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const asset = await f.addAsset();
+    const account = await f.addXAccount({ externalId: '1', token: 'direct-token' });
+    const started = deferred();
+    const gate = deferred();
+    const x = mockX({ upload: async () => { started.resolve(); await gate.promise; return Response.json({ data: { id: '404' } }); } });
+    const draft = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body: 'Direct X post', mediaIds: [asset.id] });
+    const services = { adapters: { x: x.adapter }, config: f.config, vault: f.vault, canNormalize: false };
+    const runtime = { ...services, storage: f.storage, publishingEnabled: async () => true };
+    try {
+      await withRequestCache(async () => {
+        await schedulePost(f.db, f.owner, draft.id, {
+          revision: 1, when: { type: 'now' }, destinations: [{ accountId: account.account.id, includeMedia: true }],
+        }, services);
+        const direct = await recall<DirectPublish>('direct-publish');
+        assert.ok(direct);
+        assert.deepEqual(direct.accounts.map(item => item.id), [account.account.id]);
+        const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
+        assert.ok(known);
+        const preupload = withDeliveryCache(() => preuploadDirectPublish(f.db, f.vault, f.config, f.storage, undefined, direct, x.adapter));
+        const dispatch = dispatchImmediate(f.db, () => runtime, async () => assert.fail('direct post must not queue'), undefined, known);
+        await within(started.promise, 500, 'X upload start');
+        gate.resolve();
+        await Promise.all([preupload, dispatch]);
+      });
+    } finally {
+      gate.resolve();
+    }
+    assert.equal(x.uploads.length, 1);
+    assert.equal(x.tweets.length, 1);
+    assert.deepEqual(x.tweets[0].media, ['404']);
+    const [target] = await f.db.select().from(postTargets).where(eq(postTargets.postId, draft.id));
+    assert.equal(target.status, 'published');
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('X direct delivery keeps a pre-upload failure cached and retries without a tweet', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const asset = await f.addAsset();
+    const account = await f.addXAccount({ externalId: '1', token: 'failure-token' });
+    const x = mockX({ upload: () => new Response(null, { status: 500 }) });
+    const draft = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body: 'Failing X post', mediaIds: [asset.id] });
+    const services = { adapters: { x: x.adapter }, config: f.config, vault: f.vault, canNormalize: false };
+    const runtime = { ...services, storage: f.storage, publishingEnabled: async () => true };
+    await withRequestCache(async () => {
+      await schedulePost(f.db, f.owner, draft.id, {
+        revision: 1, when: { type: 'now' }, destinations: [{ accountId: account.account.id, includeMedia: true }],
+      }, services);
+      const direct = await recall<DirectPublish>('direct-publish');
+      assert.ok(direct);
+      const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
+      assert.ok(known);
+      await withDeliveryCache(() => preuploadDirectPublish(f.db, f.vault, f.config, f.storage, undefined, direct, x.adapter));
+      await dispatchImmediate(f.db, () => runtime, async () => assert.fail('direct post must not queue'), undefined, known);
+    });
+    assert.equal(x.uploads.length, 1);
+    assert.equal(x.tweets.length, 0);
+    const [target] = await f.db.select().from(postTargets).where(eq(postTargets.postId, draft.id));
+    assert.equal(target.status, 'retrying');
+    const [job] = await f.db.select().from(scheduledJobs).where(eq(scheduledJobs.targetId, target.id));
+    assert.equal(job.status, 'pending');
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('X pre-upload is only recorded after an immediate image post without pending review or video', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const image = await f.addAsset();
+    const video = await f.addAsset(defaultBytes, 'video/mp4', 'clip.mp4');
+    const account = await f.addXAccount({ externalId: '1' });
+    const x = mockX();
+    const services = { adapters: { x: x.adapter }, config: f.config, vault: f.vault, canNormalize: false };
+    async function directAfter(run: () => Promise<unknown>) {
+      return withRequestCache(async () => { await run(); return recall<DirectPublish>('direct-publish'); });
+    }
+    const draft = await withRequestCache(async () => {
+      const created = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body: 'Attach only', mediaIds: [image.id] });
+      assert.equal(await recall('direct-publish'), undefined);
+      return created;
+    });
+    const immediate = await directAfter(() => schedulePost(f.db, f.owner, draft.id, {
+      revision: 1, when: { type: 'now' }, destinations: [{ accountId: account.account.id, includeMedia: true }],
+    }, services));
+    assert.deepEqual(immediate?.accounts.map(item => item.id), [account.account.id]);
+    assert.equal(immediate?.media.length, 1);
+    assert.equal(typeof immediate?.jobId, 'string');
+
+    const excluded = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body: 'Exclude media', mediaIds: [image.id] });
+    assert.equal(await directAfter(() => schedulePost(f.db, f.owner, excluded.id, {
+      revision: 1, when: { type: 'now' }, destinations: [{ accountId: account.account.id, includeMedia: false }],
+    }, services)), undefined);
+
+    const scheduled = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body: 'Later', mediaIds: [image.id] });
+    assert.equal(await directAfter(() => schedulePost(f.db, f.owner, scheduled.id, {
+      revision: 1, when: { type: 'scheduled', local: '2099-01-01T12:00' },
+      destinations: [{ accountId: account.account.id, includeMedia: true }],
+    }, services)), undefined);
+
+    const text = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body: 'Text only', mediaIds: [] });
+    assert.equal(await directAfter(() => schedulePost(f.db, f.owner, text.id, {
+      revision: 1, when: { type: 'now' }, destinations: [{ accountId: account.account.id, includeMedia: true }],
+    }, services)), undefined);
+
+    const [editor] = await f.db.insert(users).values({
+      id: 'editor', name: 'Editor', email: 'editor@x-preupload.fixture.invalid', emailVerified: true,
+    }).returning();
+    await f.db.insert(organizationMemberships).values({ organizationId: f.organization.id, role: 'member', userId: editor.id });
+    await f.db.insert(workspaceMemberships).values({
+      workspaceId: f.workspace.id, organizationId: f.organization.id, userId: editor.id, role: 'editor', accountScope: [account.account.id],
+    });
+    await f.db.update(workspaces).set({ requiresApproval: true }).where(eq(workspaces.id, f.workspace.id));
+    const reviewed = await createDraft(f.db, editor, { workspaceId: f.workspace.id, body: 'Needs review', mediaIds: [image.id] });
+    assert.equal(await directAfter(() => schedulePost(f.db, editor, reviewed.id, {
+      revision: 1, when: { type: 'now' }, destinations: [{ accountId: account.account.id, includeMedia: true }],
+    }, services)), undefined);
+    assert.equal(await directAfter(() => reviewPost(f.db, f.owner, reviewed.id, { decision: 'approve' }, services)), undefined);
+    await f.db.update(workspaces).set({ requiresApproval: false }).where(eq(workspaces.id, f.workspace.id));
+
+    const videoServices = { ...services, adapters: { x: { ...x.adapter, validate: () => null } } };
+    const withVideo = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body: 'With video', mediaIds: [video.id] });
+    assert.equal(await directAfter(() => schedulePost(f.db, f.owner, withVideo.id, {
+      revision: 1, when: { type: 'now' }, destinations: [{ accountId: account.account.id, includeMedia: true }],
+    }, videoServices)), undefined);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('real Bluesky and X adapters share direct pre-upload without cross-provider interference', { skip: !database }, async () => {
+  const f = await fixture({ x: true, bluesky: true });
+  try {
+    const asset = await f.addAsset();
+    const xAccount = await f.addXAccount({ externalId: '1', token: 'mixed-x-token' });
+    const flow = crypto.randomUUID();
+    const blueskyScopes = ['atproto', 'repo:app.bsky.feed.post?action=create', blueskyImageScope];
+    await f.db.insert(blueskySessions).values({
+      id: flow, workspaceId: f.workspace.id, organizationId: f.organization.id, did, attachedAt: new Date(),
+      encrypted: await f.vault.seal(JSON.stringify({
+        dpopJwk: await makeKey(), authMethod: { method: 'private_key_jwt', kid: 'fixture-key' },
+        tokenSet: { iss: issuer, sub: did, aud: pds, scope: blueskyScopes.join(' '), access_token: 'fixture-bluesky',
+          token_type: 'DPoP', expires_at: new Date(Date.now() + 3600000).toISOString() },
+      }), 'bluesky:session:' + flow),
+    });
+    const blueskyCredential: Credential = { accessToken: flow, scopes: blueskyScopes, expiresAt: Date.now() + 3600000 };
+    const blueskyAccount = await f.addBlueskyAccount(blueskyCredential);
+    const counts = { upload: 0, record: 0 };
+    let blobs = 0;
+    const bluesky = blueskyProvider(f.db, f.vault, f.config.bluesky!, async (input, init) => {
+      const request = new Request(input, init as RequestInit);
+      const target = new URL(request.url);
+      if (target.href === issuer + '/.well-known/oauth-authorization-server') {
+        return Response.json({ issuer, authorization_endpoint: issuer + '/authorize', token_endpoint: issuer + '/token',
+          pushed_authorization_request_endpoint: issuer + '/par', require_pushed_authorization_requests: true,
+          token_endpoint_auth_methods_supported: ['private_key_jwt'], token_endpoint_auth_signing_alg_values_supported: ['ES256'],
+          code_challenge_methods_supported: ['S256'], dpop_signing_alg_values_supported: ['ES256'],
+          response_types_supported: ['code'], grant_types_supported: ['authorization_code', 'refresh_token'],
+          authorization_response_iss_parameter_supported: true, client_id_metadata_document_supported: true });
+      }
+      assert.equal(target.origin, pds);
+      assert.equal(request.headers.get('authorization'), 'DPoP fixture-bluesky');
+      assert.ok(request.headers.get('dpop'));
+      if (target.pathname === '/xrpc/com.atproto.repo.uploadBlob') {
+        counts.upload++;
+        const payload = new Uint8Array(await request.arrayBuffer());
+        blobs++;
+        return Response.json({ blob: { $type: 'blob', ref: { $link: 'bafkfixture' + blobs }, mimeType: 'image/jpeg', size: payload.length } });
+      }
+      assert.equal(target.pathname, '/xrpc/com.atproto.repo.createRecord');
+      counts.record++;
+      return Response.json({ uri: `at://${did}/app.bsky.feed.post/fixture` });
+    }).adapter;
+    const x = mockX({ upload: () => Response.json({ data: { id: '505' } }) });
+    await withDeliveryCache(() => preuploadDirectPublish(f.db, f.vault, f.config, f.storage, undefined, {
+      accounts: [blueskyAccount.account, xAccount.account], media: [asset], jobId,
+    }, { bluesky, x: x.adapter }));
+    assert.equal(counts.upload, 1);
+    assert.equal(counts.record, 0);
+    assert.equal(x.uploads.length, 1);
+    assert.equal(x.uploads[0].token, 'mixed-x-token');
+    assert.equal(x.tweets.length, 0);
+  } finally {
+    await f.cleanup();
+  }
+});
