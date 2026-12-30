@@ -16,6 +16,7 @@ import { CalendarPage } from './calendar.tsx';
 import { InboxView } from './inbox.tsx';
 import { InboxLocked } from './inbox-locked.tsx';
 import { WorkspaceSetup } from './workspace-setup.tsx';
+import { WorkspaceRecovery } from './workspace-lifecycle.tsx';
 import { InviteDialog } from './members.tsx';
 import { setupKey } from './accounts.tsx';
 import { Settings, settingsSections, type Section } from './settings.tsx';
@@ -133,6 +134,7 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
   const [sunday, setSunday] = useState(localStorage.getItem(preferences + '.sunday') === 'true');
   const [hour12, setHour12] = useState(localStorage.getItem(preferences + '.hour12') === 'true');
   const organizationAdmin = identity.organization?.role === 'admin';
+  const [loaded, setLoaded] = useState(false);
   const workspace = workspaces.find(item => item.id === selected) ?? workspaces.find(item => item.status === 'active') ?? workspaces[0];
   const canWrite = workspace?.capabilities.createDraft.allowed ?? false;
   const inbox = workspace?.capabilities.inbox.allowed ?? false;
@@ -151,7 +153,7 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
       request<{ workspaces: Workspace[] }>('/api/v1/workspaces'),
       request<{ drafts: Draft[] }>('/api/v1/drafts'),
     ]).then(([space, content]) => {
-      if (current) { setWorkspaces(space.workspaces); setDrafts(content.drafts); }
+      if (current) { setWorkspaces(space.workspaces); setDrafts(content.drafts); setLoaded(true); }
     }).catch(reason => { if (current) setMessage(reason.message); });
     return () => { current = false; };
   }, [revision]);
@@ -231,6 +233,9 @@ export function Dashboard({ identity, rewrite, cloud, webhookDelivery, email }: 
   ] as { id: Page; title: string; icon: typeof Sun; badge?: number; quiet?: boolean }[];
 
   if (!workspace) {
+    if (loaded && organizationAdmin && identity.organization) return <main className="waiting"><Logo />
+      <WorkspaceRecovery organizationId={identity.organization.organizationId} revision={revision} changed={() => setRevision(value => value + 1)} />
+    </main>;
     return <main className="waiting"><Logo /><p role={message ? 'alert' : 'status'}>{message || 'Loading your workspace…'}</p></main>;
   }
   const shortName = workspace.name.split(/\s+/)[0];

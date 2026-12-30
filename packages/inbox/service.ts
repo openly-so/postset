@@ -56,6 +56,7 @@ export async function listInbox(db: Database, human: Human, filter: z.infer<type
     .leftJoin(inboxReadMarks, and(eq(inboxReadMarks.threadId, inboxThreads.id), eq(inboxReadMarks.userId, human.id)))
     .where(and(scope,
       filter.accountId ? eq(inboxThreads.accountId, filter.accountId) : undefined,
+      filter.kind ? eq(inboxThreads.kind, filter.kind) : undefined,
       view === 'done' || (!view && filter.status === 'resolved') ? isNotNull(inboxThreads.resolvedAt)
         : view || filter.status === 'open' ? isNull(inboxThreads.resolvedAt) : undefined,
       view === 'mine' ? assignedToCaller(human) : view === 'unassigned' ? unassignedThread : undefined,
@@ -311,14 +312,19 @@ export async function storeInbound(tx: DatabaseTransaction, account: Account, in
   const values = {
     accountId: account.id, workspaceId: account.workspaceId, organizationId: account.organizationId, externalId: threadExternalId,
     author: direct ? input.participant || input.author : input.author, snippet: input.body, updatedAt: input.createdAt,
-    kind: direct ? 'message' as const : account.provider === 'google_business' ? 'review' as const : target ? 'comment' as const : 'mention' as const,
+    kind: direct ? 'message' as const : account.provider === 'google_business' ? 'review' as const : target || input.reply ? 'comment' as const : 'mention' as const,
     postTargetId: target?.id,
   };
   const [created] = await tx.insert(inboxThreads).values(values).onConflictDoNothing().returning();
   const thread = created ?? (await tx.select().from(inboxThreads).where(and(eq(inboxThreads.accountId, account.id),
     eq(inboxThreads.externalId, threadExternalId))).for('update'))[0];
+  // A mention poll may win the race with a more specific signed reply.
+  if (!direct && input.reply && !created && (thread.kind === 'mention' || (!thread.postTargetId && target))) {
+    await tx.update(inboxThreads).set({ kind: 'comment', postTargetId: target?.id }).where(eq(inboxThreads.id, thread.id));
+  }
+  const parent = !direct && account.provider === 'x' && input.reply ? input.post : undefined;
   const insert = tx.insert(inboxMessages).values({
-    threadId: thread.id, accountId: account.id, workspaceId: account.workspaceId, organizationId: account.organizationId,
+    threadId: thread.id, accountId: account.id, workspaceId: account.workspaceId, organizationId: account.organizationId, replyExternalId: parent,
     externalId: direct ? dmId(input.id) : input.id, direction, text: input.body, author: input.author,
     status: direction === 'outbound' ? 'sent' : 'received', createdAt: input.createdAt,
     sentAt: direction === 'outbound' ? input.createdAt : null,
@@ -328,7 +334,12 @@ export async function storeInbound(tx: DatabaseTransaction, account: Account, in
     set: { text: input.body, author: input.author, createdAt: input.createdAt },
     setWhere: sql`${inboxMessages.direction} = 'inbound' and ${inboxMessages.createdAt} < ${input.createdAt.toISOString()}::timestamptz`,
   }) : insert.onConflictDoNothing()).returning({ id: inboxMessages.id });
-  if (!message) return false;
+  if (!message) {
+    if (parent) await tx.update(inboxMessages).set({ replyExternalId: parent }).where(and(
+      eq(inboxMessages.threadId, thread.id), eq(inboxMessages.externalId, input.id), eq(inboxMessages.direction, 'inbound'),
+      sql`(${inboxMessages.replyExternalId} is null or ${inboxMessages.replyExternalId}=${input.thread})`));
+    return false;
+  }
   const latest = input.createdAt >= thread.updatedAt;
   const reopen = direction === 'inbound' && (direct ? thread.resolvedAt && input.createdAt > thread.resolvedAt : latest);
   if (latest || reopen) {

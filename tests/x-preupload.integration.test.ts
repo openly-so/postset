@@ -6,11 +6,13 @@ import postgres from 'postgres';
 import { createDraft } from '../packages/application/drafts.ts';
 import { objectKey } from '../packages/application/media.ts';
 import { createVault, randomToken } from '../packages/auth/secrets.ts';
+import { listAccounts } from '../packages/application/social.ts';
+import { loadCreditPolicy } from '../packages/billing/policy.ts';
 import { loadConfig } from '../packages/config/index.ts';
 import { connect } from '../packages/database/index.ts';
 import { withDeliveryCache, withRequestCache, recall } from '../packages/database/request-cache.ts';
 import {
-  blueskySessions, mediaAssets, organizations, organizationMemberships, postTargets, scheduledJobs, socialAccounts, users,
+  blueskySessions, creditBuckets, creditReservations, mediaAssets, organizations, organizationMemberships, postTargets, scheduledJobs, socialAccounts, users,
   workspaceMemberships, workspaces,
 } from '../packages/database/schema.ts';
 import { reviewPost, schedulePost } from '../packages/publishing/schedule.ts';
@@ -119,6 +121,62 @@ async function fixture(options: { requiresApproval?: boolean; x?: boolean; blues
     },
   };
 }
+
+test('X link pricing reserves the final destination cost before uploads and settles each attempt', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const { account } = await f.addXAccount();
+    const asset = await f.addAsset();
+    const rates = { publish: 4, publishWithLink: 13 };
+    const policy = loadCreditPolicy(JSON.stringify({ version: 'sample', costs: { x: { ...rates, reply: 2 }, other: { publish: 7 } } }), 'cloud');
+    const responses = [400, 429, 201];
+    const x = mockX({ tweet: () => Response.json({ data: { id: '900' } }, { status: responses.shift() }) });
+    const runtime = { config: { ...f.config, mode: 'cloud' as const, policy }, adapters: { x: x.adapter },
+      vault: f.vault, storage: f.storage, publishingEnabled: async () => true };
+    assert.deepEqual((await listAccounts(f.db, f.owner, f.workspace.id, runtime)).publicationCosts, { x: rates });
+    const selfHosted = await listAccounts(f.db, f.owner, f.workspace.id, { ...runtime, config: f.config });
+    assert.equal(selfHosted.publicationCosts, undefined);
+    assert.ok(selfHosted.accounts[0].capabilities.publish.allowed);
+    const balance = async () => (await f.db.select().from(creditBuckets))[0].available;
+    const queue = async () => withRequestCache(async () => {
+      const draft = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body: 'Shared text', mediaIds: [asset.id] });
+      await schedulePost(f.db, f.owner, draft.id, { revision: 1, when: { type: 'now' },
+        destinations: [{ accountId: account.id, includeMedia: true, body: 'Read example.com' }] }, runtime);
+      assert.equal(await recall('direct-publish'), undefined);
+      const [target] = await f.db.select().from(postTargets).where(eq(postTargets.postId, draft.id));
+      const [job] = await f.db.select().from(scheduledJobs).where(eq(scheduledJobs.targetId, target.id));
+      return job;
+    });
+    const deliver = async (job: typeof scheduledJobs.$inferSelect) => {
+      await deliverPublication(f.db, job.id, runtime);
+      return (await f.db.select().from(postTargets).where(eq(postTargets.id, job.targetId)))[0];
+    };
+    await f.db.insert(creditBuckets).values({ organizationId: f.organization.id, key: 'sample', kind: 'standard',
+      granted: 13, available: 12, startsAt: new Date(Date.now() - 60000), expiresAt: new Date(Date.now() + 3600000) });
+    assert.equal((await deliver(await queue())).failure, 'insufficient_credits');
+    assert.equal(await balance(), 12);
+    assert.equal(x.uploads.length, 0);
+    assert.equal(x.tweets.length, 0);
+    assert.equal(await f.db.$count(creditReservations), 0);
+
+    await f.db.update(creditBuckets).set({ available: 13 });
+    assert.equal((await deliver(await queue())).failure, 'provider_rejected');
+    assert.equal(await balance(), 13);
+    const job = await queue();
+    assert.equal((await deliver(job)).status, 'retrying');
+    assert.equal(await balance(), 13);
+    await f.db.update(scheduledJobs).set({ dueAt: new Date(0) }).where(eq(scheduledJobs.id, job.id));
+    assert.equal((await deliver(job)).status, 'published');
+    await deliver(job);
+    assert.equal(await balance(), 0);
+    assert.equal(x.tweets.length, 3);
+    const reservations = await f.db.select().from(creditReservations);
+    assert.deepEqual(reservations.map(row => row.status).sort(), ['captured', 'released', 'released']);
+    assert.ok(reservations.every(row => row.cost === 13));
+  } finally {
+    await f.cleanup();
+  }
+});
 
 test('X direct pre-upload uses valid originals without MEDIA_ENGINE and skips unusable accounts', { skip: !database }, async () => {
   const f = await fixture();

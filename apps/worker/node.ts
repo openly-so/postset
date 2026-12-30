@@ -13,7 +13,7 @@ import { blueskyProvider } from '../../packages/social/bluesky.ts';
 import { localStorage } from '../../packages/storage/local.ts';
 import { nodeMediaEngine } from '../../packages/media/node.ts';
 import { s3Storage } from '../../packages/storage/index.ts';
-import { deliverReply, expireBusinessReviews, syncInbox } from '../../packages/inbox/worker.ts';
+import { deliverReply, expireBusinessReviews, syncInbox, syncXActivity } from '../../packages/inbox/worker.ts';
 import { deliverEmail } from '../../packages/email/index.ts';
 import { checkProviderPublications } from '../../packages/publishing/worker.ts';
 import { collectMetrics } from '../../packages/publishing/metrics.ts';
@@ -32,6 +32,7 @@ const queue = config.mode === 'self-hosted'
 const controller = new AbortController();
 for (const signal of ['SIGTERM', 'SIGINT'] as const) process.once(signal, () => controller.abort());
 let nextRateLimitCleanup = 0;
+let nextActivitySync = 0;
 try {
   while (!controller.signal.aborted) {
     try {
@@ -47,6 +48,10 @@ try {
       await syncInbox(db, { adapters, config, vault, mode: config.mode });
       await deliverReply(db, { adapters, config, vault, mode: config.mode });
       await expireBusinessReviews(db);
+      if (Date.now() >= nextActivitySync) {
+        nextActivitySync = Date.now() + 30000;
+        await syncXActivity(db, { adapters, config, vault, mode: config.mode });
+      }
       await purgeTrash(db, storage);
       await collectMetrics(db, { adapters: social, config, vault });
       await deliverPush(db, config.push, config.appUrl);

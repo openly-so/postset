@@ -1,4 +1,5 @@
 import { fingerprintRequest, type Idempotency } from '../../packages/application/idempotency.ts';
+import { chatAccount, chatAction, manageChat } from '../../packages/inbox/x-chat.ts';
 import { idempotencyKey } from '../../packages/contracts/idempotency.ts';
 import type { Vault } from '../../packages/auth/secrets.ts';
 import { OpenAPIHono } from '@hono/zod-openapi';
@@ -289,6 +290,11 @@ export function publicAccessRoutes(
         await limitInbox(agent, workspaceId);
         await deleteSavedReply(db, agent, workspaceId, replyId, mode);
         return { deleted: true };
+      });
+    tool('postset.manage_x_chat', 'Check, disable or request human authorization for X direct messages. Never returns messages or grants consent.',
+      { ...chatAccount.shape, action: chatAction, period: z.uuid().optional().describe('Current status period; required to disable an active grant.') }, async (args, agent) => {
+        if (args.action !== 'status') await limitInbox(agent, args.workspaceId);
+        return manageChat(db, agent, args, services);
       });
     tool('postset.list_inbox_threads', 'List Inbox conversations available to this agent', inboxFilters.shape,
       (args, agent) => listInbox(db, agent, args, mode));

@@ -901,11 +901,25 @@ button:disabled { cursor: not-allowed; }
 .ib-unread-badge { flex: 0 0 auto; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 99px; background: #ff4d2e; color: #fff; font-size: 11px; font-weight: 800; display: flex; align-items: center; justify-content: center; }
 .ib-list header { display: flex; align-items: baseline; justify-content: space-between; padding: 22px 18px 12px; }
 .ib-list h1 { margin: 0; font-size: 28px; font-weight: 800; letter-spacing: -.03em; }
+.ib-list > select.input { width: calc(100% - 36px); margin: 0 18px 12px; flex-shrink: 0; }
+.x-chat fieldset, .workspace-recovery fieldset { display: grid; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
+.workspace-recovery fieldset { border: 1px solid var(--line); padding: 14px; border-radius: 12px; }
+.workspace-recovery fieldset p { margin: 0; }
+.x-chat .field { min-width: 0; }
+.x-chat .input { max-width: 100%; }
 .ib-list header span { font-size: 12.5px; font-weight: 700; color: #475569; }
 .ib-search { display: flex; align-items: center; gap: 8px; margin: 0 18px 12px; height: 40px; padding: 0 6px 0 12px; border-radius: 12px; background: #f1f5f9; color: #64748b; }
 .ib-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; font: inherit; font-size: 13px; color: var(--c-ink); }
 .ib-sort { width: 30px; height: 30px; border-radius: 8px; border: 0; background: #fff; color: #0f172a; display: flex; align-items: center; justify-content: center; cursor: pointer; box-shadow: 0 1px 2px rgba(15, 23, 42, .08); }
 .ib-rows { overflow-y: auto; flex: 1; border-top: 1px solid #f1f5f9; }
+.ib-rows > .x-chat-button { margin: 8px 12px; max-width: calc(100% - 24px); white-space: normal; height: auto; min-height: 36px; overflow-wrap: anywhere; }
+.acc-row:has(.x-chat-button) { flex-wrap: wrap; }
+.modal.x-chat { width: min(520px, calc(100vw - 28px)); max-height: 90dvh; overflow-y: auto; overflow-wrap: anywhere; }
+.x-chat-log { display: grid; gap: 14px; max-height: 36dvh; overflow-y: auto; }
+.x-chat-log p { white-space: pre-wrap; }
+.x-chat form { display: grid; gap: 10px; }
+.x-chat textarea { min-height: 80px; resize: vertical; font-size: 16px; }
+.x-chat .btn { height: auto; min-height: 36px; white-space: normal; }
 .ib-row { display: flex; gap: 12px; align-items: flex-start; width: 100%; padding: 12px 16px; border: 0; border-bottom: 1px solid #f1f5f9; background: #fff; text-align: left; font: inherit; color: inherit; cursor: pointer; box-shadow: inset 3px 0 transparent; }
 .ib-row:hover { background: #fafafa; }
 .ib-row.chosen { background: #fff8f5; box-shadow: inset 3px 0 #ff4d2e; }

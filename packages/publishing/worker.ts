@@ -11,6 +11,7 @@ import type { PublishResult } from '../social/provider.ts';
 import { getPostMedia } from './schedule.ts';
 import { publishEvents, syncPostState } from './state.ts';
 import { reconcileCredits, reserveCredits, settleCredits } from '../billing/usage.ts';
+import { publicationCost } from '../billing/publication.ts';
 import { providerMediaUrl } from '../media/provider-link.ts';
 import { attachmentFormatFor } from '../contracts/publishing-formats.ts';
 import { withDeliveryCache } from '../database/request-cache.ts';
@@ -327,11 +328,41 @@ async function deliverPublicationRun(db: Database, jobId: string, runtime: Runti
     return;
   }
   const policy = runtime.config.policy;
-  const cost = policy?.costs[account.provider]?.publish;
+  const cost = publicationCost(policy?.costs, account.provider, claimed.target.body);
   if (runtime.config.mode === 'cloud' && cost === undefined) {
     await finishClaim(db, claimed.job, { kind: 'failed', reason: 'publishing_disabled' });
     return;
   }
+  // X may upload images or refresh OAuth during preparation. Hold the link price first.
+  const reserveFirst = account.provider === 'x' && cost !== policy?.costs.x?.publish;
+  const authorize = (phase: 'prepare' | 'send') => db.transaction(async tx => {
+    const locked = await lockedJob(tx, jobId);
+    const now = new Date();
+    if (!locked || locked.job.lease !== claimed.lease || !locked.job.leaseUntil || locked.job.leaseUntil <= now) return false;
+    const denied = await actorCanPublish(tx, locked, true);
+    if (denied) {
+      await finish(tx, locked, { kind: 'failed', reason: denied }, now);
+      return false;
+    }
+    const current = await socialAccountById(tx, account.id, { inTransaction: true });
+    if (!current || current.generation !== account.generation || current.status !== 'connected') {
+      await finish(tx, locked, { kind: 'failed', reason: 'reauthorization_required' }, now);
+      return false;
+    }
+    if ((phase === 'prepare' || !reserveFirst) && policy && cost && !await reserveCredits(tx, {
+      id: claimed.lease, subjectId: locked.target.id, organizationId: locked.workspace.organizationId,
+      operation: 'publish', provider: account.provider, policy: policy.version, cost,
+    })) {
+      await finish(tx, locked, { kind: 'failed', reason: 'insufficient_credits' }, now);
+      return false;
+    }
+    if (phase === 'prepare') return true;
+    // From this point recovery must assume the provider may have performed the publish.
+    await tx.update(scheduledJobs).set({ leaseUntil: new Date(Date.now() + leaseMs) }).where(eq(scheduledJobs.id, jobId));
+    await tx.update(publishAttempts).set({ status: 'request_sent' }).where(eq(publishAttempts.id, claimed.lease));
+    return true;
+  });
+  if (reserveFirst && !await authorize('prepare')) return;
   const token = await credentialFor(db, account, adapter, client, runtime.vault);
   if (token.kind !== 'ready') {
     await finishClaim(db, claimed.job, token.kind === 'wait'
@@ -384,33 +415,7 @@ async function deliverPublicationRun(db: Database, jobId: string, runtime: Runti
     await finishClaim(db, claimed.job, prepared);
     return;
   }
-  const allowed = await db.transaction(async tx => {
-    const locked = await lockedJob(tx, jobId);
-    const now = new Date();
-    if (!locked || locked.job.lease !== claimed.lease || !locked.job.leaseUntil || locked.job.leaseUntil <= now) return false;
-    const denied = await actorCanPublish(tx, locked, true);
-    if (denied) {
-      await finish(tx, locked, { kind: 'failed', reason: denied }, now);
-      return false;
-    }
-    const current = await socialAccountById(tx, account.id, { inTransaction: true });
-    if (!current || current.generation !== account.generation || current.status !== 'connected') {
-      await finish(tx, locked, { kind: 'failed', reason: 'reauthorization_required' }, now);
-      return false;
-    }
-    if (policy && cost && !await reserveCredits(tx, {
-      id: claimed.lease, subjectId: locked.target.id, organizationId: locked.workspace.organizationId,
-      operation: 'publish', provider: account.provider, policy: policy.version, cost,
-    })) {
-      await finish(tx, locked, { kind: 'failed', reason: 'insufficient_credits' }, now);
-      return false;
-    }
-    // From this point recovery must assume the provider may have performed the publish.
-    await tx.update(scheduledJobs).set({ leaseUntil: new Date(Date.now() + leaseMs) }).where(eq(scheduledJobs.id, jobId));
-    await tx.update(publishAttempts).set({ status: 'request_sent' }).where(eq(publishAttempts.id, claimed.lease));
-    return true;
-  });
-  if (!allowed) return;
+  if (!await authorize('send')) return;
   const result = await prepared.request();
   await finishClaim(db, claimed.job, result);
 }

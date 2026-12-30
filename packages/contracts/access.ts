@@ -4,6 +4,7 @@ import { id } from './identity.ts';
 export const scopes = [
   'workspaces:read', 'social_accounts:read', 'posts:read', 'posts:write', 'posts:schedule', 'posts:publish',
   'media:read', 'media:write', 'inbox:read', 'inbox:reply', 'inbox:assign', 'inbox:resolve',
+  'inbox:x_manage',
 ] as const;
 export type Scope = typeof scopes[number];
 

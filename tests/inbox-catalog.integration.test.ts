@@ -10,14 +10,17 @@ import { issueMaintenanceToken } from '../packages/application/identity.ts';
 import { createVault, randomToken, tokenHash } from '../packages/auth/secrets.ts';
 import { loadConfig } from '../packages/config/index.ts';
 import { connect } from '../packages/database/index.ts';
-import { inboxMessages, inboxSync, inboxThreads, organizationMemberships, organizations, socialAccounts, users, workspaceMemberships } from '../packages/database/schema.ts';
+import { billingCustomers, billingSubscriptions, creditBuckets, inboxMessages, inboxSync, inboxThreads, organizationMemberships,
+  organizations, planPrices, socialAccounts, users, workspaceMemberships, xChatItems, xReferences, xSubscriptions } from '../packages/database/schema.ts';
+import { reserveCredits, settleCredits } from '../packages/billing/usage.ts';
+import { stageChat } from '../packages/inbox/x-delivery.ts';
 import { storeInbound } from '../packages/inbox/service.ts';
 import { deliverReply, syncInbox } from '../packages/inbox/worker.ts';
 import { blueskyChatScopes } from '../packages/social/bluesky-chat.ts';
 import { blueskyImageScope } from '../packages/social/bluesky-config.ts';
 import { blueskyMetadata, blueskyProvider } from '../packages/social/bluesky.ts';
 import { metaAdapter } from '../packages/social/meta.ts';
-import { xAdapter } from '../packages/social/x.ts';
+import { chatScopes, xAdapter } from '../packages/social/x.ts';
 
 const database = process.env.POSTSET_TEST_DATABASE_URL;
 const origin = 'http://localhost:3000';
@@ -39,7 +42,8 @@ test('workspace Inbox catalog delivers private messages and enforces REST and MC
   const environment = { APP_URL: origin, AUTH_SECRET: randomToken(), DATABASE_URL: url.href,
     META_APP_ID: 'fixture', META_APP_SECRET: 'fixture', META_INBOX_PERMISSIONS: 'true',
     X_CLIENT_ID: 'fixture', X_CLIENT_SECRET: 'fixture' };
-  const config = loadConfig({ ...environment, META_MESSAGING_PERMISSIONS: 'true' }, 'node');
+  const config = loadConfig({ ...environment, META_MESSAGING_PERMISSIONS: 'true', X_ACTIVITY_WEBHOOK_ID: '55', X_CHAT_ENABLED: 'true',
+    X_CHAT_CLIENT_APP_ID: '12', X_CHAT_OWNER_USER_ID: '44', X_CHAT_OWNER_SIGNING_KEY_VERSION: '1', X_CHAT_OWNER_KEYS_BASE64: 'Zml4dHVyZQ==' }, 'node');
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const now = new Date(Date.now() - 60000);
   const updated_time = now.toISOString();
@@ -445,11 +449,11 @@ test('workspace Inbox catalog delivers private messages and enforces REST and MC
         { id: string; clientId: string; name: string }>;
     }
     const studio = (role = 'supervisor', accountScope: string[] | null = null) => [{ workspaceId: workspace.id, role, accountScope }];
-    async function connectAgent(registered: { id: string; clientId: string }) {
+    async function connectAgent(registered: { id: string; clientId: string }, allowed = scopes, instance = app) {
       const verifier = randomToken(48);
       const { nonce } = await expect(call(api + '/agents/consent', owner, {
         response_type: 'code', client_id: registered.clientId, redirect_uri: redirect, resource, code_challenge_method: 'S256',
-        code_challenge: Buffer.from(await tokenHash(verifier), 'hex').toString('base64url'), scope: scopes.join(' '),
+        code_challenge: Buffer.from(await tokenHash(verifier), 'hex').toString('base64url'), scope: allowed.join(' '),
       }));
       const consent = await expect(call(api + '/agents/' + registered.id + '/authorize', owner, { nonce }));
       const token = await expect(app.request(origin + '/oauth/token', { method: 'POST', body: new URLSearchParams({
@@ -461,7 +465,7 @@ test('workspace Inbox catalog delivers private messages and enforces REST and MC
         async fetch(input, init) {
           const headers = new Headers(init?.headers);
           headers.set('authorization', 'Bearer ' + token.access_token);
-          return app.fetch(new Request(input, { ...init, headers }));
+          return instance.fetch(new Request(input, { ...init, headers }));
         },
       }));
       async function tool(name: string, args: Record<string, unknown>, error?: string) {
@@ -479,6 +483,182 @@ test('workspace Inbox catalog delivers private messages and enforces REST and MC
     const thread = async (id = dm.id) => (await db.select().from(inboxThreads).where(eq(inboxThreads.id, id)))[0];
     const publicPath = conversations + '/' + publicThread.id;
     await expect(call(dmPath + '/resolve', owner, { resolved: false }), 204);
+
+    const management = ['inbox:x_manage'];
+    const settings = await connectAgent(await agent('Settings only', studio('supervisor', [publicAccount.id]), management), management);
+    try {
+      const ids = { workspaceId: workspace.id, accountId: publicAccount.id };
+      const path = `${api}/workspaces/${workspace.id}/accounts/${publicAccount.id}/x-chat`;
+      const interactive = await expect(call(path, owner));
+      assert.ok(interactive.consent);
+      assert.equal(interactive.cost, undefined);
+      const state = await settings.tool('manage_x_chat', { ...ids, action: 'status' });
+      assert.equal(state.state, 'off');
+      assert.ok(!('consent' in state) && !('cost' in state));
+      const requested = await settings.tool('manage_x_chat', { ...ids, action: 'enable' });
+      assert.equal(new URL(requested.url).origin, origin);
+      assert.equal(new URL(requested.url).searchParams.get('xChat'), publicAccount.id);
+      assert.equal((await expect(call(path, owner))).state, 'off');
+      await settings.tool('list_inbox_threads', { workspaceId: workspace.id }, 'insufficient_scope');
+      await expect(call(path + '/messages', owner), 403);
+      assert.equal((await settings.tool('manage_x_chat', { ...ids, action: 'disable' })).state, 'off');
+      // An existing grant still needs fresh human consent. Management alone cannot read or send.
+      await db.update(socialAccounts).set({ scopes: chatScopes, credentials: await vault.seal(JSON.stringify({
+        accessToken: 'fixture', scopes: chatScopes, expiresAt: Date.now() + 3600000,
+      }), `social:${workspace.id}:x:300`) }).where(eq(socialAccounts.id, publicAccount.id));
+      const active = await expect(call(path, owner, { action: 'enable', consent: interactive.consent }));
+      assert.equal(active.state, 'active');
+      assert.equal(active.cost, undefined);
+      assert.equal(active.url, undefined);
+      assert.deepEqual(await expect(call(path + '/conversations', owner, { period: active.period })), []);
+      const current = await settings.tool('manage_x_chat', { ...ids, action: 'status' });
+      assert.equal(current.period, active.period);
+      assert.equal(current.canReply, false);
+      assert.equal(current.sync, 'syncing');
+      await expect(call(path + '/messages', viewer), 403);
+      assert.deepEqual(await expect(call(path + '/messages', owner, { period: current.period, conversation: '11-22' })), []);
+      await expect(call(path + '/reply', owner, { id: crypto.randomUUID(), requestId: crypto.randomUUID(), text: 'not sent' }), 409);
+      await expect(call(path + '/accept', owner, { id: crypto.randomUUID(), confirm: true }), 409);
+      await expect(call(path + '/history', owner, { id: crypto.randomUUID(), confirm: true }), 409);
+      await expect(call(path, owner, { action: 'enable', consent: interactive.consent }), 409);
+      const disable = { ...ids, action: 'disable', period: current.period };
+      assert.equal((await settings.tool('manage_x_chat', disable)).state, 'off');
+      assert.equal((await settings.tool('manage_x_chat', disable)).state, 'off');
+      await expect(call(path + '/messages', owner), 403);
+      const fresh = await expect(call(path, owner));
+      await expect(call(path, owner, { action: 'enable', consent: fresh.consent }));
+      await expect(call(path, owner, { action: 'disable', period: current.period }), 409);
+      assert.equal((await settings.tool('manage_x_chat', { ...ids, action: 'status' })).state, 'active');
+      await db.update(socialAccounts).set({ status: 'disconnected', credentials: null }).where(eq(socialAccounts.id, publicAccount.id));
+      assert.equal((await settings.tool('manage_x_chat', { ...ids, action: 'status' })).state, 'off');
+      await db.update(socialAccounts).set({ status: 'connected', scopes: publicAccount.scopes, credentials: publicAccount.credentials }).where(eq(socialAccounts.id, publicAccount.id));
+    } finally { await settings.close(); }
+
+    const cloud = { ...config, mode: 'cloud' as const, encryptionKey: randomToken(), policy: { version: 'test', costs: { x: { publish: 3 } } },
+      xActivityApp: { clientId: 'fixture', appId: '12', webhookId: '55', bearerToken: 'app-only' } };
+    t.mock.method(globalThis, 'fetch', async (input: string, init: RequestInit) => {
+      assert.equal(new URL(input).pathname, '/2/webhooks');
+      assert.equal(new Headers(init.headers).get('authorization'), 'Bearer app-only');
+      return Response.json({ data: [{ id: '55', url: origin + '/webhooks/x', valid: true }] });
+    });
+    const storage = { async put() {}, async delete() {}, async get() { return null; } };
+    const cloudApp = makeApp(db, cloud, vault, storage, social);
+    const organizationId = workspace.organizationId;
+    const startsAt = new Date(Date.now() - 60000), endsAt = new Date(Date.now() + 86400000);
+    await db.insert(planPrices).values([
+      { plan: 'starter', interval: 'month', currency: 'usd', amount: 900, stripePriceId: 'price_fixture' },
+      { plan: 'pro', interval: 'month', currency: 'usd', amount: 1900, stripePriceId: 'price_pro' },
+    ]);
+    await db.insert(billingCustomers).values({ organizationId, stripeCustomerId: 'cus_fixture' });
+    await db.insert(billingSubscriptions).values({ organizationId, id: 'sub_fixture', status: 'active', stripePriceId: 'price_fixture', startsAt, endsAt });
+    await db.insert(creditBuckets).values({ organizationId, startsAt, expiresAt: endsAt, granted: 3, available: 3, kind: 'standard', key: 'initial' });
+    const connection = await account('x', '302', workspace, chatScopes);
+    const ids = { workspaceId: workspace.id, accountId: connection.id };
+    const endpoint = `${path}/accounts/${ids.accountId}/x-chat`;
+    const web = (body?: unknown, status = 200) => expect(call(endpoint, owner, body, crypto.randomUUID(), cloudApp), status);
+    const manager = await connectAgent(await agent('Cloud settings', studio('supervisor', [connection.id]), management), management, cloudApp);
+    try {
+      const viaMcp = (action: string) => manager.tool('manage_x_chat', { ...ids, action });
+      const get = (url: string, status = 200) => expect(call(url, owner, undefined, crypto.randomUUID(), cloudApp), status);
+      const space = (await get(path)).workspace;
+      assert.equal(space.capabilities.inbox.allowed, false);
+      assert.ok(!('xChat' in space.capabilities));
+      await get(`${api}/inbox?workspaceId=${workspace.id}`, 403);
+      await web(undefined, 403);
+      await get(`${endpoint}/messages`, 403);
+      await expect(call(`${endpoint}/reply`, owner, { checkOnly: true, requestId: crypto.randomUUID(), id: crypto.randomUUID(), text: 'blocked' },
+        crypto.randomUUID(), cloudApp), 403);
+      for (const action of ['enable', 'reactivate']) {
+        await web({ action }, 403);
+        await manager.tool('manage_x_chat', { ...ids, action }, 'inbox_unavailable');
+      }
+      await manager.tool('manage_x_chat', { ...ids, action: 'status' }, 'inbox_unavailable');
+      const textOnly = await account('x', '303');
+      const caps = `${path}/social-accounts/${textOnly.id}/capabilities`;
+      const starter = await get(caps);
+      assert.equal(starter.capabilities.manageXChat.code, 'inbox_unavailable');
+      assert.ok(starter.capabilities.publish.allowed && starter.capabilities.schedule.allowed);
+      const unpriced = makeApp(db, { ...cloud, policy: { version: 'test', costs: {} } }, vault, storage, social);
+      const blocked = await expect(call(caps, owner, undefined, crypto.randomUUID(), unpriced));
+      assert.equal(blocked.capabilities.publish.code, 'publishing_disabled');
+      assert.equal(blocked.capabilities.schedule.code, 'publishing_disabled');
+      assert.equal(blocked.capabilities.requestApproval.code, 'approval_not_required');
+      await db.update(billingSubscriptions).set({ endsAt: startsAt, stripePriceId: 'price_pro' }).where(eq(billingSubscriptions.organizationId, organizationId));
+      await web(undefined, 403);
+      await web({ action: 'enable' }, 403);
+      await db.update(billingSubscriptions).set({ endsAt, status: 'trialing' }).where(eq(billingSubscriptions.organizationId, organizationId));
+      assert.ok((await get(path)).workspace.capabilities.inbox.allowed);
+      assert.ok((await get(caps)).capabilities.manageXChat.allowed);
+      assert.equal((await get(`${path}/accounts`)).xChatAvailable, true);
+      const unconfigured = loadConfig(environment, 'node');
+      const offline = makeApp(db, { ...cloud, xActivity: unconfigured.xActivity, xActivityApp: undefined }, vault, storage, social);
+      const off = (url: string) => expect(call(url, owner, undefined, crypto.randomUUID(), offline));
+      assert.equal((await off(`${path}/accounts`)).xChatAvailable, false);
+      const hidden = await off(caps);
+      assert.equal(hidden.capabilities.manageXChat.code, 'x_chat_unavailable');
+      assert.ok(hidden.capabilities.publish.allowed && hidden.capabilities.schedule.allowed);
+      const self = makeApp(db, unconfigured, vault, storage, social);
+      assert.equal((await expect(call(`${path}/accounts`, owner, undefined, crypto.randomUUID(), self))).xChatAvailable, true);
+      assert.ok((await expect(call(caps, owner, undefined, crypto.randomUUID(), self))).capabilities.manageXChat.allowed);
+      assert.equal((await expect(call(endpoint, owner, undefined, crypto.randomUUID(), self))).configured, false);
+      const managerScopes = [...management, 'social_accounts:read'];
+      const disabledManager = await connectAgent(await agent('Offline settings', studio('supervisor', [connection.id]), managerScopes), managerScopes, offline);
+      try {
+        const snapshot = await disabledManager.tool('get_social_capabilities', ids);
+        assert.equal(snapshot.capabilities.manageXChat.code, 'x_chat_unavailable');
+        const list = await disabledManager.tool('list_social_accounts', { workspaceId: workspace.id });
+        assert.deepEqual(list.accounts.map((row: { id: string }) => row.id), [connection.id]);
+        assert.deepEqual(list.accounts[0].capabilities.manageXChat, snapshot.capabilities.manageXChat);
+      } finally { await disabledManager.close(); }
+      const initial = await web();
+      assert.equal(initial.cost, 3);
+      const enabled = await web({ action: 'enable', consent: initial.consent });
+      assert.equal((await viaMcp('status')).state, 'active');
+      const offlineActive = await off(endpoint);
+      assert.equal(offlineActive.configured, false);
+      assert.equal(offlineActive.canDisable, true);
+      assert.equal(offlineActive.canReply, false);
+      assert.equal(offlineActive.consent, undefined);
+      assert.equal((await off(caps)).capabilities.manageXChat.allowed, false);
+      assert.ok((await off(`${path}/social-accounts/${connection.id}/capabilities`)).capabilities.manageXChat.allowed);
+      await expect(call(endpoint, viewer, { action: 'disable', period: enabled.period }, crypto.randomUUID(), offline), 403);
+      await db.transaction(async tx => {
+        const id = crypto.randomUUID();
+        assert.ok(await reserveCredits(tx, { id, organizationId, subjectId: id, operation: 'publish', provider: 'x', policy: 'test', cost: 3 }));
+        await settleCredits(tx, id, true);
+      });
+      const paused = await viaMcp('status');
+      assert.equal(paused.state, 'paused');
+      assert.equal(paused.cost, 3);
+      const gap = new Date().toISOString();
+      await web({ action: 'reactivate', consent: (await web()).consent }, 409);
+      await db.insert(creditBuckets).values({ organizationId, startsAt, expiresAt: endsAt, granted: 3, available: 3, kind: 'standard', key: 'refill' });
+      assert.equal((await viaMcp('status')).state, 'paused');
+      const link = await viaMcp('reactivate');
+      assert.equal(new URL(link.url).searchParams.get('xChat'), connection.id);
+      assert.equal(new URL(link.url).origin, origin);
+      assert.ok(!link.consent && !link.canReply);
+      const fresh = await web();
+      assert.equal(fresh.state, 'paused');
+      await web({ action: 'reactivate', consent: initial.consent }, 403);
+      await expect(call(endpoint, viewer, { action: 'reactivate', consent: fresh.consent }, crypto.randomUUID(), cloudApp), 403);
+      t.mock.timers.tick(1000);
+      const resumed = await web({ action: 'reactivate', consent: fresh.consent });
+      assert.notEqual(resumed.period, enabled.period);
+      assert.equal((await viaMcp('status')).period, resumed.period);
+      assert.equal((await viaMcp('status')).state, 'active');
+      await web({ action: 'reactivate', consent: fresh.consent }, 409);
+      await web({ action: 'disable', period: enabled.period }, 409);
+      const [sub] = await db.insert(xSubscriptions).values({ application: 'fixture', externalId: '302', webhook: '55', event: 'chat.received' }).returning();
+      await db.insert(xReferences).values({ ...ids, organizationId, subscriptionId: sub.id, period: resumed.period, since: new Date() });
+      await stageChat(db, cloud, { data: { event_type: 'chat.received', tag: sub.tag, event_uuid: 'gap', filter: { user_id: '302' },
+        created_at: gap, payload: { id: '601', sender_id: '100', conversation_id: '100-302', encoded_event: 'synthetic', created_at: gap } } });
+      assert.equal((await db.select().from(xChatItems).where(eq(xChatItems.accountId, ids.accountId))).length, 0);
+      await expect(call(api + '/organization/x-chat/unresolved', viewer), 403);
+      assert.deepEqual(await expect(call(api + '/organization/x-chat/unresolved', owner)), []);
+      await web({ action: 'disable', period: resumed.period });
+      assert.equal((await viaMcp('status')).state, 'off');
+    } finally { await manager.close(); }
 
     const triage = await agent('Triage bot', studio());
     const editorBot = await agent('Editor bot', studio('editor'));

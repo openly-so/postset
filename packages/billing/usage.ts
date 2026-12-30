@@ -1,14 +1,17 @@
 import { and, asc, eq, gt, lte, sql } from 'drizzle-orm';
 import type { DatabaseTransaction } from '../database/index.ts';
 import { creditBuckets, creditLedger, creditReservations } from '../database/schema.ts';
+import { pauseUnaffordable } from './x-pause.ts';
 
-type Operation = 'publish' | 'reply';
+type Operation = typeof creditReservations.$inferSelect.operation;
 type Allocation = { bucketId: string; amount: number };
 
 export async function reserveCredits(tx: DatabaseTransaction, values: {
   id: string; organizationId: string; subjectId: string; operation: Operation; provider: string; policy: string; cost: number;
 }) {
   if (values.cost === 0) return true;
+  // Match the receive/send lock order before reserving shared buckets and pausing any accounts.
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${values.organizationId}, 36))`);
   const [reservation] = await tx.select({ status: creditReservations.status }).from(creditReservations)
     .where(eq(creditReservations.id, values.id)).for('update');
   if (reservation) return reservation.status === 'reserved';
@@ -34,6 +37,7 @@ export async function reserveCredits(tx: DatabaseTransaction, values: {
       amount: -part.amount, reason: 'usage_reservation',
     });
   }
+  await pauseUnaffordable(tx, values.organizationId);
   return true;
 }
 

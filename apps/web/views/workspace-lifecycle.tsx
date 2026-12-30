@@ -3,6 +3,7 @@ import { ArrowLeftRight, Copy, Download, Info, Trash2, X } from 'lucide-react';
 import { request, type Workspace } from '../client.ts';
 import { CopyButton } from './access.tsx';
 import { Modal } from './dashboard.tsx';
+import { Reconciliation } from './x-chat.tsx';
 
 type Impact = { posts: number; files: number; conversations: number; members: number; people: number; grants: number; agents: number; accounts: { id: string; label: string }[] };
 type Transfer = { id: string; name: string; fromOrganizationId: string; toOrganizationId: string; expiresAt: string };
@@ -127,6 +128,8 @@ export function WorkspaceRecovery({ organizationId, revision, changed }: { organ
         <button className="primary" disabled={busy}>Confirm {choice.decision === 'accept' ? 'acceptance' : choice.decision === 'reject' ? 'decline' : 'cancellation'}</button>
       </form>}
     </div>)}
+    <Reconciliation key={organizationId} base="/api/v1/organization/x-chat" revision={revision} busy={busy}
+      act={(path, body) => update('/api/v1/organization/x-chat' + path, body)} />
     <h3>Trash</h3>
     {!trash.length && <p>No workspaces in trash.</p>}
     {trash.map(item => <div key={item.id} className="workspace-recovery-row"><div><strong>{item.name}</strong>

@@ -197,6 +197,7 @@ export async function decideTransfer(db: Database, human: Human, transferId: str
         exists (select 1 from scheduled_jobs where workspace_id = ${workspace.id} and status = 'running') or
         exists (select 1 from post_targets where workspace_id = ${workspace.id} and status = 'outcome_unknown') or
         exists (select 1 from inbox_messages where workspace_id = ${workspace.id} and status in ('sending','outcome_unknown')) or
+        exists (select 1 from x_chat_operations where workspace_id = ${workspace.id} and status in ('preparing','sending','uncertain')) or
         exists (select 1 from webhook_deliveries d join outbox_events e on e.id = d.event_id where e.workspace_id = ${workspace.id} and d.status = 'sending')
       ) as busy`);
       if (unsettled[0]?.busy) throw new AppError(409, 'Wait for ongoing deliveries and reconcile uncertain results before transferring.');
@@ -206,6 +207,8 @@ export async function decideTransfer(db: Database, human: Human, transferId: str
       await tx.execute(sql`set constraints all deferred`);
       const scope = workspace.id;
       const destination = transfer.toOrganizationId;
+      // The receiving organization never inherits private content or consent.
+      await tx.delete(schema.xChatAccess).where(eq(schema.xChatAccess.workspaceId, scope));
       // These two workspace FKs are immediate. Update the parent and both child tables in one statement.
       const moveCampaigns = tx.$with('move_campaigns').as(tx.update(campaigns)
         .set({ organizationId: destination }).where(eq(campaigns.workspaceId, scope)));

@@ -12,6 +12,8 @@ if (appUrl.protocol !== 'https:' || appUrl.href !== appUrl.origin + '/') throw n
 const config = JSON.parse(readFileSync('wrangler.jsonc', 'utf8'));
 config.$schema = '../node_modules/wrangler/config-schema.json';
 config.main = '../' + config.main;
+config.build.cwd = '..';
+config.alias['@xdevplatform/chat-xdk-server'] = './x-chat-sdk.js';
 config.assets.directory = '../' + config.assets.directory;
 config.name = workerName;
 config.hyperdrive = [{ binding: 'HYPERDRIVE', id: hyperdriveId }];

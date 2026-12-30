@@ -1,5 +1,7 @@
 import { OpenAPIHono } from '@hono/zod-openapi';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, inArray, isNull, ne } from 'drizzle-orm';
+import { stageChat } from '../../packages/inbox/x-delivery.ts';
+import { xReferences, xSubscriptions } from '../../packages/database/schema.ts';
 import { z } from 'zod';
 import { entitlement } from '../../packages/billing/service.ts';
 import type { Config } from '../../packages/config/index.ts';
@@ -11,9 +13,11 @@ import { boundedBody } from './raw.ts';
 const externalId = z.string().regex(/^[0-9]{1,20}$/);
 const delivery = z.object({ data: z.object({
   event_type: z.enum(['post.mention.create', 'post.reply.create']),
+  tag: z.string().optional(),
   created_at: z.iso.datetime({ offset: true }),
   filter: z.object({ user_id: externalId }),
   payload: z.object({ id: externalId, conversation_id: externalId, text: z.string().max(25000), author_id: externalId,
+    in_reply_to_tweet_id: externalId.optional(), referenced_tweets: z.array(z.object({ type: z.string(), id: externalId })).optional(),
     created_at: z.iso.datetime({ offset: true }), note_tweet: z.object({ text: z.string().max(25000) }).optional() }),
   includes: z.object({ users: z.array(z.object({ id: externalId, username: z.string().max(80) })).optional() }).optional(),
 }) });
@@ -53,17 +57,29 @@ export function incomingSocial(db: Database, config: Config) {
     try { incoming = JSON.parse(new TextDecoder().decode(bytes)); }
     catch { return context.json({ error: 'invalid_payload' }, 400); }
     const decoded = delivery.safeParse(incoming);
-    if (!decoded.success) return context.body(null, 204);
+    if (!decoded.success) {
+      await stageChat(db, config, incoming);
+      return context.body(null, 204);
+    }
     const event = decoded.data.data;
     const recipient = event.filter.user_id;
     const post = event.payload;
     const time = Date.parse(event.created_at);
     if (time < Date.now() - ageLimit || time > Date.now() + 300000 || recipient === post.author_id) return context.body(null, 204);
     await db.transaction(async tx => {
+      const hook = config.xActivity?.webhook;
+      // Legacy signed public webhooks predate Activity registration. Never use this path for Chat.
+      const legacy = !hook;
+      if (!legacy && (!hook || !z.uuid().safeParse(event.tag).success)) return;
+      const authorized = tx.select({ id: xReferences.accountId }).from(xReferences)
+        .innerJoin(xSubscriptions, eq(xReferences.subscriptionId, xSubscriptions.id)).where(and(
+          isNull(xReferences.period), eq(xSubscriptions.application, config.social.x.id), eq(xSubscriptions.externalId, recipient),
+          eq(xSubscriptions.webhook, hook ?? ''), eq(xSubscriptions.tag, event.tag!), eq(xSubscriptions.event, event.event_type),
+          eq(xSubscriptions.desired, true), ne(xSubscriptions.observed, 'absent')));
       const connections = await tx.select({ account: socialAccounts }).from(socialAccounts)
         .innerJoin(workspaces, and(eq(workspaces.id, socialAccounts.workspaceId), eq(workspaces.organizationId, socialAccounts.organizationId)))
         .innerJoin(organizations, eq(organizations.id, workspaces.organizationId))
-        .where(and(eq(socialAccounts.provider, 'x'), eq(socialAccounts.externalId, recipient), eq(socialAccounts.inboxEnabled, true),
+        .where(and(legacy ? undefined : inArray(socialAccounts.id, authorized), eq(socialAccounts.provider, 'x'), eq(socialAccounts.externalId, recipient), eq(socialAccounts.inboxEnabled, true),
           eq(socialAccounts.status, 'connected'), eq(workspaces.status, 'active'), eq(organizations.status, 'active')))
         .orderBy(workspaces.id, socialAccounts.id).for('update', { of: [workspaces, socialAccounts] });
       const author = event.includes?.users?.find(user => user.id === post.author_id);
@@ -72,6 +88,9 @@ export function incomingSocial(db: Database, config: Config) {
         await storeInbound(tx, account, {
           id: post.id, thread: post.conversation_id, body: post.note_tweet?.text ?? post.text, createdAt: new Date(post.created_at),
           author: author ? '@' + author.username : 'X user',
+          post: event.event_type === 'post.reply.create' ? post.in_reply_to_tweet_id ??
+            post.referenced_tweets?.find(ref => ref.type === 'replied_to')?.id ?? post.conversation_id : undefined,
+          reply: event.event_type === 'post.reply.create',
         });
       }
     });

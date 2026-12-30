@@ -11,9 +11,22 @@ import { publishEvent } from '../publishing/state.ts';
 import { ProviderError, type DirectMessage, type InboxSyncInput, type InboundMessage, type PublishResult } from '../social/provider.ts';
 import { dmId, providerDmId } from '../social/direct-messages.ts';
 import { latestIncoming, removeDirectEcho, storeInbound } from './service.ts';
+import { xReferences, xSubscriptions } from '../database/schema.ts';
+import { processChat } from './x-delivery.ts';
+import { reconcileActivity } from './x-activity.ts';
 
 type Runtime = SocialServices & { mode: 'self-hosted' | 'cloud' };
 const refreshInterval = 5 * 60000;
+
+export async function syncXActivity(db: Database, runtime: Runtime) {
+  try {
+    await reconcileActivity(db, runtime);
+    await processChat(db, runtime);
+  } catch {
+    // Don't log provider bodies, private jobs, ciphertext or SQL parameters.
+    console.warn('X Activity processing failed; durable work retained.');
+  }
+}
 
 export async function expireBusinessReviews(db: Database, now = new Date()) {
   const cutoff = new Date(now.getTime() - 29 * 86400000);
@@ -68,6 +81,10 @@ export async function syncInbox(db: Database, runtime: Runtime) {
       .innerJoin(organizations, eq(workspaces.organizationId, organizations.id))
       .where(and(eq(socialAccounts.inboxEnabled, true), eq(socialAccounts.status, 'connected'), eq(workspaces.status, 'active'),
         eq(organizations.status, 'active'),
+        runtime.config.xActivity?.webhook ? sql`not exists (select 1 from ${xReferences} r join ${xSubscriptions} s on s.id = r.subscription_id
+          where r.account_id = ${socialAccounts.id} and r.period is null and s.desired and s.observed = 'present'
+          and s.application = ${runtime.config.social.x?.id ?? ''} and s.webhook = ${runtime.config.xActivity.webhook}
+          and s.expires_at > now() group by r.account_id having count(*) = 2)` : undefined,
         lte(inboxSync.dueAt, now), or(isNull(inboxSync.lease), lte(inboxSync.leaseUntil, now))))
       .orderBy(asc(inboxSync.dueAt)).limit(1).for('update', { of: inboxSync, skipLocked: true });
     if (!item) return;

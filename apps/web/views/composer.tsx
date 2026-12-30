@@ -1,4 +1,5 @@
 import type { z } from 'zod';
+import type * as Pricing from '../../../packages/billing/publication.ts';
 import type { draftCapabilities } from '../../../packages/contracts/capabilities.ts';
 import { attachmentFormatFor, attachmentFormats, attachmentIssue, maximumDraftAttachments } from '../../../packages/contracts/publishing-formats.ts';
 import { CalendarDays, Check, ChevronDown, Clock3, Plus, Sparkles, Trash2, X } from 'lucide-react';
@@ -125,6 +126,14 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
   const uploading = media.some(item => item.uploading);
   const available = load?.result?.accounts.filter(account => account.canPublish) ?? [];
   const active = available.filter(account => destinations[account.id]);
+  const costs = load?.result?.publicationCosts;
+  const priced = active.some(account => costs?.[account.provider]);
+  const [pricing, setPricing] = useState<typeof Pricing | null>();
+  useEffect(() => {
+    if (priced && pricing === undefined) void import('../../../packages/billing/publication.ts').then(setPricing, () => setPricing(null));
+  }, [priced, pricing]);
+  const credits = priced && pricing ? active.reduce((sum, account) => sum +
+    (pricing.publicationCost(costs, account.provider, (destinations[account.id].body ?? body).trim()) ?? 0), 0) : 0;
   const focus = active.find(account => account.id === focusId) ?? active[0];
   const focusedFormat = focus && attachmentFormatFor(focus.provider, media);
   const focusBody = (focus ? destinations[focus.id]?.body : undefined) ?? body;
@@ -140,8 +149,9 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
   const readonly = !(draft?.capabilities?.edit ?? createDraft)?.allowed;
   const scheduling = draft?.capabilities ?? workspace?.capabilities;
   const review = scheduling?.requestApproval.allowed;
-  const canPostNow = active.length > 0 && active.every(account => account.capabilities.publish.allowed || account.capabilities.requestApproval.allowed);
-  const canSchedule = active.length > 0 && active.every(account => account.capabilities.schedule.allowed);
+  const ready = active.length > 0 && (!priced || !!pricing);
+  const canPostNow = ready && active.every(account => account.capabilities.publish.allowed || account.capabilities.requestApproval.allowed);
+  const canSchedule = ready && active.every(account => account.capabilities.schedule.allowed);
   const scheduleReason = scheduling?.schedule.reason ?? active.find(account => !account.capabilities.schedule.allowed)?.capabilities.schedule.reason;
   const video = media.length === 1 && media[0].mimeType === 'video/mp4' ? mediaPath(media[0].id) : undefined;
   const confirmed = active.filter(account => account.provider === 'tiktok').every(account => {
@@ -445,6 +455,9 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
         })}>Discard</button><button type="button" className="btn" onClick={() => setConfirmDiscard(false)}>Keep</button></span>
         : <button type="button" className="cp-discard" onClick={() => setConfirmDiscard(true)}><Trash2 size={15} />Discard</button>)}
       <span className="page-spacer" />
+      {priced && <span className="cp-summary" role="status">{pricing
+        ? `Post cost: ${credits} ${credits === 1 ? 'credit' : 'credits'}`
+        : pricing === null ? 'Could not load the post cost. Reload to try again.' : 'Calculating post cost…'}</span>}
       <span className="cp-summary">{active.length ? `${active.length} ${active.length === 1 ? 'network' : 'networks'}` : 'No networks selected'}
         {when ? ` · ${when.day} · ${when.time} ${when.abbreviation}` : ''}</span>
       {!active.length && <button type="submit" className="btn tall" disabled={!!activity || uploading}>Save draft</button>}

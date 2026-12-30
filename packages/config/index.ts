@@ -10,6 +10,18 @@ const postgresUrl = z.url({ protocol: /^postgres(ql)?$/ });
 const flag = z.enum(['true', 'false', '1', '0']).transform(value => value === 'true' || value === '1');
 const secret = z.string().min(32);
 
+const activityApp = z.strictObject({
+  clientId: setting, appId: z.string().regex(/^\d{1,20}$/), webhookId: z.string().regex(/^\d{1,20}$/),
+  bearerToken: z.string().regex(/^\S+$/),
+});
+
+function activityCredential(raw: unknown) {
+  if (typeof raw !== 'string') return;
+  // A missing or malformed removal credential disables private opt-in, not publishing or cleanup retries.
+  try { return activityApp.safeParse(JSON.parse(raw)).data; }
+  catch { return undefined; }
+}
+
 const storageSchema = z.object({
   STORAGE_S3_ENDPOINT: url,
   STORAGE_S3_REGION: setting,
@@ -147,6 +159,12 @@ export function loadConfig(raw: Record<string, unknown>, runtime: Runtime) {
   };
   return {
     runtime, mode, billing: loadStripeConfig(env, mode), policy: loadCreditPolicy(env.POSTSET_CREDIT_POLICY, mode),
+    xActivityApp: activityCredential(env.X_ACTIVITY_APP_CREDENTIAL),
+    xActivity: {
+      webhook: String(env.X_ACTIVITY_WEBHOOK_ID ?? ''), enabled: env.X_CHAT_ENABLED === 'true',
+      app: String(env.X_CHAT_CLIENT_APP_ID ?? ''), owner: String(env.X_CHAT_OWNER_USER_ID ?? ''),
+      version: String(env.X_CHAT_OWNER_SIGNING_KEY_VERSION ?? ''), keys: String(env.X_CHAT_OWNER_KEYS_BASE64 ?? ''),
+    },
     appUrl: new URL(appUrl).origin, authSecret, databaseUrl, storage, smtp, push, ai, social, bluesky, googleLogin, legal, gtm,
     tregToken: mode === 'self-hosted' ? env.TREG_TOKEN as string | undefined : undefined,
     rateLimit,

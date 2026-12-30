@@ -1,5 +1,6 @@
 import { notifyReconnect } from './notifications.ts';
-import { and, eq, gt, inArray, or, lt, isNull, ne, sql } from 'drizzle-orm';
+import { chatEvents, completeChatConsent, consentVersion } from '../inbox/x-consent.ts';
+import { and, eq, exists, gt, inArray, or, lt, isNull, ne, notExists, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { networkBrands } from '../contracts/networks.ts';
 import type { pageInput } from '../contracts/publishing.ts';
@@ -7,7 +8,9 @@ import { writeOnce, type Idempotency } from './idempotency.ts';
 import type { Vault } from '../auth/secrets.ts';
 import { randomToken, tokenHash } from '../auth/secrets.ts';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
-import { accessCredentials, accessWorkspaceGrants, accountMetrics, auditLogs, blueskySessions, organizationMemberships, socialAccounts, socialDiscovery, socialOAuthAttempts, workspaceMemberships } from '../database/schema.ts';
+import { accessCredentials, accessWorkspaceGrants, accountMetrics, auditLogs, blueskySessions, organizationMemberships, socialAccounts,
+  socialDiscovery, socialOAuthAttempts, workspaceMemberships, xChatAccess, xOperations, xReferences, xSubscriptions } from '../database/schema.ts';
+import { rotateCleanup } from './x-cleanup.ts';
 import {
   candidateSchema, credentialSchema, ProviderError, type Adapter, type Candidate, type Client, type Credential, type EnabledSocial,
   type SocialAdapters,
@@ -21,7 +24,7 @@ import { pinterestVideoScope } from '../social/pinterest.ts';
 import { entitlement } from '../billing/service.ts';
 import { capabilityFor, onlyHuman, requireScope } from './access.ts';
 import { publishingAvailability, requireConnectionManagement, requireInboxAccess, schedulingCapabilities } from './workspace-capabilities.ts';
-import { AppError, mutableWorkspace, requireWorkspaceOperation, workspaceAccess, type Access, type Human, type WorkspaceAccess } from './identity.ts';
+import { AppError, mutableWorkspace, requireActiveWorkspace, requireWorkspaceOperation, workspaceAccess, type Access, type Human, type WorkspaceAccess } from './identity.ts';
 import { memoize } from '../database/request-cache.ts';
 
 export const canAccessAccount = (access: Access, accountId: string) => access.accountScope === null || access.accountScope.includes(accountId);
@@ -41,6 +44,29 @@ const publicAccount = {
   id: socialAccounts.id, provider: socialAccounts.provider, label: socialAccounts.label, username: socialAccounts.username,
   status: socialAccounts.status, scopes: socialAccounts.scopes, inboxEnabled: socialAccounts.inboxEnabled,
 };
+
+// Keep shutdown and reconciliation reachable even after enrollment is switched off.
+function accountFields(db: Database, config: EnabledSocial) {
+  const xChatAvailable = config.mode !== 'cloud' || !!consentVersion(config);
+  if (xChatAvailable) return { fields: { ...publicAccount, chatControl: sql<boolean>`true` }, xChatAvailable };
+
+  const removing = exists(db.select({ id: xSubscriptions.id }).from(xSubscriptions).where(and(
+    eq(xSubscriptions.application, xChatAccess.application), eq(xSubscriptions.externalId, socialAccounts.externalId),
+    inArray(xSubscriptions.event, chatEvents), ne(xSubscriptions.observed, 'absent'),
+    notExists(db.select({ id: xReferences.accountId }).from(xReferences).where(and(
+      eq(xReferences.subscriptionId, xSubscriptions.id), ne(xReferences.accountId, socialAccounts.id)))),
+  )));
+  const access = exists(db.select({ id: xChatAccess.accountId }).from(xChatAccess).where(and(
+    eq(xChatAccess.accountId, socialAccounts.id), or(ne(xChatAccess.state, 'off'), removing),
+  )));
+  const uncertain = exists(db.select({ id: xOperations.id }).from(xOperations).where(and(
+    eq(xOperations.organizationId, socialAccounts.organizationId), eq(xOperations.workspaceId, socialAccounts.workspaceId),
+    eq(xOperations.accountId, socialAccounts.id), eq(xOperations.operation, 'x_send'), eq(xOperations.status, 'uncertain'),
+  )));
+  const chatControl = sql<boolean>`${and(eq(socialAccounts.provider, 'x'), or(access, uncertain))}`;
+  return { fields: { ...publicAccount, chatControl }, xChatAvailable };
+}
+
 const accountContext = (workspaceId: string, provider: string, externalId: string) => `social:${workspaceId}:${provider}:${externalId}`;
 
 type AccountState = Pick<SocialAccount, 'id' | 'provider' | 'scopes' | 'status'>;
@@ -148,7 +174,7 @@ export function requireInboxSync(workspace: WorkspaceAccess, entitled: boolean) 
 }
 
 function accountActions(account: AccountState & { inboxEnabled: boolean }, human: Human, workspace: WorkspaceAccess,
-  services: SocialServices, availability: Capability, inboxEntitled: boolean) {
+  services: SocialServices, availability: Capability, inboxEntitled: boolean, chatControl: boolean) {
   const scheduling = schedulingCapabilities(human, workspace, availability);
   function forAccount(action: Capability) {
     if (!action.allowed) return action;
@@ -162,6 +188,14 @@ function accountActions(account: AccountState & { inboxEnabled: boolean }, human
     disconnect: capabilityFor(() => requireWorkspaceOperation(workspace, 'manage')),
     enableInbox: capabilityFor(() => { onlyHuman(human); requireInboxSync(workspace, inboxEntitled); requireInboxProvider(account, services); }),
     disableInbox: capabilityFor(() => { onlyHuman(human); requireWorkspaceOperation(workspace, 'manage'); }),
+    manageXChat: capabilityFor(() => {
+      if (account.provider !== 'x') throw new AppError(409, 'Use an X account.', 'provider_unavailable');
+      requireScope(human, 'inbox:x_manage');
+      requireWorkspaceOperation(workspace, human.delegation ? 'approve' : 'manage');
+      requireActiveWorkspace(workspace);
+      requireInboxAccess(workspace, inboxEntitled);
+      if (!chatControl) throw new AppError(409, 'X direct messages are not available.', 'x_chat_unavailable');
+    }),
     readDirectMessages: capabilityFor(() => {
       requireScope(human, 'inbox:read');
       requireInboxAccess(workspace, inboxEntitled);
@@ -187,13 +221,13 @@ function providerState(decision: Capability, required_scopes: string[]) {
   return { state, reason: decision.reason, required_scopes };
 }
 
-function accountView<Row extends AccountState & { inboxEnabled: boolean }>(row: Row, human: Human, workspace: WorkspaceAccess,
+function accountView<Row extends AccountState & { inboxEnabled: boolean; chatControl: boolean }>(row: Row, human: Human, workspace: WorkspaceAccess,
   services: SocialServices, availability: Capability, inboxEntitled: boolean, usedBy: { members: number; agents: number } | null) {
-  const { scopes, ...account } = row;
+  const { scopes, chatControl, ...account } = row;
   const adapter = services.adapters[row.provider];
   const client = services.config.social[row.provider];
   const providerPublish = capabilityFor(() => { publishingProvider(row, services); });
-  const capabilities = accountActions(row, human, workspace, services, availability, inboxEntitled);
+  const capabilities = accountActions(row, human, workspace, services, availability, inboxEntitled, chatControl);
   const publishingFormats: Partial<Record<AttachmentFormat, Capability>> = {};
   const format = attachmentFormatFor(row.provider);
   if (format) {
@@ -204,6 +238,7 @@ function accountView<Row extends AccountState & { inboxEnabled: boolean }>(row: 
       }) : capabilities.schedule;
   }
   return { ...account, canPublish: providerPublish.allowed && (!human.delegation || row.provider !== 'tiktok'),
+    needsMediaReconnect: row.provider === 'x' && providerPublish.allowed && !scopes.includes('media.write'),
     supportsInbox: !!client && !!(adapter?.inbox?.permits(scopes, client) || adapter?.directMessages?.permits(scopes, client, 'read')),
     capabilities, publishingFormats, usedBy,
     publicVideo: row.provider === 'youtube' && !!client?.allowPublicVideo };
@@ -243,7 +278,8 @@ export async function listAccounts(db: Database, human: Human, workspaceId: stri
   const domain = JSON.stringify(['social-accounts', human.id, human.delegation?.id, workspace.organizationId,
     workspace.id, workspace.accountScope?.toSorted()]);
   const anchor = page && await readAnchor(services.vault, domain, page.cursor, z.uuid());
-  const query = db.select(publicAccount).from(socialAccounts)
+  const { fields, xChatAvailable } = accountFields(db, services.config);
+  const query = db.select(fields).from(socialAccounts)
     .where(and(eq(socialAccounts.workspaceId, workspaceId), eq(socialAccounts.organizationId, workspace.organizationId),
       workspace.accountScope === null ? undefined : inArray(socialAccounts.id, workspace.accountScope),
       human.delegation ? ne(socialAccounts.provider, 'google_business') : undefined,
@@ -253,9 +289,21 @@ export async function listAccounts(db: Database, human: Human, workspaceId: stri
   const pagination = page && await socialPage(services.vault, domain, rows, page.limit);
   const usage = human.delegation ? null : await accountUsage(db, workspace.organizationId, workspaceId);
   const inbox = (await entitlement(db, workspace.organizationId, services.config.mode ?? 'self-hosted')).inbox;
+  const accounts = (page ? rows.slice(0, page.limit) : rows)
+    .map(row => accountView(row, human, workspace, services, availability, inbox, usage?.(row.id) ?? null));
+  const publicationCosts: Record<string, { publish: number; publishWithLink?: number }> = {};
+  if (!page && !human.delegation && services.config.mode === 'cloud') {
+    for (const { provider, canPublish } of accounts) {
+      const rate = services.config.policy?.costs[provider];
+      if (canPublish && rate?.publish !== undefined && (rate.publish || rate.publishWithLink)) {
+        publicationCosts[provider] = { publish: rate.publish, publishWithLink: rate.publishWithLink };
+      }
+    }
+  }
   return {
-    accounts: (page ? rows.slice(0, page.limit) : rows)
-      .map(row => accountView(row, human, workspace, services, availability, inbox, usage?.(row.id) ?? null)),
+    accounts,
+    ...(!page && !human.delegation && { xChatAvailable: xChatAvailable && inbox }),
+    ...(Object.keys(publicationCosts).length ? { publicationCosts } : {}),
     ...(pagination ? { pagination } : {}),
     providers: Object.values(services.adapters).flatMap(adapter => adapter && services.config.social[adapter.id] &&
       (!human.delegation || adapter.id !== 'google_business')
@@ -267,7 +315,7 @@ export async function socialCapabilities(db: Database, human: Human, workspaceId
   services: SocialServices, availability: Capability) {
   requireScope(human, 'social_accounts:read');
   const workspace = await workspaceAccess(db, human, workspaceId);
-  const [account] = await db.select(publicAccount).from(socialAccounts).where(and(eq(socialAccounts.id, accountId),
+  const [account] = await db.select(accountFields(db, services.config).fields).from(socialAccounts).where(and(eq(socialAccounts.id, accountId),
     eq(socialAccounts.workspaceId, workspace.id), eq(socialAccounts.organizationId, workspace.organizationId)));
   if (!account || !accountVisible(workspace, human, account.id, account.provider)) {
     throw new AppError(404, 'Social account not found.', 'not_found');
@@ -377,6 +425,17 @@ export async function finishConnection(db: Database, human: Human, provider: str
     if (current.status !== 'active' || current.organizationId !== attempt.organizationId) {
       throw new AppError(409, 'This workspace changed while connecting the account.');
     }
+    if (attempt.chat) {
+      onlyHuman(human);
+      requireConnectionManagement(current);
+      const profile = candidates[0];
+      if (provider !== 'x' || candidates.length !== 1 || profile.externalId !== attempt.chat.externalId) {
+        throw new AppError(409, 'Authorize the same X account.');
+      }
+      const credentials = await services.vault.seal(JSON.stringify(profile.credentials), accountContext(current.id, 'x', profile.externalId));
+      await completeChatConsent(tx, attempt.chat, human.id, current, services, profile.credentials.scopes, credentials, attempt.expiresAt);
+      return { workspaceId: current.id, accountId: attempt.chat.accountId };
+    }
     if (adapter.discover) {
       const id = crypto.randomUUID();
       await tx.insert(socialDiscovery).values({ id, workspaceId: current.id, organizationId: current.organizationId,
@@ -477,8 +536,15 @@ export async function credentialFor(db: Database, account: SocialAccount, adapte
 
   const claim = crypto.randomUUID();
   const accountVersion = and(eq(socialAccounts.id, account.id), eq(socialAccounts.generation, account.generation), eq(socialAccounts.status, 'connected'));
-  const [owned] = await db.update(socialAccounts).set({ refreshClaim: claim, refreshUntil: new Date(Date.now() + 30000) })
-    .where(and(accountVersion, eq(socialAccounts.credentials, account.credentials), isNull(socialAccounts.refreshClaim))).returning({ id: socialAccounts.id });
+  const acquire = (store: Database | DatabaseTransaction) => store.update(socialAccounts)
+    .set({ refreshClaim: claim, refreshUntil: new Date(Date.now() + 30000) })
+    .where(and(accountVersion, eq(socialAccounts.credentials, account.credentials!), isNull(socialAccounts.refreshClaim))).returning({ id: socialAccounts.id });
+  const key = { application: client.id, externalId: account.externalId };
+  const [owned] = account.provider !== 'x' ? await acquire(db) : await db.transaction(async tx => {
+    const rows = await acquire(tx);
+    if (rows.length && credential.refreshToken) await rotateCleanup(tx, vault, key, claim, { consume: credential.refreshToken });
+    return rows;
+  });
   if (!owned) {
     // The result of an interrupted token rotation is unknown. A new authorization restores a usable token safely.
     if (account.refreshClaim && account.refreshUntil && account.refreshUntil.getTime() < Date.now()) {
@@ -493,19 +559,33 @@ export async function credentialFor(db: Database, account: SocialAccount, adapte
   const ownership = and(accountVersion, eq(socialAccounts.refreshClaim, claim));
   try {
     const refreshed = await adapter.refresh(client, credential);
+    if (account.provider === 'x' && refreshed.refreshToken === credential.refreshToken) refreshed.refreshToken = undefined;
     if (!canUse(refreshed.scopes)) throw new ProviderError(false);
     const encrypted = await vault.seal(JSON.stringify(refreshed), context);
-    const [saved] = await db.update(socialAccounts).set({
+    const save = (store: Database | DatabaseTransaction) => store.update(socialAccounts).set({
       credentials: encrypted, scopes: refreshed.scopes, refreshClaim: null, refreshUntil: null, updatedAt: new Date(),
     }).where(ownership).returning({ id: socialAccounts.id });
+    const [saved] = account.provider !== 'x' ? await save(db) : await db.transaction(async tx => {
+      const saved = await save(tx);
+      // Disconnection may win during I/O. Rotate the claimed cancellation copies even then.
+      await rotateCleanup(tx, vault, key, claim, { replace: refreshed });
+      return saved;
+    });
     return saved ? { kind: 'ready', credential: refreshed } : { kind: 'reauthorize' };
   } catch (error) {
     const temporary = error instanceof ProviderError && error.temporary;
-    await db.update(socialAccounts).set({
+    const release = (store: Database | DatabaseTransaction) => store.update(socialAccounts).set({
       status: temporary ? 'connected' : 'reauthorization_required',
       credentials: temporary ? account.credentials : null,
       refreshClaim: null, refreshUntil: null, updatedAt: new Date(),
     }).where(ownership);
+    if (temporary && account.provider === 'x') {
+      // exchangeToken only marks explicit rate-limit rejection retryable for rotating grants.
+      await db.transaction(async tx => {
+        await release(tx);
+        await rotateCleanup(tx, vault, key, claim, { replace: credential });
+      });
+    } else await release(db);
     if (!temporary) await notifyReconnect(db, account.id);
     return temporary ? { kind: 'wait' } : { kind: 'reauthorize' };
   }
