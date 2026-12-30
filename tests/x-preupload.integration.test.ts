@@ -17,6 +17,7 @@ import {
 } from '../packages/database/schema.ts';
 import { reviewPost, schedulePost } from '../packages/publishing/schedule.ts';
 import { deliverPublication } from '../packages/publishing/worker.ts';
+import { markPublishAck, runPublishTiming, type PublishTimingLog } from '../packages/publishing/timing.ts';
 import { blueskyProvider } from '../packages/social/bluesky.ts';
 import { blueskyImageScope } from '../packages/social/bluesky-config.ts';
 import type { Credential } from '../packages/social/provider.ts';
@@ -691,6 +692,108 @@ test('real Bluesky and X adapters share direct pre-upload without cross-provider
     assert.equal(x.uploads.length, 1);
     assert.equal(x.uploads[0].token, 'mixed-x-token');
     assert.equal(x.tweets.length, 0);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('immediate X publish records complete stage timing without sensitive data', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const { account } = await f.addXAccount({ token: 'fixture-secret-token' });
+    const asset = await f.addAsset();
+    const x = mockX({ upload: () => Response.json({ data: { id: '101' } }) });
+    const runtime = {
+      config: f.config, vault: f.vault, storage: f.storage, adapters: { x: x.adapter },
+      publishingEnabled: async () => true, canNormalize: false,
+    };
+    const body = 'Private note for user@example.com https://example.com/secret?token=abc';
+    const draft = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body, mediaIds: [asset.id] });
+    const logs: PublishTimingLog[] = [];
+    let preupload: Promise<unknown> | undefined;
+    let jobId = '';
+    await runPublishTiming({ id: 'correlation-fixture', emit: record => logs.push(record) }, () => withRequestCache(async () => {
+      await schedulePost(f.db, f.owner, draft.id, { revision: 1, when: { type: 'now' },
+        destinations: [{ accountId: account.id, includeMedia: true }] }, runtime);
+      const direct = await recall<DirectPublish>('direct-publish');
+      const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
+      assert.ok(direct && known);
+      jobId = known.ids[0];
+      markPublishAck();
+      await dispatchImmediatePublish({
+        method: 'POST', path: '/api/v1/workspaces/7f1c/posts/9d2e/publish', status: 200,
+        queue: { async send() { assert.fail('direct job must not be queued'); } },
+        db: f.db, vault: f.vault, config: f.config, storage: f.storage,
+        context: { waitUntil() {} }, direct, known, runtimeFor: () => runtime, injected: x.adapter,
+        onPreupload: promise => { preupload = promise; },
+      });
+      await preupload;
+    }));
+    assert.equal(logs.length, 1);
+    const record = logs[0];
+    assert.equal(record.id, 'correlation-fixture');
+    assert.equal(record.network, 'x');
+    assert.equal(record.result, 'published');
+    assert.equal(record.complete, true);
+    assert.deepEqual(record.size, { group: 'small', format: 'jpeg' });
+    assert.equal(record.counts.images, 1);
+    assert.equal(record.counts.uploads, 1);
+    for (const stage of ['validation', 'write', 'claim', 'wait', 'credential', 'preparation', 'reservation', 'send', 'persistence'] as const) {
+      assert.notEqual(record.stages[stage], null, `missing stage ${stage}`);
+    }
+    assert.notEqual(record.at.ack, null);
+    assert.notEqual(record.at.txDone, null);
+    assert.notEqual(record.at.close, null);
+    const json = JSON.stringify(logs);
+    for (const secret of [body, 'user@example.com', 'example.com', 'token=abc', account.id, draft.id, jobId, 'fixture-secret-token']) {
+      assert.equal(json.includes(secret), false, `leaked ${secret}`);
+    }
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('queued immediate publish reports incomplete timing without imputing zero', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const { account } = await f.addXAccount();
+    const asset = await f.addAsset();
+    const x = mockX();
+    const runtime = {
+      config: f.config, vault: f.vault, storage: f.storage, adapters: { x: x.adapter },
+      publishingEnabled: async () => true, canNormalize: false,
+    };
+    const draft = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body: 'Queued timing', mediaIds: [asset.id] });
+    const logs: PublishTimingLog[] = [];
+    const queued: string[] = [];
+    await runPublishTiming({ id: 'queued-fixture', emit: record => logs.push(record) }, () => withRequestCache(async () => {
+      await schedulePost(f.db, f.owner, draft.id, { revision: 1, when: { type: 'now' },
+        destinations: [{ accountId: account.id, includeMedia: true }] }, runtime);
+      const direct = await recall<DirectPublish>('direct-publish');
+      const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
+      assert.ok(direct && known);
+      markPublishAck();
+      await dispatchImmediatePublish({
+        method: 'POST', path: '/api/v1/workspaces/7f1c/posts/9d2e/publish', status: 200,
+        queue: { async send(message) { queued.push(message.jobId); } },
+        db: f.db, vault: f.vault, config: f.config, storage: f.storage,
+        context: { waitUntil() {} }, direct, known: { ...known, createdAt: new Date(known.createdAt.getTime() - 20000) },
+        runtimeFor: () => runtime, injected: x.adapter,
+      });
+    }));
+    assert.deepEqual(queued.length, 1);
+    assert.equal(logs.length, 1);
+    const record = logs[0];
+    assert.equal(record.result, 'queued');
+    assert.equal(record.complete, false);
+    assert.equal(record.at.confirmed, null);
+    assert.notEqual(record.stages.validation, null);
+    assert.notEqual(record.stages.write, null);
+    for (const stage of ['wait', 'credential', 'preparation', 'reservation', 'send', 'persistence'] as const) {
+      assert.equal(record.stages[stage], null, `queued stage ${stage} must stay null`);
+      assert.ok(record.missing.includes(stage));
+    }
+    assert.ok(record.missing.includes('confirmed'));
   } finally {
     await f.cleanup();
   }

@@ -18,6 +18,7 @@ import type { Database, DatabaseTransaction } from '../database/index.ts';
 import { accessCredentials, auditLogs, mediaAssets, posts, postApprovals, postMedia, postTargets, publishAttempts, scheduledJobs, socialAccounts, users } from '../database/schema.ts';
 import { derivedStatus, publishEvent, syncPostState } from './state.ts';
 import { remember } from '../database/request-cache.ts';
+import { publishTimingTime, registerPublishDestination } from './timing.ts';
 
 type Post = typeof posts.$inferSelect;
 type Target = typeof postTargets.$inferSelect;
@@ -52,7 +53,7 @@ async function enqueue(db: DatabaseTransaction, targets: Pick<Target, 'id' | 'wo
   if (!targets.length) throw new AppError(409, 'This post has no destinations.');
   return db.insert(scheduledJobs).values(targets.map(target => ({
     targetId: target.id, workspaceId: target.workspaceId, organizationId: target.organizationId, dueAt,
-  }))).returning({ id: scheduledJobs.id });
+  }))).returning({ id: scheduledJobs.id, targetId: scheduledJobs.targetId });
 }
 
 type PublicationRequest = { workspaceId?: string; availability: Capability };
@@ -65,11 +66,15 @@ export function publishPost(db: Database, human: Human, postId: string, input: z
 
 export async function schedulePost(db: Database, human: Human, postId: string, request: z.infer<typeof scheduleInput>,
   services: SocialServices, idempotency?: Idempotency, options?: PublicationRequest & { direct?: boolean }) {
+  const validationStart = publishTimingTime();
   requireScheduleScope(human, request.when.type === 'now');
   let created: {
     accounts: (typeof socialAccounts.$inferSelect)[]; preuploadAccounts: (typeof socialAccounts.$inferSelect)[];
-    media: (typeof mediaAssets.$inferSelect)[]; jobs: { id: string }[]; createdAt: Date; hasVideo: boolean;
+    media: (typeof mediaAssets.$inferSelect)[]; jobs: { id: string; targetId: string }[]; createdAt: Date; hasVideo: boolean;
+    targets: { id: string; accountId: string; includeMedia: boolean }[];
   } | undefined;
+  let validationEnd: number | undefined;
+  let writeStart: number | undefined;
   const result = await db.transaction(async tx => {
     const { workspace, post } = await scheduledPost(tx, human, postId, 'compose', options?.workspaceId);
     if (options?.direct) requireDirectPublication(workspace);
@@ -111,6 +116,8 @@ export async function schedulePost(db: Database, human: Human, postId: string, r
           body, includeMedia: target.includeMedia, status, accountGeneration: account.generation, youtube: target.youtube, tiktok: target.tiktok,
         };
       });
+      validationEnd = publishTimingTime();
+      writeStart = validationEnd;
       const updated = await tx.update(posts).set({
         status, scheduledAt: dueAt, immediate, submittedBy: human.id, reviewedBy: null,
         submittedCredentialId: human.delegation?.id ?? null, submittedFamilyId: human.delegation?.familyId ?? null,
@@ -125,7 +132,8 @@ export async function schedulePost(db: Database, human: Human, postId: string, r
           inputs.some(input => input.accountId === account.id && input.includeMedia &&
             (account.provider !== 'x' || publicationCost(costs, 'x', input.body) === costs?.x?.publish)))
         : [];
-      created = { accounts, preuploadAccounts, media, jobs, createdAt: now, hasVideo };
+      created = { accounts, preuploadAccounts, media, jobs, createdAt: now, hasVideo,
+        targets: targets.map(({ id, accountId, includeMedia }) => ({ id, accountId, includeMedia })) };
       if (human.delegation) await tx.insert(auditLogs).values({
         organizationId: workspace.organizationId, actorId: human.id, credentialId: human.delegation.id,
         action: 'post.scheduled', subjectId: post.id,
@@ -134,7 +142,19 @@ export async function schedulePost(db: Database, human: Human, postId: string, r
       return updated[0];
     });
   });
+  const writeEnd = publishTimingTime();
   if (created) {
+    if (request.when.type === 'now' && created.jobs.length) {
+      for (const job of created.jobs) {
+        const target = created.targets.find(item => item.id === job.targetId);
+        const account = target && created.accounts.find(item => item.id === target.accountId);
+        if (!target || !account) continue;
+        registerPublishDestination(job.id, { accountId: account.id, provider: account.provider,
+          media: target.includeMedia ? created.media : [] }, {
+          validation: [validationStart, validationEnd], write: [writeStart, writeEnd],
+        });
+      }
+    }
     for (const account of created.accounts) remember(`social-account:${account.id}`, account);
     remember('scheduled-jobs', { ids: created.jobs.map(job => job.id), createdAt: created.createdAt, hasVideo: created.hasVideo });
     if (created.jobs.length && !created.hasVideo && created.preuploadAccounts.length) {

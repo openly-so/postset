@@ -2,6 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { outsideRect } from '../apps/web/views/modal-dismiss.ts';
 import { deliversDirectly } from '../packages/publishing/worker.ts';
+import {
+  finishPublishDestination, markPublishAck, registerPublishDestination, runPublishTiming, setPublishComplete,
+  setPublishResult, type PublishTimingLog,
+} from '../packages/publishing/timing.ts';
+import { deferred } from './fixtures/x.ts';
 
 const now = new Date('2026-12-18T12:00:00Z');
 
@@ -36,6 +41,34 @@ test('request memoization deduplicates within one scope and does not leak across
   assert.equal(await withRequestCache(() => memoize('key', load)), 2);
   assert.deepEqual(await withRequestCache(() => recall('remembered')), undefined);
   assert.deepEqual(await withRequestCache(async () => { remember('remembered', { ok: true }); return recall('remembered'); }), { ok: true });
+});
+
+test('publish timing records the acknowledgement before background work closes', async () => {
+  const logs: PublishTimingLog[] = [];
+  let time = 100;
+  const gate = deferred();
+  const work = deferred();
+  const run = runPublishTiming({ id: 'ack', now: () => time, emit: record => logs.push(record) }, async () => {
+    registerPublishDestination('job', { accountId: 'account', provider: 'x', media: [] });
+    time += 4;
+    markPublishAck();
+    const pending = (async () => {
+      work.resolve(undefined);
+      await gate.promise;
+      time += 6;
+      setPublishResult('job', 'published');
+      setPublishComplete('job', true);
+      finishPublishDestination('job');
+    })();
+    await work.promise;
+    assert.equal(logs.length, 0);
+    gate.resolve(undefined);
+    await pending;
+  });
+  await run;
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].at.ack, 4);
+  assert.equal(logs[0].at.close, 10);
 });
 
 test('rate-limit consumption rejects more than four buckets', async () => {

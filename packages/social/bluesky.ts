@@ -11,6 +11,7 @@ import { blueskyImageScope, type BlueskyConfig } from './bluesky-config.ts';
 import { attachmentFormats, attachmentIssue } from '../contracts/publishing-formats.ts';
 import { ProviderError, rejected, type Adapter, type Credential, type PublishResult } from './provider.ts';
 import { lookup, memoize } from '../database/request-cache.ts';
+import { countPublishUpload, markPublishConfirmed, measurePublishInterval } from '../publishing/timing.ts';
 
 const scope = 'repo:app.bsky.feed.post?action=create';
 const publishingScopes = ['atproto', scope];
@@ -216,32 +217,37 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
     },
     async preupload({ accountId, accountGeneration, externalId, credential, media }) {
       if (!config.imagePermissions || !media.length || media.some(item => item.mimeType !== 'image/jpeg')) return;
-      const credentialHash = await tokenHash(credential.accessToken);
-      const auth = memoize(authKey(accountId, accountGeneration, externalId, credentialHash), () => authenticate(externalId, credential));
-      await Promise.all(media.map(item => {
-        if (!item.cacheKey) return Promise.resolve();
-        return memoize(blobKey(accountId, accountGeneration, credentialHash, item.cacheKey), async (): Promise<BlobOutcome> => {
-          const authResult = await auth;
-          if ('failure' in authResult || !authResult.scopes.includes(scope) || !authResult.scopes.includes(blueskyImageScope)) {
-            return { failed: true };
-          }
-          try {
-            const bytes = await item.read();
-            const response = await authResult.session.fetchHandler('/xrpc/com.atproto.repo.uploadBlob', {
-              method: 'POST', headers: { 'content-type': item.mimeType }, body: bytes, signal: AbortSignal.timeout(10000),
-            });
-            if (!response.ok) {
-              if (response.body) await response.body.cancel().catch(() => undefined);
+      await measurePublishInterval('preload', async () => {
+        const credentialHash = await tokenHash(credential.accessToken);
+        const auth = memoize(authKey(accountId, accountGeneration, externalId, credentialHash), () => authenticate(externalId, credential));
+        await Promise.all(media.map(item => {
+          if (!item.cacheKey) return Promise.resolve();
+          return memoize(blobKey(accountId, accountGeneration, credentialHash, item.cacheKey), async (): Promise<BlobOutcome> => {
+            const authResult = await auth;
+            if ('failure' in authResult || !authResult.scopes.includes(scope) || !authResult.scopes.includes(blueskyImageScope)) {
               return { failed: true };
             }
-            const { blob } = uploadedBlob.parse(await response.json());
-            if (blob.size !== bytes.byteLength) return { failed: true };
-            return { blob };
-          } catch {
-            return { failed: true };
-          }
-        });
-      })).then(() => undefined);
+            try {
+              const bytes = await measurePublishInterval('read', () => item.read());
+              const response = await measurePublishInterval('upload', () => {
+                countPublishUpload();
+                return authResult.session.fetchHandler('/xrpc/com.atproto.repo.uploadBlob', {
+                  method: 'POST', headers: { 'content-type': item.mimeType }, body: bytes, signal: AbortSignal.timeout(10000),
+                });
+              });
+              if (!response.ok) {
+                if (response.body) await response.body.cancel().catch(() => undefined);
+                return { failed: true };
+              }
+              const { blob } = uploadedBlob.parse(await response.json());
+              if (blob.size !== bytes.byteLength) return { failed: true };
+              return { blob };
+            } catch {
+              return { failed: true };
+            }
+          });
+        })).then(() => undefined);
+      });
     },
     async prepare({ externalId, credential, body, media, accountId, accountGeneration, attempt }) {
       if (media.length && !config.imagePermissions) {
@@ -264,7 +270,7 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
       })();
       const readPromises = media.map(async asset => {
         try {
-          return { bytes: await asset.read() };
+          return { bytes: await measurePublishInterval('read', () => asset.read()) };
         } catch {
           return { bytes: undefined };
         }
@@ -289,15 +295,18 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
           if (reuse && asset.cacheKey) {
             const cached = lookup<BlobOutcome>(blobKey(reuse.accountId, reuse.accountGeneration, reuse.credentialHash, asset.cacheKey));
             if (cached) {
-              const pre = await cached;
+              const pre = await measurePublishInterval('reuseWait', () => cached);
               if ('blob' in pre && pre.blob.size === bytes.byteLength) {
                 return { image: { alt: '', image: pre.blob } };
               }
             }
           }
           try {
-            const response = await session.fetchHandler('/xrpc/com.atproto.repo.uploadBlob', {
-              method: 'POST', headers: { 'content-type': asset.mimeType }, body: bytes, signal: AbortSignal.timeout(10000),
+            const response = await measurePublishInterval('upload', () => {
+              countPublishUpload();
+              return session.fetchHandler('/xrpc/com.atproto.repo.uploadBlob', {
+                method: 'POST', headers: { 'content-type': asset.mimeType }, body: bytes, signal: AbortSignal.timeout(10000),
+              });
             });
             if (!response.ok) {
               return { failure: rejected(response, false) };
@@ -320,15 +329,19 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
       }
       return { async request() {
         try {
-          const response = await session.fetchHandler('/xrpc/com.atproto.repo.createRecord', {
-            method: 'POST', headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ repo: session.did, collection: 'app.bsky.feed.post',
-              record: { $type: 'app.bsky.feed.post', text: body, createdAt: new Date().toISOString(),
-                ...(images.length ? { embed: { $type: 'app.bsky.embed.images', images } } : {}) } }),
+          const result = await measurePublishInterval('create', async () => {
+            const response = await session.fetchHandler('/xrpc/com.atproto.repo.createRecord', {
+              method: 'POST', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ repo: session.did, collection: 'app.bsky.feed.post',
+                record: { $type: 'app.bsky.feed.post', text: body, createdAt: new Date().toISOString(),
+                  ...(images.length ? { embed: { $type: 'app.bsky.embed.images', images } } : {}) } }),
+            });
+            if (!response.ok) return rejected(response, true);
+            const { uri } = z.object({ uri: z.string().startsWith(`at://${session.did}/app.bsky.feed.post/`) }).parse(await response.json());
+            return { kind: 'published' as const, externalId: uri };
           });
-          if (!response.ok) return rejected(response, true);
-          const { uri } = z.object({ uri: z.string().startsWith(`at://${session.did}/app.bsky.feed.post/`) }).parse(await response.json());
-          return { kind: 'published', externalId: uri };
+          if (result.kind === 'published') markPublishConfirmed();
+          return result;
         } catch { return { kind: 'outcome_unknown' }; }
       } };
     },
