@@ -1327,3 +1327,60 @@ test('two concurrent claims of the same job create one attempt with the next seq
     await f.cleanup();
   }
 });
+
+test('preuploadX waits for an in-flight X refresh when media preparation fails', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const asset = await f.addAsset(new Uint8Array(5_000_001));
+    const account = await f.addXAccount({
+      externalId: '1', token: 'expiring-access', expiresAt: Date.now() + 1000, refreshToken: 'refresh-token',
+    });
+    const refreshStarted = deferred();
+    const refreshGate = deferred();
+    const x = mockX({
+      refresh: async () => {
+        refreshStarted.resolve(undefined);
+        await refreshGate.promise;
+        return Response.json({
+          access_token: 'fresh-access', refresh_token: 'fresh-refresh', expires_in: 3600, scope: xScopes.join(' '),
+        });
+      },
+    });
+    const failingStorage: Storage = {
+      ...f.storage,
+      async get() { throw new Error('fixture media read failed'); },
+    };
+    const engine = { async fetch() { throw new Error('media engine must not run'); } };
+    const originalError = console.error;
+    const errors: unknown[][] = [];
+    console.error = (...args: unknown[]) => { errors.push(args); };
+    let done = false;
+    let promise: Promise<unknown> | undefined;
+    try {
+      promise = preuploadDirectPublish(f.db, f.vault, f.config, failingStorage, engine, {
+        accounts: [account.account], media: [asset], jobId,
+      }, x.adapter).then(() => { done = true; });
+      await within(refreshStarted.promise, 500, 'X refresh start');
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal(done, false);
+      refreshGate.resolve(undefined);
+      await promise;
+    } finally {
+      console.error = originalError;
+      refreshGate.resolve(undefined);
+    }
+    assert.equal(done, true);
+    assert.equal(x.refreshes.length, 1);
+    assert.equal(x.uploads.length, 0);
+    assert.ok(errors.some(args => args[0] === 'Postset X preupload failed'));
+    const [stored] = await f.db.select().from(socialAccounts).where(eq(socialAccounts.id, account.account.id));
+    assert.equal(stored.refreshClaim, null);
+    assert.equal(stored.status, 'connected');
+    assert.ok(stored.credentials);
+    const saved = JSON.parse(await f.vault.open(stored.credentials, `social:${f.workspace.id}:x:1`));
+    assert.equal(saved.accessToken, 'fresh-access');
+    assert.equal(saved.refreshToken, 'fresh-refresh');
+  } finally {
+    await f.cleanup();
+  }
+});

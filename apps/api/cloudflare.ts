@@ -126,19 +126,23 @@ async function preuploadX(db: Database, vault: Vault, config: Config, storage: S
     void credential.catch(() => undefined);
     return credential;
   });
-  const sources = await mediaForDestination(db, storage, 'x', direct.media, engine);
-  if (xImageIssue(sources)) return;
-  for (const [index, account] of accounts.entries()) {
-    try {
-      const credential = await credentials[index];
-      if (credential.kind !== 'ready') continue;
-      if (!supportsPublishing(adapter, client, credential.credential.scopes) ||
-          !xGranted(credential.credential.scopes, ['media.write'])) continue;
-      await withPublishDestinationAccount(account.id, () => adapter.preupload!({ accountId: account.id, accountGeneration: account.generation,
-        externalId: account.externalId, credential: credential.credential, media: sources }));
-    } catch (error) {
-      console.error('Postset X preupload failed', { code: causeCode(error) });
+  try {
+    const sources = await mediaForDestination(db, storage, 'x', direct.media, engine);
+    if (xImageIssue(sources)) return;
+    for (const [index, account] of accounts.entries()) {
+      try {
+        const credential = await credentials[index];
+        if (credential.kind !== 'ready') continue;
+        if (!supportsPublishing(adapter, client, credential.credential.scopes) ||
+            !xGranted(credential.credential.scopes, ['media.write'])) continue;
+        await withPublishDestinationAccount(account.id, () => adapter.preupload!({ accountId: account.id, accountGeneration: account.generation,
+          externalId: account.externalId, credential: credential.credential, media: sources }));
+      } catch (error) {
+        console.error('Postset X preupload failed', { code: causeCode(error) });
+      }
     }
+  } finally {
+    await Promise.allSettled(credentials);
   }
 }
 
