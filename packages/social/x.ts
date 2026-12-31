@@ -2,6 +2,7 @@ import { z } from 'zod';
 import twitterText from 'twitter-text';
 import { tokenHash } from '../auth/secrets.ts';
 import { forget, lookup, memoize } from '../database/request-cache.ts';
+import { countPublishUpload, markPublishConfirmed, measurePublishInterval } from '../publishing/timing.ts';
 import { endpoint, exchangeToken, ProviderError, rejected, type Adapter, type Credential, type InboxAdapter, type MediaInfo, type PrepareMedia, type PublishResult } from './provider.ts';
 
 const api = 'https://api.x.com/2';
@@ -125,11 +126,15 @@ export function xAdapter(send: typeof fetch = (input, init) => fetch(input, init
     return limiter(async () => {
       if (state.failure) return { failure: state.failure };
       try {
-        const image = Buffer.from(await item.read()).toString('base64');
-        const response = await endpoint(send, api + '/media/upload', {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${credential.accessToken}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ media: image, media_category: 'tweet_image' }),
+        const bytes = await measurePublishInterval('read', () => item.read());
+        const image = Buffer.from(bytes).toString('base64');
+        const response = await measurePublishInterval('upload', () => {
+          countPublishUpload();
+          return endpoint(send, api + '/media/upload', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${credential.accessToken}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ media: image, media_category: 'tweet_image' }),
+          });
         });
         if (!response.ok) {
           const failure = rejected(response, false);
@@ -153,7 +158,7 @@ export function xAdapter(send: typeof fetch = (input, init) => fetch(input, init
     const key = uploadKey(reuse.accountId, reuse.accountGeneration, reuse.credentialHash, item.cacheKey, index);
     const existing = lookup<UploadOutcome>(key);
     if (existing) {
-      const outcome = await existing;
+      const outcome = await measurePublishInterval('reuseWait', () => existing);
       if (!('mediaId' in outcome) || outcome.expiresAt === undefined || outcome.expiresAt > Date.now()) return outcome;
       if (lookup(key) === existing) forget(key);
     }
@@ -221,12 +226,14 @@ export function xAdapter(send: typeof fetch = (input, init) => fetch(input, init
       if (!media.length || xImageIssue(media) || !xGranted(credential.scopes, ['tweet.write', 'media.write'])) return;
       const keyed = media.flatMap((item, index) => item.cacheKey ? [{ item, index }] : []);
       if (!keyed.length) return;
-      const credentialHash = await tokenHash(credential.accessToken);
-      const limiter = await uploadLimiter();
-      await uploadBatch(keyed.length, (position, state) => {
-        const { item, index } = keyed[position];
-        return resolveUpload(item, index, credential, limiter, state,
-          { accountId, accountGeneration, credentialHash });
+      await measurePublishInterval('preload', async () => {
+        const credentialHash = await tokenHash(credential.accessToken);
+        const limiter = await uploadLimiter();
+        await uploadBatch(keyed.length, (position, state) => {
+          const { item, index } = keyed[position];
+          return resolveUpload(item, index, credential, limiter, state,
+            { accountId, accountGeneration, credentialHash });
+        });
       });
     },
     async prepare({ body, credential, media, accountId, accountGeneration, attempt }) {
@@ -253,12 +260,16 @@ export function xAdapter(send: typeof fetch = (input, init) => fetch(input, init
         }
         const mediaIds = images.map(image => image.mediaId);
         try {
-          const response = await endpoint(send, api + '/tweets', {
-            method: 'POST', headers,
-            body: JSON.stringify({ text: body, ...(mediaIds.length ? { media: { media_ids: mediaIds } } : {}) }),
+          const result = await measurePublishInterval('create', async () => {
+            const response = await endpoint(send, api + '/tweets', {
+              method: 'POST', headers,
+              body: JSON.stringify({ text: body, ...(mediaIds.length ? { media: { media_ids: mediaIds } } : {}) }),
+            });
+            if (!response.ok) return rejected(response, true);
+            return { kind: 'published' as const, externalId: resultId.parse(await response.json()).data.id };
           });
-          if (!response.ok) return rejected(response, true);
-          return { kind: 'published', externalId: resultId.parse(await response.json()).data.id };
+          if (result.kind === 'published') markPublishConfirmed();
+          return result;
         } catch {
           return { kind: 'outcome_unknown' };
         }

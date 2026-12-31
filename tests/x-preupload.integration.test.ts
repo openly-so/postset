@@ -10,13 +10,15 @@ import { beginConnection, finishConnection, listAccounts } from '../packages/app
 import { loadCreditPolicy } from '../packages/billing/policy.ts';
 import { loadConfig } from '../packages/config/index.ts';
 import { connect } from '../packages/database/index.ts';
-import { withDeliveryCache, withRequestCache, recall } from '../packages/database/request-cache.ts';
+import { clearRequestCache, withDeliveryCache, withRequestCache, recall } from '../packages/database/request-cache.ts';
+import { reserveCredits } from '../packages/billing/usage.ts';
 import {
-  blueskySessions, creditBuckets, creditReservations, mediaAssets, organizations, organizationMemberships, postTargets, scheduledJobs, socialAccounts, users,
-  workspaceMemberships, workspaces,
+  blueskySessions, creditBuckets, creditLedger, creditReservations, mediaAssets, organizations, organizationMemberships, postTargets,
+  publishAttempts, scheduledJobs, socialAccounts, users, workspaceMemberships, workspaces,
 } from '../packages/database/schema.ts';
 import { reviewPost, schedulePost } from '../packages/publishing/schedule.ts';
-import { deliverPublication } from '../packages/publishing/worker.ts';
+import { deliverPublication, dispatchImmediate } from '../packages/publishing/worker.ts';
+import { markPublishAck, runPublishTiming, type PublishTimingLog } from '../packages/publishing/timing.ts';
 import { blueskyProvider } from '../packages/social/bluesky.ts';
 import { blueskyImageScope } from '../packages/social/bluesky-config.ts';
 import type { Credential } from '../packages/social/provider.ts';
@@ -24,6 +26,7 @@ import type { Storage } from '../packages/storage/index.ts';
 import { dispatchImmediatePublish, preuploadDirectPublish, type DirectPublish } from '../apps/api/cloudflare.ts';
 import { xAdapter } from '../packages/social/x.ts';
 import { testJpeg } from './fixtures/jpeg.ts';
+import { testClock, type TestClock } from './fixtures/timing.ts';
 import { deferred, encoded, mockX, within, xCredential, xMedia, xScopes } from './fixtures/x.ts';
 
 const database = process.env.POSTSET_TEST_DATABASE_URL;
@@ -91,11 +94,11 @@ async function fixture(options: { requiresApproval?: boolean; x?: boolean; blues
     return asset;
   }
   async function addXAccount(options: {
-    externalId?: string; token?: string; scopes?: string[]; credentialScopes?: string[]; expiresAt?: number;
+    externalId?: string; token?: string; scopes?: string[]; credentialScopes?: string[]; expiresAt?: number; refreshToken?: string;
     status?: 'connected' | 'reauthorization_required' | 'disconnected';
   } = {}) {
     const externalId = options.externalId ?? '1';
-    const credential = xCredential(options.token ?? `fixture-x-${externalId}`, options.credentialScopes ?? xScopes, options.expiresAt);
+    const credential = xCredential(options.token ?? `fixture-x-${externalId}`, options.credentialScopes ?? xScopes, options.expiresAt, options.refreshToken);
     const encrypted = await vault.seal(JSON.stringify(credential), `social:${workspace.id}:x:${externalId}`);
     const [account] = await db.insert(socialAccounts).values({
       provider: 'x', externalId, workspaceId: workspace.id, organizationId: organization.id,
@@ -239,8 +242,8 @@ test('X direct pre-upload uses valid originals without MEDIA_ENGINE and skips un
     const [stored] = await f.db.select().from(socialAccounts).where(eq(socialAccounts.id, expiring.account.id));
     assert.equal(stored.refreshClaim, null);
     assert.equal(stored.refreshUntil, null);
-    assert.equal(stored.status, 'connected');
-    assert.equal(stored.credentials, expiring.encrypted);
+    assert.equal(stored.status, 'reauthorization_required');
+    assert.equal(stored.credentials, null);
   } finally {
     await f.cleanup();
   }
@@ -691,6 +694,692 @@ test('real Bluesky and X adapters share direct pre-upload without cross-provider
     assert.equal(x.uploads.length, 1);
     assert.equal(x.uploads[0].token, 'mixed-x-token');
     assert.equal(x.tweets.length, 0);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('immediate X publish records complete stage timing without sensitive data', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const { account } = await f.addXAccount({ token: 'fixture-secret-token' });
+    const asset = await f.addAsset();
+    const x = mockX({ upload: () => Response.json({ data: { id: '101' } }) });
+    const runtime = {
+      config: f.config, vault: f.vault, storage: f.storage, adapters: { x: x.adapter },
+      publishingEnabled: async () => true, canNormalize: false,
+    };
+    const body = 'Private note for user@example.com https://example.com/secret?token=abc';
+    const draft = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body, mediaIds: [asset.id] });
+    const logs: PublishTimingLog[] = [];
+    let preupload: Promise<unknown> | undefined;
+    let jobId = '';
+    await runPublishTiming({ id: 'correlation-fixture', emit: record => logs.push(record) }, () => withRequestCache(async () => {
+      await schedulePost(f.db, f.owner, draft.id, { revision: 1, when: { type: 'now' },
+        destinations: [{ accountId: account.id, includeMedia: true }] }, runtime);
+      const direct = await recall<DirectPublish>('direct-publish');
+      const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
+      assert.ok(direct && known);
+      jobId = known.ids[0];
+      markPublishAck();
+      await dispatchImmediatePublish({
+        method: 'POST', path: '/api/v1/workspaces/7f1c/posts/9d2e/publish', status: 200,
+        queue: { async send() { assert.fail('direct job must not be queued'); } },
+        db: f.db, vault: f.vault, config: f.config, storage: f.storage,
+        context: { waitUntil() {} }, direct, known, runtimeFor: () => runtime, injected: x.adapter,
+        onPreupload: promise => { preupload = promise; },
+      });
+      await preupload;
+    }));
+    assert.equal(logs.length, 1);
+    const record = logs[0];
+    assert.equal(record.id, 'correlation-fixture');
+    assert.equal(record.network, 'x');
+    assert.equal(record.result, 'published');
+    assert.equal(record.complete, true);
+    assert.deepEqual(record.size, { group: 'small', format: 'jpeg' });
+    assert.equal(record.counts.images, 1);
+    assert.equal(record.counts.uploads, 1);
+    for (const stage of ['validation', 'write', 'wait', 'claim', 'access', 'credential', 'preparation', 'reservation', 'send', 'persistence'] as const) {
+      assert.notEqual(record.stages[stage], null, `missing stage ${stage}`);
+    }
+    assert.equal(record.stages.fanout, null);
+    assert.notEqual(record.at.ack, null);
+    assert.notEqual(record.at.txDone, null);
+    assert.notEqual(record.at.close, null);
+    const json = JSON.stringify(logs);
+    for (const secret of [body, 'user@example.com', 'example.com', 'token=abc', account.id, draft.id, jobId, 'fixture-secret-token']) {
+      assert.equal(json.includes(secret), false, `leaked ${secret}`);
+    }
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('queued immediate publish reports incomplete timing without imputing zero', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const { account } = await f.addXAccount();
+    const asset = await f.addAsset();
+    const x = mockX();
+    const runtime = {
+      config: f.config, vault: f.vault, storage: f.storage, adapters: { x: x.adapter },
+      publishingEnabled: async () => true, canNormalize: false,
+    };
+    const draft = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body: 'Queued timing', mediaIds: [asset.id] });
+    const logs: PublishTimingLog[] = [];
+    const queued: string[] = [];
+    await runPublishTiming({ id: 'queued-fixture', emit: record => logs.push(record) }, () => withRequestCache(async () => {
+      await schedulePost(f.db, f.owner, draft.id, { revision: 1, when: { type: 'now' },
+        destinations: [{ accountId: account.id, includeMedia: true }] }, runtime);
+      const direct = await recall<DirectPublish>('direct-publish');
+      const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
+      assert.ok(direct && known);
+      markPublishAck();
+      await dispatchImmediatePublish({
+        method: 'POST', path: '/api/v1/workspaces/7f1c/posts/9d2e/publish', status: 200,
+        queue: { async send(message) { queued.push(message.jobId); } },
+        db: f.db, vault: f.vault, config: f.config, storage: f.storage,
+        context: { waitUntil() {} }, direct, known: { ...known, createdAt: new Date(known.createdAt.getTime() - 20000) },
+        runtimeFor: () => runtime, injected: x.adapter,
+      });
+    }));
+    assert.deepEqual(queued.length, 1);
+    assert.equal(logs.length, 1);
+    const record = logs[0];
+    assert.equal(record.result, 'queued');
+    assert.equal(record.complete, false);
+    assert.equal(record.at.confirmed, null);
+    assert.notEqual(record.stages.validation, null);
+    assert.notEqual(record.stages.write, null);
+    for (const stage of ['claim', 'wait', 'fanout', 'access', 'credential', 'preparation', 'reservation', 'send', 'persistence'] as const) {
+      assert.equal(record.stages[stage], null, `queued stage ${stage} must stay null`);
+      assert.ok(record.missing.includes(stage));
+    }
+    assert.ok(record.missing.includes('confirmed'));
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('direct dispatch timing records fanout separately and keeps publishing when fanout fails', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const x = mockX({ upload: () => Response.json({ data: { id: '101' } }), tweet: () => Response.json({ data: { id: '900' } }, { status: 201 }) });
+    const runtime = {
+      config: f.config, vault: f.vault, storage: f.storage, adapters: { x: x.adapter },
+      publishingEnabled: async () => true, canNormalize: false,
+    };
+    const accounts = [
+      await f.addXAccount({ externalId: '1', token: 'fanout-token-1' }),
+      await f.addXAccount({ externalId: '2', token: 'fanout-token-2' }),
+    ];
+    const asset = await f.addAsset();
+    const runCase = async (id: string, afterClaim?: (clock: TestClock) => () => Promise<void>, advanceBeforeDispatch = 0) => {
+      const clock = testClock();
+      const logs: PublishTimingLog[] = [];
+      const draft = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body: `Fanout ${id}`, mediaIds: [asset.id] });
+      await runPublishTiming({ id, now: clock.now, emit: record => logs.push(record) }, () => withRequestCache(async () => {
+        await schedulePost(f.db, f.owner, draft.id, { revision: 1, when: { type: 'now' },
+          destinations: accounts.map(({ account }) => ({ accountId: account.id, includeMedia: true })) }, runtime);
+        const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
+        assert.ok(known);
+        clock.advance(advanceBeforeDispatch);
+        await dispatchImmediate(f.db, () => runtime, async () => { assert.fail('direct jobs must not be queued'); },
+          afterClaim?.(clock), known);
+      }));
+      return logs;
+    };
+
+    const slow = await runCase('fanout-slow', clock => async () => { await Promise.resolve(); clock.advance(10); });
+    assert.equal(slow.length, 2);
+    for (const record of slow) {
+      assert.equal(record.result, 'published');
+      assert.equal(record.complete, true);
+      assert.deepEqual(record.stages.wait, { start: 0, ms: 0 });
+      assert.deepEqual(record.stages.fanout, { start: 0, ms: 10 });
+    }
+
+    const noFanout = await runCase('fanout-absent', undefined, 3);
+    assert.equal(noFanout.length, 2);
+    for (const record of noFanout) {
+      assert.equal(record.result, 'published');
+      assert.equal(record.stages.fanout, null);
+      assert.deepEqual(record.stages.wait, { start: 0, ms: 3 });
+    }
+
+    const originalError = console.error;
+    const errors: unknown[][] = [];
+    console.error = (...args: unknown[]) => { errors.push(args); };
+    let failed: PublishTimingLog[];
+    try {
+      failed = await runCase('fanout-fail', clock => async () => {
+        await Promise.resolve();
+        clock.advance(4);
+        throw new Error('fixture fanout failure');
+      });
+    } finally {
+      console.error = originalError;
+    }
+    assert.equal(failed.length, 2);
+    assert.ok(errors.some(args => args[0] === 'Postset claim fanout failed'));
+    for (const record of failed) {
+      assert.equal(record.result, 'published');
+      assert.equal(record.complete, true);
+      assert.deepEqual(record.stages.wait, { start: 0, ms: 0 });
+      assert.deepEqual(record.stages.fanout, { start: 0, ms: 4 });
+    }
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('direct dispatch delivers before a slow fanout resolves and waits for fanout before returning', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const asset = await f.addAsset();
+    const account = await f.addXAccount({ externalId: '1', token: 'late-fanout-token' });
+    const sent = deferred();
+    const emitted = deferred<PublishTimingLog>();
+    const fanoutGate = deferred();
+    const logs: PublishTimingLog[] = [];
+    const x = mockX({
+      upload: () => Response.json({ data: { id: '111' } }),
+      tweet: () => { sent.resolve(undefined); return Response.json({ data: { id: '222' } }, { status: 201 }); },
+    });
+    const draft = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body: 'Fanout after send', mediaIds: [asset.id] });
+    const services = { adapters: { x: x.adapter }, config: f.config, vault: f.vault, canNormalize: false };
+    const runtime = { ...services, storage: f.storage, publishingEnabled: async () => true };
+    let returned = false;
+    let dispatch: Promise<unknown> | undefined;
+    try {
+      await runPublishTiming({ id: 'fanout-after-send', emit: record => { logs.push(record); emitted.resolve(record); } }, () => withRequestCache(async () => {
+        await schedulePost(f.db, f.owner, draft.id, {
+          revision: 1, when: { type: 'now' }, destinations: [{ accountId: account.account.id, includeMedia: true }],
+        }, services);
+        const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
+        assert.ok(known);
+        dispatch = dispatchImmediate(f.db, () => runtime, async () => { assert.fail('direct jobs must not be queued'); },
+          () => fanoutGate.promise, known).then(result => { returned = true; return result; });
+        await within(sent.promise, 1000, 'tweet sent');
+        await within(emitted.promise, 1000, 'timing record');
+        assert.equal(returned, false);
+        assert.equal(logs.length, 1);
+        assert.equal(logs[0].stages.fanout, null);
+        const [target] = await f.db.select().from(postTargets).where(eq(postTargets.postId, draft.id));
+        assert.equal(target.status, 'published');
+      }));
+    } finally {
+      fanoutGate.resolve(undefined);
+    }
+    await dispatch;
+    assert.equal(returned, true);
+    assert.equal(logs.length, 1);
+    assert.equal(x.tweets.length, 1);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('X direct publish shares one refresh and one upload for an expiring credential', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const asset = await f.addAsset();
+    const account = await f.addXAccount({
+      externalId: '1', token: 'expiring-access', expiresAt: Date.now() + 1000, refreshToken: 'refresh-token',
+    });
+    const refreshStarted = deferred();
+    const refreshGate = deferred();
+    const uploadStarted = deferred();
+    const uploadGate = deferred();
+    const x = mockX({
+      refresh: async () => {
+        refreshStarted.resolve(undefined);
+        await refreshGate.promise;
+        return Response.json({
+          access_token: 'fresh-access', refresh_token: 'fresh-refresh', expires_in: 3600, scope: xScopes.join(' '),
+        });
+      },
+      upload: async () => {
+        uploadStarted.resolve(undefined);
+        await uploadGate.promise;
+        return Response.json({ data: { id: '707' } });
+      },
+      tweet: () => Response.json({ data: { id: '808' } }, { status: 201 }),
+    });
+    const draft = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body: 'Expiring direct X post', mediaIds: [asset.id] });
+    const services = { adapters: { x: x.adapter }, config: f.config, vault: f.vault, canNormalize: false };
+    const runtime = { ...services, storage: f.storage, publishingEnabled: async () => true };
+    const queued: string[] = [];
+    const waits = captureWaitUntil();
+    const logs: PublishTimingLog[] = [];
+    let preupload: Promise<unknown> | undefined;
+    let preuploadDone = false;
+    await runPublishTiming({ id: 'expiring-direct', emit: record => logs.push(record) }, () => withRequestCache(async () => {
+      await schedulePost(f.db, f.owner, draft.id, {
+        revision: 1, when: { type: 'now' }, destinations: [{ accountId: account.account.id, includeMedia: true }],
+      }, services);
+      const direct = await recall<DirectPublish>('direct-publish');
+      assert.ok(direct);
+      const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
+      assert.ok(known);
+      const dispatch = dispatchImmediatePublish({
+        method: 'POST', path: '/api/v1/workspaces/7f1c/posts/9d2e/publish', status: 200,
+        queue: { async send(message) { queued.push(message.jobId); } },
+        db: f.db, vault: f.vault, config: f.config, storage: f.storage, context: waits.context,
+        direct, known, runtimeFor: () => runtime, injected: x.adapter,
+        onPreupload: promise => {
+          preupload = promise;
+          promise.then(() => { preuploadDone = true; });
+        },
+      });
+      try {
+        await within(refreshStarted.promise, 500, 'X refresh start');
+        await new Promise(resolve => setTimeout(resolve, 20));
+        assert.equal(preuploadDone, false);
+        refreshGate.resolve(undefined);
+        await within(uploadStarted.promise, 500, 'X upload start');
+        await new Promise(resolve => setTimeout(resolve, 20));
+        assert.equal(preuploadDone, false);
+        uploadGate.resolve(undefined);
+        assert.ok(preupload);
+        await Promise.all([dispatch, preupload]);
+      } finally {
+        refreshGate.resolve(undefined);
+        uploadGate.resolve(undefined);
+      }
+    }));
+    assert.deepEqual(queued, []);
+    assert.equal(x.refreshes.length, 1);
+    assert.equal(x.uploads.length, 1);
+    assert.equal(x.tweets.length, 1);
+    assert.equal(x.uploads[0].token, 'fresh-access');
+    assert.equal(x.tweets[0].token, 'fresh-access');
+    const [target] = await f.db.select().from(postTargets).where(eq(postTargets.postId, draft.id));
+    assert.equal(target.status, 'published');
+    assert.equal(target.failure, null);
+    const [job] = await f.db.select().from(scheduledJobs).where(eq(scheduledJobs.targetId, target.id));
+    assert.equal(job.status, 'complete');
+    assert.equal(job.attempts, 1);
+    assert.equal(job.retryCount, 0);
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].result, 'published');
+    assert.equal(logs[0].complete, true);
+    assert.notEqual(logs[0].stages.credential, null);
+    assert.notEqual(logs[0].at.confirmed, null);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('X direct publish retries once on a temporary refresh failure without creating a post', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const asset = await f.addAsset();
+    const account = await f.addXAccount({
+      externalId: '1', token: 'expiring-access', expiresAt: Date.now() + 1000, refreshToken: 'refresh-token',
+    });
+    const refreshStarted = deferred();
+    const refreshGate = deferred();
+    const x = mockX({
+      refresh: async () => {
+        refreshStarted.resolve(undefined);
+        await refreshGate.promise;
+        return new Response(null, { status: 429, headers: { 'Retry-After': '5' } });
+      },
+    });
+    const draft = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body: 'Temporary refresh failure', mediaIds: [asset.id] });
+    const services = { adapters: { x: x.adapter }, config: f.config, vault: f.vault, canNormalize: false };
+    const runtime = { ...services, storage: f.storage, publishingEnabled: async () => true };
+    const queued: string[] = [];
+    const waits = captureWaitUntil();
+    let preupload: Promise<unknown> | undefined;
+    let preuploadDone = false;
+    await withRequestCache(async () => {
+      await schedulePost(f.db, f.owner, draft.id, {
+        revision: 1, when: { type: 'now' }, destinations: [{ accountId: account.account.id, includeMedia: true }],
+      }, services);
+      const direct = await recall<DirectPublish>('direct-publish');
+      assert.ok(direct);
+      const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
+      assert.ok(known);
+      const dispatch = dispatchImmediatePublish({
+        method: 'POST', path: '/api/v1/workspaces/7f1c/posts/9d2e/publish', status: 200,
+        queue: { async send(message) { queued.push(message.jobId); } },
+        db: f.db, vault: f.vault, config: f.config, storage: f.storage, context: waits.context,
+        direct, known, runtimeFor: () => runtime, injected: x.adapter,
+        onPreupload: promise => {
+          preupload = promise;
+          promise.then(() => { preuploadDone = true; });
+        },
+      });
+      try {
+        await within(refreshStarted.promise, 500, 'X refresh start');
+        await new Promise(resolve => setTimeout(resolve, 20));
+        assert.equal(preuploadDone, false);
+        refreshGate.resolve(undefined);
+        assert.ok(preupload);
+        await Promise.all([dispatch, preupload]);
+      } finally {
+        refreshGate.resolve(undefined);
+      }
+    });
+    assert.deepEqual(queued, []);
+    assert.equal(x.refreshes.length, 1);
+    assert.equal(x.uploads.length, 0);
+    assert.equal(x.tweets.length, 0);
+    const [target] = await f.db.select().from(postTargets).where(eq(postTargets.postId, draft.id));
+    assert.equal(target.status, 'retrying');
+    assert.equal(target.failure, 'provider_unavailable');
+    const [job] = await f.db.select().from(scheduledJobs).where(eq(scheduledJobs.targetId, target.id));
+    assert.equal(job.status, 'pending');
+    assert.equal(job.retryCount, 1);
+    assert.equal(job.attempts, 1);
+    const [stored] = await f.db.select().from(socialAccounts).where(eq(socialAccounts.id, account.account.id));
+    assert.equal(stored.status, 'connected');
+    assert.equal(stored.refreshClaim, null);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('X direct publish reauthorizes once on a definitive refresh failure without creating a post', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const asset = await f.addAsset();
+    const account = await f.addXAccount({
+      externalId: '1', token: 'expiring-access', expiresAt: Date.now() + 1000, refreshToken: 'refresh-token',
+    });
+    const refreshStarted = deferred();
+    const refreshGate = deferred();
+    const x = mockX({
+      refresh: async () => {
+        refreshStarted.resolve(undefined);
+        await refreshGate.promise;
+        return new Response(null, { status: 401 });
+      },
+    });
+    const draft = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body: 'Definitive refresh failure', mediaIds: [asset.id] });
+    const services = { adapters: { x: x.adapter }, config: f.config, vault: f.vault, canNormalize: false };
+    const runtime = { ...services, storage: f.storage, publishingEnabled: async () => true };
+    const queued: string[] = [];
+    const waits = captureWaitUntil();
+    let preupload: Promise<unknown> | undefined;
+    let preuploadDone = false;
+    await withRequestCache(async () => {
+      await schedulePost(f.db, f.owner, draft.id, {
+        revision: 1, when: { type: 'now' }, destinations: [{ accountId: account.account.id, includeMedia: true }],
+      }, services);
+      const direct = await recall<DirectPublish>('direct-publish');
+      assert.ok(direct);
+      const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
+      assert.ok(known);
+      const dispatch = dispatchImmediatePublish({
+        method: 'POST', path: '/api/v1/workspaces/7f1c/posts/9d2e/publish', status: 200,
+        queue: { async send(message) { queued.push(message.jobId); } },
+        db: f.db, vault: f.vault, config: f.config, storage: f.storage, context: waits.context,
+        direct, known, runtimeFor: () => runtime, injected: x.adapter,
+        onPreupload: promise => {
+          preupload = promise;
+          promise.then(() => { preuploadDone = true; });
+        },
+      });
+      try {
+        await within(refreshStarted.promise, 500, 'X refresh start');
+        await new Promise(resolve => setTimeout(resolve, 20));
+        assert.equal(preuploadDone, false);
+        refreshGate.resolve(undefined);
+        assert.ok(preupload);
+        await Promise.all([dispatch, preupload]);
+      } finally {
+        refreshGate.resolve(undefined);
+      }
+    });
+    assert.deepEqual(queued, []);
+    assert.equal(x.refreshes.length, 1);
+    assert.equal(x.uploads.length, 0);
+    assert.equal(x.tweets.length, 0);
+    const [target] = await f.db.select().from(postTargets).where(eq(postTargets.postId, draft.id));
+    assert.equal(target.status, 'failed');
+    assert.equal(target.failure, 'reauthorization_required');
+    const [job] = await f.db.select().from(scheduledJobs).where(eq(scheduledJobs.targetId, target.id));
+    assert.equal(job.status, 'complete');
+    const [stored] = await f.db.select().from(socialAccounts).where(eq(socialAccounts.id, account.account.id));
+    assert.equal(stored.status, 'reauthorization_required');
+    assert.equal(stored.credentials, null);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('authorize send rechecks permission, account state and credits before creating the post', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const policy = loadCreditPolicy(JSON.stringify({
+      version: 'sample', costs: { x: { publish: 4, publishWithLink: 13, reply: 2 }, other: { publish: 7 } },
+    }), 'cloud');
+    const scenarios = [
+      {
+        name: 'disconnected', failure: 'reauthorization_required',
+        mutate: async (account: { id: string }) => {
+          await f.db.update(socialAccounts).set({ status: 'disconnected', credentials: null }).where(eq(socialAccounts.id, account.id));
+        },
+      },
+      {
+        name: 'generation', failure: 'reauthorization_required',
+        mutate: async (account: { id: string; generation: number }) => {
+          await f.db.update(socialAccounts).set({ generation: account.generation + 1 }).where(eq(socialAccounts.id, account.id));
+        },
+      },
+      {
+        name: 'credits', failure: 'insufficient_credits',
+        mutate: async () => undefined,
+      },
+      {
+        name: 'permission', failure: 'permission_revoked',
+        mutate: async () => {
+          await f.db.update(organizationMemberships).set({ role: 'member' }).where(eq(organizationMemberships.organizationId, f.organization.id));
+        },
+      },
+    ] as const;
+    for (const [index, scenario] of scenarios.entries()) {
+      const { account } = await f.addXAccount({ externalId: `${index + 1}`, token: `authorize-send-${index}` });
+      const x = mockX();
+      const base = x.adapter;
+      let prepared = false;
+      const adapter = {
+        ...base,
+        async prepare(input: Parameters<typeof base.prepare>[0]) {
+          prepared = true;
+          await scenario.mutate(account);
+          clearRequestCache();
+          return base.prepare(input);
+        },
+      };
+      const runtime = {
+        config: { ...f.config, mode: 'cloud' as const, policy }, adapters: { x: adapter }, vault: f.vault, storage: f.storage,
+        publishingEnabled: async () => true, canNormalize: false,
+      };
+      const draft = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body: `Authorize send ${scenario.name}`, mediaIds: [] });
+      await withRequestCache(() => schedulePost(f.db, f.owner, draft.id, {
+        revision: 1, when: { type: 'now' }, destinations: [{ accountId: account.id, includeMedia: true }],
+      }, runtime));
+      const [target] = await f.db.select().from(postTargets).where(eq(postTargets.postId, draft.id));
+      const [job] = await f.db.select().from(scheduledJobs).where(eq(scheduledJobs.targetId, target.id));
+      await deliverPublication(f.db, job.id, runtime);
+      assert.equal(prepared, true, scenario.name);
+      assert.equal(x.tweets.length, 0, scenario.name);
+      const [saved] = await f.db.select().from(postTargets).where(eq(postTargets.id, target.id));
+      assert.equal(saved.status, 'failed', scenario.name);
+      assert.equal(saved.failure, scenario.failure, scenario.name);
+      const [savedJob] = await f.db.select().from(scheduledJobs).where(eq(scheduledJobs.id, job.id));
+      assert.equal(savedJob.status, 'complete', scenario.name);
+    }
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('credit reservations split across buckets with exact balances and serialize concurrent reservations', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const now = Date.now();
+    const [firstBucket, secondBucket] = await f.db.insert(creditBuckets).values([
+      { organizationId: f.organization.id, key: 'first', kind: 'standard', granted: 5, available: 5,
+        startsAt: new Date(now - 60000), expiresAt: new Date(now + 3600000) },
+      { organizationId: f.organization.id, key: 'second', kind: 'standard', granted: 10, available: 10,
+        startsAt: new Date(now - 60000), expiresAt: new Date(now + 7200000) },
+    ]).returning();
+    const reservationId = crypto.randomUUID();
+    assert.equal(await f.db.transaction(tx => reserveCredits(tx, {
+      id: reservationId, organizationId: f.organization.id, subjectId: crypto.randomUUID(), operation: 'publish',
+      provider: 'x', policy: 'sample', cost: 12,
+    })), true);
+    const buckets = (await f.db.select().from(creditBuckets)).sort((a, b) => a.expiresAt.getTime() - b.expiresAt.getTime());
+    assert.deepEqual(buckets.map(bucket => ({ key: bucket.key, available: bucket.available })), [
+      { key: 'first', available: 0 }, { key: 'second', available: 3 },
+    ]);
+    const [reservation] = await f.db.select().from(creditReservations).where(eq(creditReservations.id, reservationId));
+    assert.deepEqual(reservation.allocations, [
+      { bucketId: firstBucket.id, amount: 5 }, { bucketId: secondBucket.id, amount: 7 },
+    ]);
+    const ledger = (await f.db.select().from(creditLedger))
+      .map(row => ({ bucketId: row.bucketId, amount: row.amount, operation: row.operation }))
+      .sort((a, b) => a.amount - b.amount);
+    assert.deepEqual(ledger, [
+      { bucketId: secondBucket.id, amount: -7, operation: `reserve:${reservationId}:${secondBucket.id}` },
+      { bucketId: firstBucket.id, amount: -5, operation: `reserve:${reservationId}:${firstBucket.id}` },
+    ]);
+
+    await f.db.update(creditBuckets).set({ available: 0 }).where(eq(creditBuckets.organizationId, f.organization.id));
+    await f.db.insert(creditBuckets).values([
+      { organizationId: f.organization.id, key: 'third', kind: 'standard', granted: 10, available: 10,
+        startsAt: new Date(now - 60000), expiresAt: new Date(now + 10800000) },
+      { organizationId: f.organization.id, key: 'fourth', kind: 'standard', granted: 10, available: 10,
+        startsAt: new Date(now - 60000), expiresAt: new Date(now + 14400000) },
+    ]);
+    const attempts = [crypto.randomUUID(), crypto.randomUUID()];
+    const outcomes = await Promise.all(attempts.map(id => f.db.transaction(tx => reserveCredits(tx, {
+      id, organizationId: f.organization.id, subjectId: crypto.randomUUID(), operation: 'publish',
+      provider: 'x', policy: 'sample', cost: 12,
+    }))));
+    assert.equal(outcomes.filter(Boolean).length, 1);
+    const winner = outcomes[0] ? attempts[0] : attempts[1];
+    const saved = await f.db.select().from(creditReservations);
+    const concurrent = saved.filter(row => row.id === attempts[0] || row.id === attempts[1]);
+    assert.equal(concurrent.length, 1);
+    assert.equal(concurrent[0].id, winner);
+    const remaining = (await f.db.select().from(creditBuckets))
+      .filter(bucket => bucket.key === 'third' || bucket.key === 'fourth')
+      .reduce((total, bucket) => total + bucket.available, 0);
+    assert.equal(remaining, 8);
+    const concurrentLedger = (await f.db.select().from(creditLedger))
+      .filter(row => row.operation.startsWith(`reserve:${winner}:`));
+    assert.deepEqual(concurrentLedger.map(row => row.amount).sort((a, b) => a - b), [-10, -2]);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('two concurrent claims of the same job create one attempt with the next sequence', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const account = await f.addXAccount({ externalId: '1', token: 'claim-token' });
+    const started = deferred();
+    const gate = deferred();
+    const x = mockX({ tweet: () => Response.json({ data: { id: '909' } }, { status: 201 }) });
+    const base = x.adapter;
+    const adapter = {
+      ...base,
+      async prepare(input: Parameters<typeof base.prepare>[0]) {
+        started.resolve(undefined);
+        await gate.promise;
+        return base.prepare(input);
+      },
+    };
+    const draft = await createDraft(f.db, f.owner, { workspaceId: f.workspace.id, body: 'Concurrent claim', mediaIds: [] });
+    const services = { adapters: { x: adapter }, config: f.config, vault: f.vault, canNormalize: false };
+    const runtime = { ...services, storage: f.storage, publishingEnabled: async () => true };
+    await withRequestCache(() => schedulePost(f.db, f.owner, draft.id, {
+      revision: 1, when: { type: 'now' }, destinations: [{ accountId: account.account.id, includeMedia: true }],
+    }, services));
+    const [target] = await f.db.select().from(postTargets).where(eq(postTargets.postId, draft.id));
+    const [job] = await f.db.select().from(scheduledJobs).where(eq(scheduledJobs.targetId, target.id));
+    try {
+      const first = deliverPublication(f.db, job.id, runtime);
+      const second = deliverPublication(f.db, job.id, runtime);
+      await within(started.promise, 500, 'first claim prepare');
+      gate.resolve(undefined);
+      await Promise.all([first, second]);
+    } finally {
+      gate.resolve(undefined);
+    }
+    const attempts = await f.db.select().from(publishAttempts).where(eq(publishAttempts.jobId, job.id));
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0].sequence, 1);
+    assert.equal(attempts[0].status, 'published');
+    const [savedJob] = await f.db.select().from(scheduledJobs).where(eq(scheduledJobs.id, job.id));
+    assert.equal(savedJob.attempts, 1);
+    const [savedTarget] = await f.db.select().from(postTargets).where(eq(postTargets.id, target.id));
+    assert.equal(savedTarget.status, 'published');
+    assert.equal(x.tweets.length, 1);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('preuploadX waits for an in-flight X refresh when media preparation fails', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const asset = await f.addAsset(new Uint8Array(5_000_001));
+    const account = await f.addXAccount({
+      externalId: '1', token: 'expiring-access', expiresAt: Date.now() + 1000, refreshToken: 'refresh-token',
+    });
+    const refreshStarted = deferred();
+    const refreshGate = deferred();
+    const x = mockX({
+      refresh: async () => {
+        refreshStarted.resolve(undefined);
+        await refreshGate.promise;
+        return Response.json({
+          access_token: 'fresh-access', refresh_token: 'fresh-refresh', expires_in: 3600, scope: xScopes.join(' '),
+        });
+      },
+    });
+    const failingStorage: Storage = {
+      ...f.storage,
+      async get() { throw new Error('fixture media read failed'); },
+    };
+    const engine = { async fetch() { throw new Error('media engine must not run'); } };
+    const originalError = console.error;
+    const errors: unknown[][] = [];
+    console.error = (...args: unknown[]) => { errors.push(args); };
+    let done = false;
+    let promise: Promise<unknown> | undefined;
+    try {
+      promise = preuploadDirectPublish(f.db, f.vault, f.config, failingStorage, engine, {
+        accounts: [account.account], media: [asset], jobId,
+      }, x.adapter).then(() => { done = true; });
+      await within(refreshStarted.promise, 500, 'X refresh start');
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal(done, false);
+      refreshGate.resolve(undefined);
+      await promise;
+    } finally {
+      console.error = originalError;
+      refreshGate.resolve(undefined);
+    }
+    assert.equal(done, true);
+    assert.equal(x.refreshes.length, 1);
+    assert.equal(x.uploads.length, 0);
+    assert.ok(errors.some(args => args[0] === 'Postset X preupload failed'));
+    const [stored] = await f.db.select().from(socialAccounts).where(eq(socialAccounts.id, account.account.id));
+    assert.equal(stored.refreshClaim, null);
+    assert.equal(stored.status, 'connected');
+    assert.ok(stored.credentials);
+    const saved = JSON.parse(await f.vault.open(stored.credentials, `social:${f.workspace.id}:x:1`));
+    assert.equal(saved.accessToken, 'fresh-access');
+    assert.equal(saved.refreshToken, 'fresh-refresh');
   } finally {
     await f.cleanup();
   }

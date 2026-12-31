@@ -13,7 +13,7 @@ import { checkProviderPublications, deliverPublication, dispatchImmediate, dispa
 import { adapters } from '../../packages/social/index.ts';
 import { blueskyProvider } from '../../packages/social/bluesky.ts';
 import { xGranted, xImageIssue } from '../../packages/social/x.ts';
-import { credentialFor, supportsPublishing, type SocialAccount } from '../../packages/application/social.ts';
+import { credentialFor, deliveryCredential, supportsPublishing, type SocialAccount } from '../../packages/application/social.ts';
 import type { Adapter } from '../../packages/social/provider.ts';
 import { deliverReply, expireBusinessReviews, syncInbox, syncXActivity } from '../../packages/inbox/worker.ts';
 import { boundMail, deliverEmail } from '../../packages/email/index.ts';
@@ -23,6 +23,9 @@ import type { MediaBinding } from '../../packages/media/worker.ts';
 import { mediaForDestination, warmMediaVariants, type MediaEngine } from '../../packages/media/normalize.ts';
 import { recall, withDeliveryCache, withRequestCache } from '../../packages/database/request-cache.ts';
 import { makeApp } from './app.ts';
+import {
+  createPublishTiming, finishPendingPublishDestinations, markPublishAck, publishTimingEnabled, withPublishDestinationAccount, withPublishTiming,
+} from '../../packages/publishing/timing.ts';
 export { RealtimeHub } from '../../packages/realtime/worker.ts';
 export { MediaContainer } from '../../packages/media/worker.ts';
 
@@ -101,8 +104,8 @@ async function preuploadBluesky(db: Database, vault: Vault, config: Config, stor
       // Pre-upload is opportunistic: never refresh or claim credentials from this background path.
       const credential = await credentialFor(db, account, adapter, client, vault, { refresh: false });
       if (credential.kind !== 'ready') continue;
-      await adapter.preupload({ accountId: account.id, accountGeneration: account.generation,
-        externalId: account.externalId, credential: credential.credential, media: sources });
+      await withPublishDestinationAccount(account.id, () => adapter.preupload!({ accountId: account.id, accountGeneration: account.generation,
+        externalId: account.externalId, credential: credential.credential, media: sources }));
     } catch (error) {
       console.error('Postset bluesky preupload failed', { code: causeCode(error) });
     }
@@ -118,19 +121,28 @@ async function preuploadX(db: Database, vault: Vault, config: Config, storage: S
   const accounts = direct.accounts.filter(account => account.provider === 'x' && account.status === 'connected' &&
     supportsPublishing(adapter, client, account.scopes) && xGranted(account.scopes, ['media.write']));
   if (!accounts.length) return;
-  const sources = await mediaForDestination(db, storage, 'x', direct.media, engine);
-  if (xImageIssue(sources)) return;
-  for (const account of accounts) {
-    try {
-      const credential = await credentialFor(db, account, adapter, client, vault, { refresh: false });
-      if (credential.kind !== 'ready') continue;
-      if (!supportsPublishing(adapter, client, credential.credential.scopes) ||
-          !xGranted(credential.credential.scopes, ['media.write'])) continue;
-      await adapter.preupload({ accountId: account.id, accountGeneration: account.generation,
-        externalId: account.externalId, credential: credential.credential, media: sources });
-    } catch (error) {
-      console.error('Postset X preupload failed', { code: causeCode(error) });
+  const credentials = accounts.map(account => {
+    const credential = deliveryCredential(db, account, adapter, client, vault);
+    void credential.catch(() => undefined);
+    return credential;
+  });
+  try {
+    const sources = await mediaForDestination(db, storage, 'x', direct.media, engine);
+    if (xImageIssue(sources)) return;
+    for (const [index, account] of accounts.entries()) {
+      try {
+        const credential = await credentials[index];
+        if (credential.kind !== 'ready') continue;
+        if (!supportsPublishing(adapter, client, credential.credential.scopes) ||
+            !xGranted(credential.credential.scopes, ['media.write'])) continue;
+        await withPublishDestinationAccount(account.id, () => adapter.preupload!({ accountId: account.id, accountGeneration: account.generation,
+          externalId: account.externalId, credential: credential.credential, media: sources }));
+      } catch (error) {
+        console.error('Postset X preupload failed', { code: causeCode(error) });
+      }
     }
+  } finally {
+    await Promise.allSettled(credentials);
   }
 }
 
@@ -172,7 +184,10 @@ export async function dispatchImmediatePublish(input: {
 }) {
   const { method, path, status, queue, realtime, db, vault, config, storage, mediaEngine, context,
     direct, known, runtimeFor, injected, onPreupload } = input;
-  if (!queue || !shouldDispatchNow(method, path, status)) return;
+  if (!queue || !shouldDispatchNow(method, path, status)) {
+    finishPendingPublishDestinations('not_dispatched');
+    return;
+  }
   const startPreupload = direct && storage ? () => {
     try {
       let engine: MediaEngine | undefined;
@@ -199,11 +214,18 @@ export async function dispatchImmediatePublish(input: {
       console.error('Postset media preupload failed', { code: causeCode(error) });
     }
   } : undefined;
-  await dispatchImmediate(db, runtimeFor, jobId => queue.send({ jobId }),
-    realtime && (() => fanoutRealtime(db, realtime)), known,
-    startPreupload ? directIds => {
-      if (directIds.includes(direct!.jobId)) startPreupload();
-    } : undefined);
+  try {
+    await dispatchImmediate(db, runtimeFor, jobId => queue.send({ jobId }),
+      realtime && (() => fanoutRealtime(db, realtime)), known,
+      startPreupload ? directIds => {
+        if (directIds.includes(direct!.jobId)) startPreupload();
+      } : undefined);
+  } catch (error) {
+    finishPendingPublishDestinations('error');
+    throw error;
+  } finally {
+    finishPendingPublishDestinations('queued');
+  }
   if (realtime) await fanoutRealtime(db, realtime);
 }
 
@@ -225,11 +247,12 @@ async function backgroundDatabase(config: ReturnType<typeof loadConfig>) {
 
 export default {
   async fetch(request: Request, env: WorkerEnv, context: WorkerContext) {
-    return withRequestCache(async () => {
     const path = new URL(request.url).pathname;
     if (!path.startsWith('/api/') && !path.startsWith('/.well-known/') && !path.startsWith('/webhooks/') && path !== '/oauth/token' && path !== '/mcp') {
       return env.ASSETS.fetch(request);
     }
+    const timing = createPublishTiming({ enabled: publishTimingEnabled(env) });
+    return withPublishTiming(timing, () => withRequestCache(async () => {
     let close: (() => Promise<void>) | undefined;
     let dispatched: Promise<unknown> | undefined;
     let mediaWarm: Promise<unknown> | undefined;
@@ -261,6 +284,7 @@ export default {
         }
       });
       const response = await app.fetch(request);
+      markPublishAck();
       const direct = await recall<DirectPublish>('direct-publish');
       const known = await recall<{ ids: string[]; createdAt: Date; hasVideo: boolean }>('scheduled-jobs');
       dispatched = dispatchImmediatePublish({
@@ -277,12 +301,13 @@ export default {
       const code = errorCode(error) ?? errorCode(cause);
       const issue = step === 'configuration' && error instanceof Error && /^Invalid [A-Z a-z_0-9.,()]+$/.test(error.message)
         ? error.message : undefined;
+      finishPendingPublishDestinations('error');
       console.error('Postset Worker unavailable', { step, code, issue });
       return Response.json({ error: { code: 'unavailable', message: 'Service unavailable' } }, { status: 503 });
     } finally {
       if (close) context.waitUntil(Promise.allSettled([dispatched, mediaWarm, preupload]).finally(close));
     }
-    });
+    }));
   },
 
   async scheduled(_event: unknown, env: WorkerEnv) {

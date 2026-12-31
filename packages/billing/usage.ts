@@ -12,13 +12,16 @@ export async function reserveCredits(tx: DatabaseTransaction, values: {
   if (values.cost === 0) return true;
   // Match the receive/send lock order before reserving shared buckets and pausing any accounts.
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${values.organizationId}, 36))`);
-  const [reservation] = await tx.select({ status: creditReservations.status }).from(creditReservations)
-    .where(eq(creditReservations.id, values.id)).for('update');
-  if (reservation) return reservation.status === 'reserved';
   const instant = new Date();
-  const buckets = await tx.select().from(creditBuckets).where(and(eq(creditBuckets.organizationId, values.organizationId),
-    lte(creditBuckets.startsAt, instant), gt(creditBuckets.expiresAt, instant), gt(creditBuckets.available, 0)))
-    .orderBy(asc(creditBuckets.expiresAt), asc(creditBuckets.id)).for('update');
+  const [reservationRows, buckets] = await Promise.all([
+    tx.select({ status: creditReservations.status }).from(creditReservations)
+      .where(eq(creditReservations.id, values.id)).for('update'),
+    tx.select().from(creditBuckets).where(and(eq(creditBuckets.organizationId, values.organizationId),
+      lte(creditBuckets.startsAt, instant), gt(creditBuckets.expiresAt, instant), gt(creditBuckets.available, 0)))
+      .orderBy(asc(creditBuckets.expiresAt), asc(creditBuckets.id)).for('update'),
+  ]);
+  const [reservation] = reservationRows;
+  if (reservation) return reservation.status === 'reserved';
   if (buckets.reduce((total, bucket) => total + bucket.available, 0) < values.cost) return false;
   const parts: Allocation[] = [];
   let remaining = values.cost;
@@ -30,13 +33,13 @@ export async function reserveCredits(tx: DatabaseTransaction, values: {
   }
   const [claimed] = await tx.insert(creditReservations).values({ ...values, allocations: parts }).onConflictDoNothing().returning();
   if (!claimed) return false;
-  for (const part of parts) {
-    await tx.update(creditBuckets).set({ available: sql`${creditBuckets.available} - ${part.amount}` }).where(eq(creditBuckets.id, part.bucketId));
-    await tx.insert(creditLedger).values({
+  await Promise.all(parts.flatMap(part => [
+    tx.update(creditBuckets).set({ available: sql`${creditBuckets.available} - ${part.amount}` }).where(eq(creditBuckets.id, part.bucketId)),
+    tx.insert(creditLedger).values({
       organizationId: values.organizationId, bucketId: part.bucketId, operation: `reserve:${values.id}:${part.bucketId}`,
       amount: -part.amount, reason: 'usage_reservation',
-    });
-  }
+    }),
+  ]));
   await pauseUnaffordable(tx, values.organizationId);
   return true;
 }

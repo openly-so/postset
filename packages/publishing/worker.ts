@@ -2,12 +2,12 @@ import { notifyReconnect } from '../application/notifications.ts';
 import { and, asc, eq, inArray, isNotNull, lte, sql } from 'drizzle-orm';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
 import { posts, postTargets, publishAttempts, scheduledJobs, socialAccounts, users, workspaces } from '../database/schema.ts';
-import { credentialFor, canAccessAccount, requirePublishingFormat, socialAccountById, type SocialServices } from '../application/social.ts';
+import { credentialFor, canAccessAccount, deliveryCredential, requirePublishingFormat, socialAccountById, type SocialServices } from '../application/social.ts';
 import { capabilityFor, needsReview, principalForJob, requireScope } from '../application/access.ts';
 import { AppError, workspaceAccess } from '../application/identity.ts';
 import { MediaRejected, mediaForDestination, type MediaEngine, type MediaSource } from '../media/normalize.ts';
 import type { Storage } from '../storage/index.ts';
-import type { PublishResult } from '../social/provider.ts';
+import type { Preparation, PublishResult } from '../social/provider.ts';
 import { getPostMedia } from './schedule.ts';
 import { publishEvents, syncPostState } from './state.ts';
 import { reconcileCredits, reserveCredits, settleCredits } from '../billing/usage.ts';
@@ -15,6 +15,10 @@ import { publicationCost } from '../billing/publication.ts';
 import { providerMediaUrl } from '../media/provider-link.ts';
 import { attachmentFormatFor } from '../contracts/publishing-formats.ts';
 import { withDeliveryCache } from '../database/request-cache.ts';
+import {
+  finishPendingPublishDestinations, finishPublishDestination, markPublishConfirmed, markPublishTxDone, measurePublishStage,
+  publishTimingTime, recordPublishStage, recordPublishWait, setPublishComplete, setPublishResult, withPublishDestination,
+} from './timing.ts';
 
 type Runtime = SocialServices & {
   storage: Storage; mediaEngine?: MediaEngine;
@@ -72,12 +76,15 @@ async function claim(db: Database, jobId: string, now: Date) {
     if (!locked || locked.job.status !== 'pending' || locked.job.dueAt > now ||
       !['scheduled', 'retrying'].includes(locked.target.status)) return;
     const lease = crypto.randomUUID();
-    const [job] = await tx.update(scheduledJobs).set({
-      status: 'running', lease, leaseUntil: new Date(now.getTime() + leaseMs),
-      attempts: sql`${scheduledJobs.attempts} + 1`,
-    }).where(eq(scheduledJobs.id, jobId)).returning();
-    await tx.insert(publishAttempts).values({ id: lease, jobId, sequence: job.attempts, status: 'started' });
-    await tx.update(postTargets).set({ status: 'publishing', updatedAt: now, failure: null }).where(eq(postTargets.id, job.targetId));
+    const [jobs] = await Promise.all([
+      tx.update(scheduledJobs).set({
+        status: 'running', lease, leaseUntil: new Date(now.getTime() + leaseMs),
+        attempts: sql`${scheduledJobs.attempts} + 1`,
+      }).where(eq(scheduledJobs.id, jobId)).returning(),
+      tx.insert(publishAttempts).values({ id: lease, jobId, sequence: locked.job.attempts + 1, status: 'started' }),
+      tx.update(postTargets).set({ status: 'publishing', updatedAt: now, failure: null }).where(eq(postTargets.id, locked.job.targetId)),
+    ]);
+    const [job] = jobs;
     await syncPostState(tx, locked.post);
     return { ...locked, job, lease };
   });
@@ -127,16 +134,28 @@ async function finish(tx: DatabaseTransaction, locked: Locked, result: Result, n
 }
 
 async function finishClaim(db: Database, job: Job, result: Result) {
-  await db.transaction(async tx => {
-    const locked = await lockedJob(tx, job.id);
-    if (!locked) return;
-    const active = locked.job.status === 'running' && locked.job.lease === job.lease;
-    // Recovery clears the lease. Only the same attempt can settle an unresolved send.
-    const recovered = locked.job.status === 'complete' && locked.target.status === 'outcome_unknown' &&
-      locked.job.attempts === job.attempts && (result.kind === 'published' || result.kind === 'failed');
-    if (!active && !recovered) return;
-    await finish(tx, { ...locked, job: { ...locked.job, lease: job.lease } }, result, new Date());
-  });
+  const persistenceStart = publishTimingTime();
+  let settled = false;
+  try {
+    await db.transaction(async tx => {
+      const locked = await lockedJob(tx, job.id);
+      if (!locked) return;
+      const active = locked.job.status === 'running' && locked.job.lease === job.lease;
+      // Recovery clears the lease. Only the same attempt can settle an unresolved send.
+      const recovered = locked.job.status === 'complete' && locked.target.status === 'outcome_unknown' &&
+        locked.job.attempts === job.attempts && (result.kind === 'published' || result.kind === 'failed');
+      if (!active && !recovered) return;
+      await finish(tx, { ...locked, job: { ...locked.job, lease: job.lease } }, result, new Date());
+      settled = true;
+    });
+    if (settled) {
+      markPublishTxDone(job.id);
+      setPublishResult(job.id, result.kind, 'reason' in result ? result.reason : undefined);
+      setPublishComplete(job.id, true);
+    }
+  } finally {
+    recordPublishStage(job.id, 'persistence', persistenceStart, publishTimingTime());
+  }
 }
 
 export async function recoverPublishing(db: Database, now = new Date()) {
@@ -239,15 +258,37 @@ async function dispatchImmediateRun(
       console.error('Postset direct dispatch callback failed', { code: failureCode(error) });
     }
   }
-  if (afterClaim) await afterClaim().catch(() => console.error('Postset claim fanout failed'));
+  const fanout = afterClaim ? (async () => {
+    const fanoutStart = publishTimingTime();
+    try {
+      await afterClaim();
+    } catch {
+      console.error('Postset claim fanout failed');
+    } finally {
+      const fanoutEnd = publishTimingTime();
+      for (const jobId of direct) recordPublishStage(jobId, 'fanout', fanoutStart, fanoutEnd);
+    }
+  })().catch(error => {
+    try {
+      console.error('Postset claim fanout failed', { code: failureCode(error) });
+    } catch {
+      // Fanout logging must never reject dispatch.
+    }
+  }) : undefined;
   await Promise.allSettled(direct.map(async jobId => {
     try {
       await deliverPublication(db, jobId, runtimeFor(jobId));
     } catch (error) {
       console.error('Postset direct delivery failed', { code: failureCode(error) });
+      setPublishResult(jobId, 'error');
       await send(jobId);
+      setPublishResult(jobId, 'queued');
+    } finally {
+      finishPublishDestination(jobId);
     }
   }));
+  if (fanout) await fanout;
+  finishPendingPublishDestinations('queued');
   return { direct: direct.length, queued };
 }
 
@@ -297,8 +338,16 @@ export function deliverPublication(db: Database, jobId: string, runtime: Runtime
 }
 
 async function deliverPublicationRun(db: Database, jobId: string, runtime: Runtime) {
+  const claimStart = publishTimingTime();
+  recordPublishWait(jobId, claimStart);
   const claimed = await claim(db, jobId, new Date());
-  if (!claimed) return;
+  recordPublishStage(jobId, 'claim', claimStart, publishTimingTime());
+  if (!claimed) {
+    setPublishResult(jobId, 'skipped');
+    finishPublishDestination(jobId);
+    return;
+  }
+  const accessStart = publishTimingTime();
   const [enabled, access] = await Promise.all([
     runtime.publishingEnabled(claimed.post.organizationId),
     (async (): Promise<{ permission: 'workspace_inactive' | 'permission_revoked' | undefined; account?: typeof socialAccounts.$inferSelect }> => {
@@ -307,6 +356,7 @@ async function deliverPublicationRun(db: Database, jobId: string, runtime: Runti
       return { permission, account: await socialAccountById(db, claimed.target.accountId) };
     })(),
   ]);
+  recordPublishStage(jobId, 'access', accessStart, publishTimingTime());
   if (!enabled) {
     await finishClaim(db, claimed.job, { kind: 'failed', reason: 'publishing_disabled' });
     return;
@@ -333,89 +383,127 @@ async function deliverPublicationRun(db: Database, jobId: string, runtime: Runti
     await finishClaim(db, claimed.job, { kind: 'failed', reason: 'publishing_disabled' });
     return;
   }
-  // X may upload images or refresh OAuth during preparation. Hold the link price first.
+  // X may refresh OAuth or upload images before sending. Hold the link price first.
   const reserveFirst = account.provider === 'x' && cost !== policy?.costs.x?.publish;
-  const authorize = (phase: 'prepare' | 'send') => db.transaction(async tx => {
-    const locked = await lockedJob(tx, jobId);
-    const now = new Date();
-    if (!locked || locked.job.lease !== claimed.lease || !locked.job.leaseUntil || locked.job.leaseUntil <= now) return false;
-    const denied = await actorCanPublish(tx, locked, true);
-    if (denied) {
-      await finish(tx, locked, { kind: 'failed', reason: denied }, now);
-      return false;
-    }
-    const current = await socialAccountById(tx, account.id, { inTransaction: true });
-    if (!current || current.generation !== account.generation || current.status !== 'connected') {
-      await finish(tx, locked, { kind: 'failed', reason: 'reauthorization_required' }, now);
-      return false;
-    }
-    if ((phase === 'prepare' || !reserveFirst) && policy && cost && !await reserveCredits(tx, {
-      id: claimed.lease, subjectId: locked.target.id, organizationId: locked.workspace.organizationId,
-      operation: 'publish', provider: account.provider, policy: policy.version, cost,
-    })) {
-      await finish(tx, locked, { kind: 'failed', reason: 'insufficient_credits' }, now);
-      return false;
-    }
-    if (phase === 'prepare') return true;
-    // From this point recovery must assume the provider may have performed the publish.
-    await tx.update(scheduledJobs).set({ leaseUntil: new Date(Date.now() + leaseMs) }).where(eq(scheduledJobs.id, jobId));
-    await tx.update(publishAttempts).set({ status: 'request_sent' }).where(eq(publishAttempts.id, claimed.lease));
-    return true;
-  });
+  const authorize = (phase: 'prepare' | 'send') => {
+    const reservationStart = publishTimingTime();
+    let settled: Result | undefined;
+    return db.transaction(async tx => {
+      const locked = await lockedJob(tx, jobId);
+      const now = new Date();
+      if (!locked || locked.job.lease !== claimed.lease || !locked.job.leaseUntil || locked.job.leaseUntil <= now) return false;
+      const [denied, current] = await Promise.all([
+        actorCanPublish(tx, locked, true),
+        socialAccountById(tx, account.id, { inTransaction: true }),
+      ]);
+      if (denied) {
+        settled = { kind: 'failed', reason: denied };
+        await finish(tx, locked, settled, now);
+        return false;
+      }
+      if (!current || current.generation !== account.generation || current.status !== 'connected') {
+        settled = { kind: 'failed', reason: 'reauthorization_required' };
+        await finish(tx, locked, settled, now);
+        return false;
+      }
+      if ((phase === 'prepare' || !reserveFirst) && policy && cost && !await reserveCredits(tx, {
+        id: claimed.lease, subjectId: locked.target.id, organizationId: locked.workspace.organizationId,
+        operation: 'publish', provider: account.provider, policy: policy.version, cost,
+      })) {
+        settled = { kind: 'failed', reason: 'insufficient_credits' };
+        await finish(tx, locked, settled, now);
+        return false;
+      }
+      if (phase === 'prepare') return true;
+      // From this point recovery must assume the provider may have performed the publish.
+      await Promise.all([
+        tx.update(scheduledJobs).set({ leaseUntil: new Date(Date.now() + leaseMs) }).where(eq(scheduledJobs.id, jobId)),
+        tx.update(publishAttempts).set({ status: 'request_sent' }).where(eq(publishAttempts.id, claimed.lease)),
+      ]);
+      return true;
+    }).then(ok => {
+      const end = publishTimingTime();
+      recordPublishStage(jobId, 'reservation', reservationStart, end);
+      if (settled) {
+        recordPublishStage(jobId, 'persistence', reservationStart, end);
+        setPublishResult(jobId, settled.kind, 'reason' in settled ? settled.reason : undefined);
+        setPublishComplete(jobId, true);
+        markPublishTxDone(jobId);
+      }
+      return ok;
+    }, error => {
+      recordPublishStage(jobId, 'reservation', reservationStart, publishTimingTime());
+      throw error;
+    });
+  };
   if (reserveFirst && !await authorize('prepare')) return;
-  const token = await credentialFor(db, account, adapter, client, runtime.vault);
+  const credentialStart = publishTimingTime();
+  const token = await (account.provider === 'x'
+    ? deliveryCredential(db, account, adapter, client, runtime.vault)
+    : credentialFor(db, account, adapter, client, runtime.vault));
+  recordPublishStage(jobId, 'credential', credentialStart, publishTimingTime());
   if (token.kind !== 'ready') {
     await finishClaim(db, claimed.job, token.kind === 'wait'
       ? { kind: 'retry', reason: 'provider_unavailable' } : { kind: 'failed', reason: 'reauthorization_required' });
     return;
   }
-  const media = claimed.target.includeMedia ? await getPostMedia(db, claimed.post.id) : [];
-  if (media.some(asset => asset.status !== 'ready')) {
-    await finishClaim(db, claimed.job, { kind: 'failed', reason: 'media_unavailable' });
-    return;
-  }
-  const youtube = claimed.target.youtube ?? undefined;
-  const tiktok = claimed.target.tiktok ?? undefined;
-  const attachmentFormat = attachmentFormatFor(account.provider, media);
-  const format = capabilityFor(() => {
-    requirePublishingFormat(attachmentFormat, media.length, token.credential.scopes, client, runtime.config, !!runtime.mediaEngine);
-  });
-  if (!format.allowed) {
-    const reason = format.code === 'provider_permission_required' ? 'reauthorization_required' : 'media_unavailable';
-    await finishClaim(db, claimed.job, { kind: 'failed', reason });
-    return;
-  }
-  if (attachmentFormat && adapter.validate(claimed.target.body, media, token.credential.scopes, youtube, tiktok, client)) {
-    await finishClaim(db, claimed.job, { kind: 'failed', reason: 'media_unavailable' });
-    return;
-  }
-  let sources: MediaSource[];
-  try {
-    sources = await mediaForDestination(db, runtime.storage, account.provider, media, runtime.mediaEngine);
-    if (adapter.providerDownloads) {
-      for (const [index, source] of sources.entries()) source.publicUrl = await providerMediaUrl(
-        runtime.config.appUrl, runtime.vault, claimed.target.id, media[index].id, claimed.lease, account.provider === 'tiktok',
-      );
+  const prepare = async (): Promise<{ prepared: Preparation } | { failure: Result }> => {
+    const media = claimed.target.includeMedia ? await getPostMedia(db, claimed.post.id) : [];
+    if (media.some(asset => asset.status !== 'ready')) {
+      return { failure: { kind: 'failed', reason: 'media_unavailable' } };
     }
-  } catch (error) {
-    await finishClaim(db, claimed.job, { kind: error instanceof MediaRejected ? 'failed' : 'retry', reason: 'media_unavailable' });
+    const youtube = claimed.target.youtube ?? undefined;
+    const tiktok = claimed.target.tiktok ?? undefined;
+    const attachmentFormat = attachmentFormatFor(account.provider, media);
+    const format = capabilityFor(() => {
+      requirePublishingFormat(attachmentFormat, media.length, token.credential.scopes, client, runtime.config, !!runtime.mediaEngine);
+    });
+    if (!format.allowed) {
+      const reason = format.code === 'provider_permission_required' ? 'reauthorization_required' : 'media_unavailable';
+      return { failure: { kind: 'failed', reason } };
+    }
+    if (attachmentFormat && adapter.validate(claimed.target.body, media, token.credential.scopes, youtube, tiktok, client)) {
+      return { failure: { kind: 'failed', reason: 'media_unavailable' } };
+    }
+    let sources: MediaSource[];
+    try {
+      sources = await mediaForDestination(db, runtime.storage, account.provider, media, runtime.mediaEngine);
+      if (adapter.providerDownloads) {
+        for (const [index, source] of sources.entries()) source.publicUrl = await providerMediaUrl(
+          runtime.config.appUrl, runtime.vault, claimed.target.id, media[index].id, claimed.lease, account.provider === 'tiktok',
+        );
+      }
+    } catch (error) {
+      return { failure: { kind: error instanceof MediaRejected ? 'failed' : 'retry', reason: 'media_unavailable' } };
+    }
+    if ((youtube && youtube.visibility !== 'private' && !client.allowPublicVideo) ||
+        adapter.validate(claimed.target.body, sources, token.credential.scopes, youtube, tiktok, client)) {
+      return { failure: { kind: 'failed', reason: 'media_unavailable' } };
+    }
+    return { prepared: await withPublishDestination(jobId, () => adapter.prepare({
+      externalId: account.externalId, credential: token.credential, body: claimed.target.body,
+      media: sources, youtube, tiktok, client, providerMediaId: claimed.job.providerMediaId ?? undefined,
+      accountId: account.id, accountGeneration: account.generation, attempt: claimed.job.attempts,
+    })) };
+  };
+  const preparationStart = publishTimingTime();
+  let preparation: { prepared: Preparation } | { failure: Result };
+  try {
+    preparation = await prepare();
+  } finally {
+    recordPublishStage(jobId, 'preparation', preparationStart, publishTimingTime());
+  }
+  if ('failure' in preparation) {
+    await finishClaim(db, claimed.job, preparation.failure);
     return;
   }
-  if ((youtube && youtube.visibility !== 'private' && !client.allowPublicVideo) ||
-      adapter.validate(claimed.target.body, sources, token.credential.scopes, youtube, tiktok, client)) {
-    await finishClaim(db, claimed.job, { kind: 'failed', reason: 'media_unavailable' });
-    return;
-  }
-  const prepared = await adapter.prepare({
-    externalId: account.externalId, credential: token.credential, body: claimed.target.body,
-    media: sources, youtube, tiktok, client, providerMediaId: claimed.job.providerMediaId ?? undefined,
-    accountId: account.id, accountGeneration: account.generation, attempt: claimed.job.attempts,
-  });
+  const prepared = preparation.prepared;
   if (!('request' in prepared)) {
     await finishClaim(db, claimed.job, prepared);
     return;
   }
   if (!await authorize('send')) return;
-  const result = await prepared.request();
+  const result = await measurePublishStage(jobId, 'send', () => withPublishDestination(jobId, () => prepared.request()));
+  if (result.kind === 'published') markPublishConfirmed(jobId);
   await finishClaim(db, claimed.job, result);
 }

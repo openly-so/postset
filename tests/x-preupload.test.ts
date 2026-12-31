@@ -2,8 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { directPreuploadAccounts } from '../apps/api/cloudflare.ts';
 import { withDeliveryCache } from '../packages/database/request-cache.ts';
+import {
+  finishPublishDestination, registerPublishDestination, runPublishTiming, withPublishDestination,
+} from '../packages/publishing/timing.ts';
 import type { Preparation } from '../packages/social/provider.ts';
 import { deferred, encoded, flush, mockX, within, xCredential, xMedia, xScopes } from './fixtures/x.ts';
+import { testClock, withTimedDestination } from './fixtures/timing.ts';
 
 const first = new Uint8Array([1, 2, 3, 4]);
 const second = new Uint8Array([5, 6, 7, 8]);
@@ -424,6 +428,228 @@ test('X pre-upload and prepare share the two-upload limit in one request', async
   assert.equal(x.uploads.length, 3);
   assert.equal(x.maxActive(), 2);
   assert.deepEqual(x.tweets[0].media, ['300']);
+});
+
+test('X text-only timing records creation and confirmation without upload intervals', async () => {
+  const clock = testClock();
+  const x = mockX({ tweet: () => { clock.advance(7); return Response.json({ data: { id: '900' } }, { status: 201 }); } });
+  const { log } = await withTimedDestination({ clock, media: [] }, async () => {
+    const prepared = await x.adapter.prepare({ body: 'Hello X', externalId: '1', credential: xCredential(), media: [] });
+    assert.deepEqual(await requestOf(prepared)(), { kind: 'published', externalId: '900' });
+  });
+  assert.equal(log.counts.uploads, 0);
+  assert.equal(log.intervals.upload, null);
+  assert.equal(log.intervals.read, null);
+  assert.equal('convert' in log.intervals, false);
+  assert.deepEqual(log.intervals.create, { start: 0, ms: 7 });
+  assert.notEqual(log.at.confirmed, null);
+  assert.equal(log.missing.includes('confirmed'), false);
+});
+
+test('X image timing records read, upload and confirmation', async () => {
+  const clock = testClock();
+  const bytes = first;
+  const media = [{
+    mimeType: 'image/jpeg', size: bytes.length, cacheKey: 'asset-1',
+    read: async () => { clock.advance(2); return bytes.buffer.slice(0) as ArrayBuffer; },
+  }];
+  const x = mockX({
+    upload: () => { clock.advance(11); return Response.json({ data: { id: '101' } }); },
+    tweet: () => { clock.advance(5); return Response.json({ data: { id: '900' } }, { status: 201 }); },
+  });
+  const { log } = await withTimedDestination({ clock, media: [{ mimeType: 'image/jpeg', size: bytes.length }] }, async () => {
+    const prepared = await x.adapter.prepare({ body: 'With image', externalId: '1', credential: xCredential(), media,
+      accountId: 'account-1', accountGeneration: 1, attempt: 1 });
+    assert.deepEqual(await requestOf(prepared)(), { kind: 'published', externalId: '900' });
+  });
+  assert.equal(log.counts.uploads, 1);
+  assert.deepEqual(log.intervals.read, { start: 0, ms: 2 });
+  assert.deepEqual(log.intervals.upload, { start: 2, ms: 11 });
+  assert.deepEqual(log.intervals.create, { start: 13, ms: 5 });
+  assert.notEqual(log.at.confirmed, null);
+});
+
+test('X pre-upload reuse counts one upload and records the reuse wait', async () => {
+  const clock = testClock();
+  const started = deferred();
+  const gate = deferred();
+  const media = [{
+    mimeType: 'image/jpeg', size: first.length, cacheKey: 'asset-1',
+    read: async () => first.buffer.slice(0) as ArrayBuffer,
+  }];
+  const x = mockX({
+    upload: async () => { started.resolve(undefined); await gate.promise; return Response.json({ data: { id: '101' } }); },
+    tweet: () => { clock.advance(3); return Response.json({ data: { id: '900' } }, { status: 201 }); },
+  });
+  const credential = xCredential();
+  const { log } = await withTimedDestination({ clock, media: [{ mimeType: 'image/jpeg', size: first.length }] }, async () => {
+    const preupload = x.adapter.preupload!({ accountId: 'account-1', accountGeneration: 1, externalId: '1', credential, media });
+    await within(started.promise, 500, 'pre-upload');
+    clock.advance(5);
+    const preparedPromise = x.adapter.prepare({ body: 'With image', externalId: '1', credential, media,
+      accountId: 'account-1', accountGeneration: 1, attempt: 1 });
+    await flush();
+    clock.advance(7);
+    gate.resolve(undefined);
+    await preupload;
+    const prepared = await preparedPromise;
+    assert.deepEqual(await requestOf(prepared)(), { kind: 'published', externalId: '900' });
+  });
+  assert.equal(log.counts.uploads, 1);
+  assert.deepEqual(log.intervals.upload, { start: 0, ms: 12 });
+  assert.deepEqual(log.intervals.reuseWait, { start: 5, ms: 7 });
+  assert.deepEqual(log.intervals.create, { start: 12, ms: 3 });
+});
+
+test('X multiple image timing counts each upload once and unions parallel upload intervals', async () => {
+  const clock = testClock();
+  const images = [first, second, third];
+  const media = images.map((bytes, index) => ({
+    mimeType: 'image/jpeg', size: bytes.length, cacheKey: `asset-${index}`,
+    read: async () => bytes.buffer.slice(0) as ArrayBuffer,
+  }));
+  const gates = images.map(() => deferred());
+  const started = images.map(() => deferred());
+  const byEncoded = new Map(images.map((bytes, index) => [encoded(bytes), index]));
+  const x = mockX({
+    upload: async body => {
+      const index = byEncoded.get(body.media)!;
+      started[index].resolve(undefined);
+      await gates[index].promise;
+      return Response.json({ data: { id: String(100 + index) } });
+    },
+    tweet: () => { clock.advance(4); return Response.json({ data: { id: '900' } }, { status: 201 }); },
+  });
+  const { log } = await withTimedDestination({ clock, media: images.map(bytes => ({ mimeType: 'image/jpeg', size: bytes.length })) }, async () => {
+    const preparedPromise = x.adapter.prepare({ body: 'Three images', externalId: '1', credential: xCredential(), media });
+    await within(started[0].promise, 500, 'first upload');
+    await within(started[1].promise, 500, 'second upload');
+    await flush();
+    clock.advance(10);
+    gates[1].resolve(undefined);
+    await within(started[2].promise, 500, 'third upload');
+    clock.advance(10);
+    gates[0].resolve(undefined);
+    await flush();
+    clock.advance(10);
+    gates[2].resolve(undefined);
+    const prepared = await preparedPromise;
+    assert.deepEqual(await requestOf(prepared)(), { kind: 'published', externalId: '900' });
+  });
+  assert.equal(log.counts.uploads, 3);
+  assert.deepEqual(log.intervals.upload, { start: 0, ms: 30 });
+  assert.deepEqual(x.tweets[0].media, ['100', '101', '102']);
+});
+
+test('X pre-upload failure timing counts the attempted upload once and omits confirmation', async () => {
+  const clock = testClock();
+  const media = [xMedia(first, 'asset-1')];
+  const x = mockX({ upload: () => { clock.advance(6); return new Response(null, { status: 429, headers: { 'Retry-After': '7' } }); } });
+  const credential = xCredential();
+  const { log, value } = await withTimedDestination({
+    clock, media: [{ mimeType: 'image/jpeg', size: first.length }], result: 'retry', reason: 'provider_rate_limited',
+  }, async () => {
+    await x.adapter.preupload!({ accountId: 'account-1', accountGeneration: 1, externalId: '1', credential, media });
+    return x.adapter.prepare({ body: 'Failure', externalId: '1', credential, media,
+      accountId: 'account-1', accountGeneration: 1, attempt: 1 });
+  });
+  assert.deepEqual(value, { kind: 'retry', reason: 'provider_rate_limited', after: 7000 });
+  assert.equal(x.uploads.length, 1);
+  assert.equal(x.tweets.length, 0);
+  assert.equal(log.counts.uploads, 1);
+  assert.notEqual(log.intervals.upload, null);
+  assert.equal(log.intervals.create, null);
+  assert.equal(log.at.confirmed, null);
+  assert.ok(log.missing.includes('confirmed'));
+});
+
+test('X expired cached upload timing counts both actual uploads once', async () => {
+  const clock = testClock();
+  const x = mockX({
+    upload: (_, index) => {
+      clock.advance(4);
+      return Response.json({ data: { id: String(100 + index), ...(index === 0 ? { expires_after_secs: 0 } : {}) } });
+    },
+    tweet: () => { clock.advance(2); return Response.json({ data: { id: '900' } }, { status: 201 }); },
+  });
+  const media = [xMedia(first, 'asset-1')];
+  const credential = xCredential();
+  const { log } = await withTimedDestination({ clock, media: [{ mimeType: 'image/jpeg', size: first.length }] }, async () => {
+    await x.adapter.preupload!({ accountId: 'account-1', accountGeneration: 1, externalId: '1', credential, media });
+    const prepared = await x.adapter.prepare({ body: 'Expired id', externalId: '1', credential, media,
+      accountId: 'account-1', accountGeneration: 1, attempt: 1 });
+    assert.deepEqual(await requestOf(prepared)(), { kind: 'published', externalId: '900' });
+  });
+  assert.equal(log.counts.uploads, 2);
+  assert.deepEqual(log.intervals.upload, { start: 0, ms: 8 });
+  assert.notEqual(log.intervals.reuseWait, null);
+  assert.notEqual(log.at.confirmed, null);
+});
+
+test('X final creation timing records 429 and uncertain outcomes without confirmation', async () => {
+  const clock = testClock();
+  const limited = mockX({ tweet: () => { clock.advance(3); return new Response(null, { status: 429, headers: { 'Retry-After': '5' } }); } });
+  const { log: limitedLog, value: limitedValue } = await withTimedDestination({
+    clock, media: [], result: 'retry', reason: 'provider_rate_limited',
+  }, async () => {
+    const prepared = await limited.adapter.prepare({ body: 'Limited', externalId: '1', credential: xCredential(), media: [] });
+    return requestOf(prepared)();
+  });
+  assert.deepEqual(limitedValue, { kind: 'retry', reason: 'provider_rate_limited', after: 5000 });
+  assert.deepEqual(limitedLog.intervals.create, { start: 0, ms: 3 });
+  assert.equal(limitedLog.at.confirmed, null);
+  assert.ok(limitedLog.missing.includes('confirmed'));
+
+  const unknownClock = testClock();
+  const unknown = mockX({ tweet: () => { unknownClock.advance(6); return Promise.reject(new Error('fixture tweet transport failure')); } });
+  const { log: unknownLog, value: unknownValue } = await withTimedDestination({
+    clock: unknownClock, media: [], result: 'outcome_unknown',
+  }, async () => {
+    const prepared = await unknown.adapter.prepare({ body: 'Unknown', externalId: '1', credential: xCredential(), media: [] });
+    return requestOf(prepared)();
+  });
+  assert.deepEqual(unknownValue, { kind: 'outcome_unknown' });
+  assert.deepEqual(unknownLog.intervals.create, { start: 0, ms: 6 });
+  assert.equal(unknownLog.at.confirmed, null);
+  assert.ok(unknownLog.missing.includes('confirmed'));
+});
+
+test('active X timing adds no measurable overhead to a simulated publish', async () => {
+  const iterations = 100;
+  async function batch(timed: boolean) {
+    const x = mockX();
+    const start = performance.now();
+    for (let index = 0; index < iterations; index++) {
+      const execute = async () => {
+        const prepared = await x.adapter.prepare({ body: 'Hello X', externalId: '1', credential: xCredential(), media: [] });
+        await requestOf(prepared)();
+      };
+      if (timed) {
+        await runPublishTiming({ id: 'bench', now: () => performance.now(), emit: () => {} }, async () => {
+          registerPublishDestination('job', { accountId: 'account', provider: 'x', media: [] });
+          await withPublishDestination('job', execute);
+          finishPublishDestination('job');
+        });
+      } else {
+        await execute();
+      }
+    }
+    return { elapsed: performance.now() - start, uploads: x.uploads.length, tweets: x.tweets.length };
+  }
+  const controlBatch = await batch(false);
+  const activeBatch = await batch(true);
+  assert.equal(controlBatch.tweets, iterations);
+  assert.equal(activeBatch.tweets, iterations);
+  assert.equal(activeBatch.uploads, controlBatch.uploads);
+  const control: number[] = [];
+  const active: number[] = [];
+  for (let round = 0; round < 3; round++) {
+    control.push((await batch(false)).elapsed);
+    active.push((await batch(true)).elapsed);
+  }
+  control.sort((a, b) => a - b);
+  active.sort((a, b) => a - b);
+  assert.ok(active[1] <= control[1] + Math.max(100, control[1] * 0.5), `active timing median ${active[1]}ms vs control ${control[1]}ms`);
 });
 
 test('X tweet failures preserve rate limits and outcome_unknown', async () => {

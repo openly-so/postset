@@ -27,13 +27,15 @@ function eventSignal(post: PostScope, type: string, payload: Record<string, unkn
 
 export async function publishEvents(tx: DatabaseTransaction, post: PostScope, events: PostEvent[]) {
   if (!events.length) return;
-  await tx.insert(outboxEvents).values(events.map(event => ({
-    workspaceId: post.workspaceId, organizationId: post.organizationId, subjectId: post.id,
-    type: event.type, payload: event.payload ?? {},
-  })));
   const primary = events.find(event => typeof event.payload?.accountId === 'string') ?? events[0];
   const signal = eventSignal(post, primary.type, primary.payload ?? {});
-  await tx.execute(sql`select pg_notify('postset_events', ${signal})`);
+  await Promise.all([
+    tx.insert(outboxEvents).values(events.map(event => ({
+      workspaceId: post.workspaceId, organizationId: post.organizationId, subjectId: post.id,
+      type: event.type, payload: event.payload ?? {},
+    }))),
+    tx.execute(sql`select pg_notify('postset_events', ${signal})`),
+  ]);
   for (const event of events) await eventNotice(tx, post, event.type, event.payload ?? {});
 }
 

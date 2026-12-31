@@ -13,6 +13,7 @@ import type { Credential } from '../packages/social/provider.ts';
 import type { Storage } from '../packages/storage/index.ts';
 import { preuploadDirectPublish } from '../apps/api/cloudflare.ts';
 import { eq } from 'drizzle-orm';
+import { withTimedDestination, testClock, type TestClock } from './fixtures/timing.ts';
 
 const database = process.env.POSTSET_TEST_DATABASE_URL;
 const origin = 'https://postset.preupload.fixture.invalid';
@@ -70,7 +71,14 @@ async function fixture() {
   };
 }
 
-function providerWith(f: Awaited<ReturnType<typeof fixture>>, counts: { upload: number; record: number }, failFirstUpload = false) {
+type ProviderOptions = {
+  uploadStatus?: number;
+  recordStatus?: number;
+  recordReject?: boolean;
+  clock?: TestClock;
+};
+
+function providerWith(f: Awaited<ReturnType<typeof fixture>>, counts: { upload: number; record: number }, failFirstUpload = false, options: ProviderOptions = {}) {
   let failUpload = failFirstUpload;
   let blobs = 0;
   return blueskyProvider(f.db, f.vault, f.config.bluesky!, async (input, init) => {
@@ -88,15 +96,19 @@ function providerWith(f: Awaited<ReturnType<typeof fixture>>, counts: { upload: 
     assert.equal(request.headers.get('authorization'), 'DPoP fixture-bluesky');
     assert.ok(request.headers.get('dpop'));
     if (target.pathname === '/xrpc/com.atproto.repo.uploadBlob') {
-      
       counts.upload++;
+      if (options.uploadStatus) return new Response(null, { status: options.uploadStatus, headers: { 'Retry-After': '5' } });
       const payload = new Uint8Array(await request.arrayBuffer());
       if (failUpload) { failUpload = false; return new Response(null, { status: 500 }); }
       blobs++;
+      options.clock?.advance(4);
       return Response.json({ blob: { $type: 'blob', ref: { $link: 'bafkfixture' + blobs }, mimeType: 'image/jpeg', size: payload.length } });
     }
     assert.equal(target.pathname, '/xrpc/com.atproto.repo.createRecord');
     counts.record++;
+    options.clock?.advance(3);
+    if (options.recordReject) throw new Error('fixture record failure');
+    if (options.recordStatus) return new Response(null, { status: options.recordStatus, headers: { 'Retry-After': '5' } });
     const { repo, collection } = await request.json();
     assert.equal(repo, did);
     assert.equal(collection, 'app.bsky.feed.post');
@@ -176,5 +188,142 @@ test('Bluesky pre-upload skips a near-expiry credential without claiming a refre
     assert.equal(stored.refreshUntil, null);
     assert.equal(stored.status, 'connected');
     assert.equal(stored.credentials, encrypted);
+  } finally { await f.cleanup(); }
+});
+
+test('Bluesky pre-upload reuse timing counts one upload and records its intervals', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const clock = testClock();
+    const counts = { upload: 0, record: 0 };
+    const adapter = providerWith(f, counts, false, { clock });
+    const { log } = await withTimedDestination({ provider: 'bluesky', clock, media: [{ mimeType: 'image/jpeg', size: f.media.size }] }, async () => {
+      await adapter.preupload!({ accountId: 'account-1', accountGeneration: 1, externalId: did, credential: f.credential, media: [f.media] });
+      const prepared = await adapter.prepare({ externalId: did, credential: f.credential, body: '', media: [f.media],
+        accountId: 'account-1', accountGeneration: 1, attempt: 1 });
+      assert.ok('request' in prepared);
+      assert.equal((await prepared.request()).kind, 'published');
+    });
+    assert.equal(counts.upload, 1);
+    assert.equal(counts.record, 1);
+    assert.equal(log.counts.uploads, 1);
+    assert.equal('convert' in log.intervals, false);
+    assert.notEqual(log.intervals.preload, null);
+    assert.notEqual(log.intervals.read, null);
+    assert.notEqual(log.intervals.upload, null);
+    assert.notEqual(log.intervals.reuseWait, null);
+    assert.notEqual(log.intervals.create, null);
+    assert.notEqual(log.at.confirmed, null);
+    assert.equal(log.missing.includes('confirmed'), false);
+  } finally { await f.cleanup(); }
+});
+
+test('Bluesky multiple image timing counts each upload once', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const clock = testClock();
+    const counts = { upload: 0, record: 0 };
+    const adapter = providerWith(f, counts, false, { clock });
+    const secondMedia = { ...f.media, cacheKey: 'variant-hash-2' };
+    const { log } = await withTimedDestination({
+      provider: 'bluesky', clock, media: [{ mimeType: 'image/jpeg', size: f.media.size }, { mimeType: 'image/jpeg', size: secondMedia.size }],
+    }, async () => {
+      const prepared = await adapter.prepare({ externalId: did, credential: f.credential, body: 'Two images', media: [f.media, secondMedia],
+        accountId: 'account-1', accountGeneration: 1, attempt: 1 });
+      assert.ok('request' in prepared);
+      assert.equal((await prepared.request()).kind, 'published');
+    });
+    assert.equal(counts.upload, 2);
+    assert.equal(counts.record, 1);
+    assert.equal(log.counts.uploads, 2);
+    assert.notEqual(log.intervals.upload, null);
+    assert.equal('convert' in log.intervals, false);
+    assert.notEqual(log.at.confirmed, null);
+  } finally { await f.cleanup(); }
+});
+
+test('Bluesky preload failure timing counts the fallback upload and confirmation', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const clock = testClock();
+    const counts = { upload: 0, record: 0 };
+    const adapter = providerWith(f, counts, true, { clock });
+    const { log } = await withTimedDestination({ provider: 'bluesky', clock, media: [{ mimeType: 'image/jpeg', size: f.media.size }] }, async () => {
+      await adapter.preupload!({ accountId: 'account-1', accountGeneration: 1, externalId: did, credential: f.credential, media: [f.media] });
+      const prepared = await adapter.prepare({ externalId: did, credential: f.credential, body: '', media: [f.media],
+        accountId: 'account-1', accountGeneration: 1, attempt: 1 });
+      assert.ok('request' in prepared);
+      assert.equal((await prepared.request()).kind, 'published');
+    });
+    assert.equal(counts.upload, 2);
+    assert.equal(counts.record, 1);
+    assert.equal(log.counts.uploads, 2);
+    assert.notEqual(log.intervals.upload, null);
+    assert.notEqual(log.intervals.create, null);
+    assert.notEqual(log.at.confirmed, null);
+  } finally { await f.cleanup(); }
+});
+
+test('Bluesky timing records 429 and uncertain outcomes without confirmation', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const clock = testClock();
+    const limitedUpload = providerWith(f, { upload: 0, record: 0 }, false, { clock, uploadStatus: 429 });
+    const uploadResult = await withTimedDestination({
+      provider: 'bluesky', clock, media: [{ mimeType: 'image/jpeg', size: f.media.size }], result: 'retry', reason: 'provider_rate_limited',
+    }, async () => limitedUpload.prepare({ externalId: did, credential: f.credential, body: '', media: [f.media],
+      accountId: 'account-1', accountGeneration: 1, attempt: 1 }));
+    assert.deepEqual(uploadResult.value, { kind: 'retry', reason: 'provider_rate_limited', after: 5000 });
+    assert.equal(uploadResult.log.counts.uploads, 1);
+    assert.notEqual(uploadResult.log.intervals.upload, null);
+    assert.equal(uploadResult.log.intervals.create, null);
+    assert.equal(uploadResult.log.at.confirmed, null);
+    assert.ok(uploadResult.log.missing.includes('confirmed'));
+
+    const limitedRecord = providerWith(f, { upload: 0, record: 0 }, false, { clock, recordStatus: 429 });
+    const recordResult = await withTimedDestination({
+      provider: 'bluesky', clock, media: [], result: 'retry', reason: 'provider_rate_limited',
+    }, async () => {
+      const prepared = await limitedRecord.prepare({ externalId: did, credential: f.credential, body: 'Limited', media: [],
+        accountId: 'account-1', accountGeneration: 1, attempt: 1 });
+      assert.ok('request' in prepared);
+      return prepared.request();
+    });
+    assert.deepEqual(recordResult.value, { kind: 'retry', reason: 'provider_rate_limited', after: 5000 });
+    assert.deepEqual(recordResult.log.intervals.create, { start: 0, ms: 3 });
+    assert.equal(recordResult.log.at.confirmed, null);
+    assert.ok(recordResult.log.missing.includes('confirmed'));
+
+    const unknownRecord = providerWith(f, { upload: 0, record: 0 }, false, { clock, recordReject: true });
+    const unknownResult = await withTimedDestination({ provider: 'bluesky', clock, media: [], result: 'outcome_unknown' }, async () => {
+      const prepared = await unknownRecord.prepare({ externalId: did, credential: f.credential, body: 'Unknown', media: [],
+        accountId: 'account-1', accountGeneration: 1, attempt: 1 });
+      assert.ok('request' in prepared);
+      return prepared.request();
+    });
+    assert.deepEqual(unknownResult.value, { kind: 'outcome_unknown' });
+    assert.deepEqual(unknownResult.log.intervals.create, { start: 0, ms: 3 });
+    assert.equal(unknownResult.log.at.confirmed, null);
+    assert.ok(unknownResult.log.missing.includes('confirmed'));
+  } finally { await f.cleanup(); }
+});
+
+test('Bluesky timing counts a second actual upload when the attempt does not reuse the cache', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const clock = testClock();
+    const counts = { upload: 0, record: 0 };
+    const adapter = providerWith(f, counts, false, { clock });
+    const { log } = await withTimedDestination({ provider: 'bluesky', clock, media: [{ mimeType: 'image/jpeg', size: f.media.size }] }, async () => {
+      await adapter.preupload!({ accountId: 'account-1', accountGeneration: 1, externalId: did, credential: f.credential, media: [f.media] });
+      const prepared = await adapter.prepare({ externalId: did, credential: f.credential, body: '', media: [f.media],
+        accountId: 'account-1', accountGeneration: 1, attempt: 2 });
+      assert.ok('request' in prepared);
+      assert.equal((await prepared.request()).kind, 'published');
+    });
+    assert.equal(counts.upload, 2);
+    assert.equal(log.counts.uploads, 2);
+    assert.equal(log.intervals.reuseWait, null);
+    assert.notEqual(log.at.confirmed, null);
   } finally { await f.cleanup(); }
 });
