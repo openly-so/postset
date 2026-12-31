@@ -13,7 +13,7 @@ import { checkProviderPublications, deliverPublication, dispatchImmediate, dispa
 import { adapters } from '../../packages/social/index.ts';
 import { blueskyProvider } from '../../packages/social/bluesky.ts';
 import { xGranted, xImageIssue } from '../../packages/social/x.ts';
-import { credentialFor, supportsPublishing, type SocialAccount } from '../../packages/application/social.ts';
+import { credentialFor, deliveryCredential, supportsPublishing, type SocialAccount } from '../../packages/application/social.ts';
 import type { Adapter } from '../../packages/social/provider.ts';
 import { deliverReply, expireBusinessReviews, syncInbox, syncXActivity } from '../../packages/inbox/worker.ts';
 import { boundMail, deliverEmail } from '../../packages/email/index.ts';
@@ -121,11 +121,16 @@ async function preuploadX(db: Database, vault: Vault, config: Config, storage: S
   const accounts = direct.accounts.filter(account => account.provider === 'x' && account.status === 'connected' &&
     supportsPublishing(adapter, client, account.scopes) && xGranted(account.scopes, ['media.write']));
   if (!accounts.length) return;
+  const credentials = accounts.map(account => {
+    const credential = deliveryCredential(db, account, adapter, client, vault);
+    void credential.catch(() => undefined);
+    return credential;
+  });
   const sources = await mediaForDestination(db, storage, 'x', direct.media, engine);
   if (xImageIssue(sources)) return;
-  for (const account of accounts) {
+  for (const [index, account] of accounts.entries()) {
     try {
-      const credential = await credentialFor(db, account, adapter, client, vault, { refresh: false });
+      const credential = await credentials[index];
       if (credential.kind !== 'ready') continue;
       if (!supportsPublishing(adapter, client, credential.credential.scopes) ||
           !xGranted(credential.credential.scopes, ['media.write'])) continue;

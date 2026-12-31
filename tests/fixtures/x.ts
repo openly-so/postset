@@ -3,8 +3,8 @@ import type { Credential, PrepareMedia } from '../../packages/social/provider.ts
 
 export const xScopes = ['tweet.read', 'users.read', 'tweet.write', 'offline.access', 'media.write'];
 
-export function xCredential(accessToken = 'fixture-x-token', scopes = xScopes, expiresAt = Date.now() + 3600000): Credential {
-  return { accessToken, scopes, expiresAt };
+export function xCredential(accessToken = 'fixture-x-token', scopes = xScopes, expiresAt = Date.now() + 3600000, refreshToken?: string): Credential {
+  return { accessToken, scopes, expiresAt, ...(refreshToken ? { refreshToken } : {}) };
 }
 
 export function xMedia(bytes: Uint8Array, cacheKey?: string, mimeType = 'image/jpeg'): PrepareMedia {
@@ -47,14 +47,23 @@ type TweetBody = { text: string; media?: { media_ids: string[] } };
 export function mockX(options: {
   upload?: (body: UploadBody, index: number) => Promise<Response> | Response;
   tweet?: (body: TweetBody, token: string) => Promise<Response> | Response;
+  refresh?: (body: URLSearchParams, index: number) => Promise<Response> | Response;
 } = {}) {
   const uploads: { media: string; token: string; category: string }[] = [];
   const tweets: { text: string; media?: string[]; token: string }[] = [];
+  const refreshes: URLSearchParams[] = [];
   let active = 0;
   let maxActive = 0;
   const adapter = xAdapter(async (input, init) => {
     const url = new URL(String(input));
     const token = new Headers(init?.headers).get('authorization')?.replace(/^Bearer /, '') ?? '';
+    if (url.pathname === '/2/oauth2/token') {
+      const body = init?.body instanceof URLSearchParams ? init.body : new URLSearchParams(String(init?.body ?? ''));
+      refreshes.push(body);
+      return await (options.refresh?.(body, refreshes.length - 1) ?? Response.json({
+        access_token: 'refreshed-token', refresh_token: 'rotated-refresh', expires_in: 3600, scope: xScopes.join(' '),
+      }));
+    }
     if (url.pathname === '/2/media/upload') {
       const body = JSON.parse(String(init?.body)) as UploadBody;
       const index = uploads.length;
@@ -74,5 +83,5 @@ export function mockX(options: {
     }
     throw new Error(`Unexpected X request: ${url.pathname}`);
   });
-  return { adapter, uploads, tweets, maxActive: () => maxActive, active: () => active };
+  return { adapter, uploads, tweets, refreshes, maxActive: () => maxActive, active: () => active };
 }

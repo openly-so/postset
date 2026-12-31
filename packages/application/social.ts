@@ -26,7 +26,7 @@ import { entitlement } from '../billing/service.ts';
 import { capabilityFor, onlyHuman, requireScope } from './access.ts';
 import { publishingAvailability, requireConnectionManagement, requireInboxAccess, schedulingCapabilities } from './workspace-capabilities.ts';
 import { AppError, mutableWorkspace, requireActiveWorkspace, requireWorkspaceOperation, workspaceAccess, type Access, type Human, type WorkspaceAccess } from './identity.ts';
-import { memoize } from '../database/request-cache.ts';
+import { forget, lookup, memoize } from '../database/request-cache.ts';
 
 export const canAccessAccount = (access: Access, accountId: string) => access.accountScope === null || access.accountScope.includes(accountId);
 export const supportsPublishing = (adapter: Adapter, client: Client, scopes: string[]) =>
@@ -523,6 +523,15 @@ export async function disconnectAccount(db: Database, human: Human, workspaceId:
 }
 
 export type CredentialResult = { kind: 'ready'; credential: Credential } | { kind: 'wait' } | { kind: 'reauthorize' };
+
+export function deliveryCredential(db: Database, account: SocialAccount, adapter: Adapter, client: Client, vault: Vault): Promise<CredentialResult> {
+  const key = `delivery-credential:${account.id}:${account.generation}:${account.updatedAt.getTime()}`;
+  const promise = memoize(key, () => credentialFor(db, account, adapter, client, vault));
+  void promise.catch(() => {
+    if (lookup(key) === promise) forget(key);
+  });
+  return promise;
+}
 
 export async function credentialFor(db: Database, account: SocialAccount, adapter: Adapter, client: Client, vault: Vault,
   options?: { refresh?: boolean }): Promise<CredentialResult> {

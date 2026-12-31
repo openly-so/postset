@@ -2,7 +2,7 @@ import { notifyReconnect } from '../application/notifications.ts';
 import { and, asc, eq, inArray, isNotNull, lte, sql } from 'drizzle-orm';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
 import { posts, postTargets, publishAttempts, scheduledJobs, socialAccounts, users, workspaces } from '../database/schema.ts';
-import { credentialFor, canAccessAccount, requirePublishingFormat, socialAccountById, type SocialServices } from '../application/social.ts';
+import { credentialFor, canAccessAccount, deliveryCredential, requirePublishingFormat, socialAccountById, type SocialServices } from '../application/social.ts';
 import { capabilityFor, needsReview, principalForJob, requireScope } from '../application/access.ts';
 import { AppError, workspaceAccess } from '../application/identity.ts';
 import { MediaRejected, mediaForDestination, type MediaEngine, type MediaSource } from '../media/normalize.ts';
@@ -76,12 +76,15 @@ async function claim(db: Database, jobId: string, now: Date) {
     if (!locked || locked.job.status !== 'pending' || locked.job.dueAt > now ||
       !['scheduled', 'retrying'].includes(locked.target.status)) return;
     const lease = crypto.randomUUID();
-    const [job] = await tx.update(scheduledJobs).set({
-      status: 'running', lease, leaseUntil: new Date(now.getTime() + leaseMs),
-      attempts: sql`${scheduledJobs.attempts} + 1`,
-    }).where(eq(scheduledJobs.id, jobId)).returning();
-    await tx.insert(publishAttempts).values({ id: lease, jobId, sequence: job.attempts, status: 'started' });
-    await tx.update(postTargets).set({ status: 'publishing', updatedAt: now, failure: null }).where(eq(postTargets.id, job.targetId));
+    const [jobs] = await Promise.all([
+      tx.update(scheduledJobs).set({
+        status: 'running', lease, leaseUntil: new Date(now.getTime() + leaseMs),
+        attempts: sql`${scheduledJobs.attempts} + 1`,
+      }).where(eq(scheduledJobs.id, jobId)).returning(),
+      tx.insert(publishAttempts).values({ id: lease, jobId, sequence: locked.job.attempts + 1, status: 'started' }),
+      tx.update(postTargets).set({ status: 'publishing', updatedAt: now, failure: null }).where(eq(postTargets.id, locked.job.targetId)),
+    ]);
+    const [job] = jobs;
     await syncPostState(tx, locked.post);
     return { ...locked, job, lease };
   });
@@ -255,7 +258,7 @@ async function dispatchImmediateRun(
       console.error('Postset direct dispatch callback failed', { code: failureCode(error) });
     }
   }
-  if (afterClaim) {
+  const fanout = afterClaim ? (async () => {
     const fanoutStart = publishTimingTime();
     try {
       await afterClaim();
@@ -265,7 +268,13 @@ async function dispatchImmediateRun(
       const fanoutEnd = publishTimingTime();
       for (const jobId of direct) recordPublishStage(jobId, 'fanout', fanoutStart, fanoutEnd);
     }
-  }
+  })().catch(error => {
+    try {
+      console.error('Postset claim fanout failed', { code: failureCode(error) });
+    } catch {
+      // Fanout logging must never reject dispatch.
+    }
+  }) : undefined;
   await Promise.allSettled(direct.map(async jobId => {
     try {
       await deliverPublication(db, jobId, runtimeFor(jobId));
@@ -278,6 +287,7 @@ async function dispatchImmediateRun(
       finishPublishDestination(jobId);
     }
   }));
+  if (fanout) await fanout;
   finishPendingPublishDestinations('queued');
   return { direct: direct.length, queued };
 }
@@ -373,7 +383,7 @@ async function deliverPublicationRun(db: Database, jobId: string, runtime: Runti
     await finishClaim(db, claimed.job, { kind: 'failed', reason: 'publishing_disabled' });
     return;
   }
-  // X may upload images or refresh OAuth during preparation. Hold the link price first.
+  // X may refresh OAuth or upload images before sending. Hold the link price first.
   const reserveFirst = account.provider === 'x' && cost !== policy?.costs.x?.publish;
   const authorize = (phase: 'prepare' | 'send') => {
     const reservationStart = publishTimingTime();
@@ -382,13 +392,15 @@ async function deliverPublicationRun(db: Database, jobId: string, runtime: Runti
       const locked = await lockedJob(tx, jobId);
       const now = new Date();
       if (!locked || locked.job.lease !== claimed.lease || !locked.job.leaseUntil || locked.job.leaseUntil <= now) return false;
-      const denied = await actorCanPublish(tx, locked, true);
+      const [denied, current] = await Promise.all([
+        actorCanPublish(tx, locked, true),
+        socialAccountById(tx, account.id, { inTransaction: true }),
+      ]);
       if (denied) {
         settled = { kind: 'failed', reason: denied };
         await finish(tx, locked, settled, now);
         return false;
       }
-      const current = await socialAccountById(tx, account.id, { inTransaction: true });
       if (!current || current.generation !== account.generation || current.status !== 'connected') {
         settled = { kind: 'failed', reason: 'reauthorization_required' };
         await finish(tx, locked, settled, now);
@@ -404,8 +416,10 @@ async function deliverPublicationRun(db: Database, jobId: string, runtime: Runti
       }
       if (phase === 'prepare') return true;
       // From this point recovery must assume the provider may have performed the publish.
-      await tx.update(scheduledJobs).set({ leaseUntil: new Date(Date.now() + leaseMs) }).where(eq(scheduledJobs.id, jobId));
-      await tx.update(publishAttempts).set({ status: 'request_sent' }).where(eq(publishAttempts.id, claimed.lease));
+      await Promise.all([
+        tx.update(scheduledJobs).set({ leaseUntil: new Date(Date.now() + leaseMs) }).where(eq(scheduledJobs.id, jobId)),
+        tx.update(publishAttempts).set({ status: 'request_sent' }).where(eq(publishAttempts.id, claimed.lease)),
+      ]);
       return true;
     }).then(ok => {
       const end = publishTimingTime();
@@ -424,7 +438,9 @@ async function deliverPublicationRun(db: Database, jobId: string, runtime: Runti
   };
   if (reserveFirst && !await authorize('prepare')) return;
   const credentialStart = publishTimingTime();
-  const token = await credentialFor(db, account, adapter, client, runtime.vault);
+  const token = await (account.provider === 'x'
+    ? deliveryCredential(db, account, adapter, client, runtime.vault)
+    : credentialFor(db, account, adapter, client, runtime.vault));
   recordPublishStage(jobId, 'credential', credentialStart, publishTimingTime());
   if (token.kind !== 'ready') {
     await finishClaim(db, claimed.job, token.kind === 'wait'
