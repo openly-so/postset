@@ -22,15 +22,15 @@ export function detectMediaType(bytes: Uint8Array) {
   return null;
 }
 
-export async function beginUpload<T extends { id: string } = { id: string }>(db: Database, human: Human, input: z.infer<typeof mediaIntent>, idempotency?: Idempotency, response?: (id: string) => Promise<T>, vault?: Vault) {
+export async function beginUpload<T = { id: string }>(db: Database, human: Human, input: z.infer<typeof mediaIntent>, idempotency?: Idempotency, response?: (item: { id: string; expiresAt: Date }) => Promise<T>, vault?: Vault) {
   requireScope(human, 'media:write');
   return db.transaction(async tx => {
     const workspace = await mutableWorkspace(tx, human, input.workspaceId, 'compose');
     return writeOnce(tx, human, workspace.organizationId, 'POST /api/v1/media/intents', idempotency, async () => {
       const [item] = await tx.insert(mediaAssets).values({
         ...input, organizationId: workspace.organizationId, createdBy: human.id, expiresAt: new Date(Date.now() + 30 * 60_000),
-      }).returning({ id: mediaAssets.id });
-      return response ? response(item.id) : item;
+      }).returning({ id: mediaAssets.id, expiresAt: mediaAssets.expiresAt });
+      return response ? response(item) : { id: item.id };
     }, { vault });
   });
 }
@@ -68,9 +68,7 @@ async function readUpload(request: Request, expectedSize: number) {
   return bytes;
 }
 
-export async function uploadMedia(db: Database, storage: Storage, human: Human, id: string, request: Request) {
-  const item = await ownedAsset(db, human, id, true);
-  if (item.status === 'ready') return;
+async function storeUpload(db: Database | DatabaseTransaction, storage: Storage, item: Asset, request: Request) {
   const bytes = await readUpload(request, item.size);
   const sha256 = Buffer.from(await crypto.subtle.digest('SHA-256', bytes)).toString('hex');
   if (sha256 !== item.sha256 || detectMediaType(bytes) !== item.mimeType) {
@@ -79,8 +77,22 @@ export async function uploadMedia(db: Database, storage: Storage, human: Human, 
   // The key includes the verified digest, so concurrent retries can only store identical bytes.
   await storage.put(objectKey(item), bytes, item.mimeType);
   await db.update(mediaAssets).set({ status: 'uploaded' }).where(and(
-    eq(mediaAssets.id, id), eq(mediaAssets.status, 'pending'), gt(mediaAssets.expiresAt, new Date()),
+    eq(mediaAssets.id, item.id), eq(mediaAssets.status, 'pending'), gt(mediaAssets.expiresAt, new Date()),
   ));
+}
+
+export async function uploadMedia(db: Database, storage: Storage, human: Human, id: string, request: Request) {
+  const item = await ownedAsset(db, human, id, true);
+  if (item.status === 'ready') return;
+  await storeUpload(db, storage, item, request);
+}
+
+export async function uploadIntent(db: Database, storage: Storage, id: string, request: Request) {
+  const [item] = await db.select().from(mediaAssets).where(eq(mediaAssets.id, id));
+  if (!item) throw new AppError(404, 'Media not found', 'not_found');
+  if (item.status !== 'pending') return;
+  if (item.expiresAt <= new Date()) throw new AppError(409, 'Upload intent expired');
+  await storeUpload(db, storage, item, request);
 }
 
 export async function completeMedia(db: Database, human: Human, id: string, idempotency?: Idempotency, workspaceId?: string) {

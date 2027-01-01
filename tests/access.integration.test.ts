@@ -10,7 +10,7 @@ import { issueMaintenanceToken } from '../packages/application/identity.ts';
 import { createVault, randomToken, tokenHash } from '../packages/auth/secrets.ts';
 import { loadConfig } from '../packages/config/index.ts';
 import { connect } from '../packages/database/index.ts';
-import { accessCredentials, accessWorkspaceGrants, auditLogs, idempotencyRequests, organizationMemberships, posts, postTargets, scheduledJobs, socialAccounts, workspaceMemberships, workspaces } from '../packages/database/schema.ts';
+import { accessCredentials, accessWorkspaceGrants, auditLogs, idempotencyRequests, mediaAssets, organizationMemberships, posts, postTargets, scheduledJobs, socialAccounts, workspaceMemberships, workspaces } from '../packages/database/schema.ts';
 import type { Storage } from '../packages/storage/index.ts';
 
 const fixtureUrl = process.env.POSTSET_TEST_DATABASE_URL;
@@ -167,17 +167,70 @@ test('external MCP client uses scoped OAuth with PKCE and immediate revocation',
 
     const bytes = new Uint8Array([255, 216, 255, 217]);
     const sha256 = Buffer.from(await crypto.subtle.digest('SHA-256', bytes)).toString('hex');
-    const upload = await external.callTool({ name: 'postset.create_media_upload', arguments: {
-      workspaceId: workspace.id, idempotencyKey: 'media-upload', filename: 'fixture.jpg', mimeType: 'image/jpeg', size: bytes.byteLength, sha256,
+    const createUpload = (overrides: Record<string, unknown> = {}, key: string = crypto.randomUUID()) => external.callTool({ name: 'postset.create_media_upload', arguments: {
+      workspaceId: workspace.id, idempotencyKey: key, filename: 'fixture.jpg', mimeType: 'image/jpeg', size: bytes.byteLength, sha256, ...overrides,
     } });
-    const transfer = JSON.parse((upload.content as { text: string }[])[0].text) as { id: string; url: string; authorization: string };
-    const uploaded = await app.request(transfer.url, { method: 'PUT', headers: { authorization: transfer.authorization }, body: bytes });
-    assert.equal(uploaded.status, 204);
+    const upload = await createUpload({}, 'media-upload');
+    assert.equal(upload.isError, undefined);
+    const uploadText = (upload.content as { text: string }[])[0].text;
+    assert.ok(!uploadText.includes('Bearer'));
+    assert.ok(!uploadText.includes('pmt_'));
+    const transfer = JSON.parse(uploadText) as { id: string; expiresAt: string; method: string; url: string };
+    assert.equal(Object.hasOwn(transfer, 'authorization'), false);
+    assert.equal(transfer.method, 'PUT');
+    assert.equal(transfer.url, origin + '/api/v1/media/' + transfer.id + '/agent-write');
+    assert.ok(Date.parse(transfer.expiresAt) > Date.now());
+    const premature = await external.callTool({ name: 'postset.complete_media_upload', arguments: { mediaId: transfer.id } });
+    assert.equal(premature.isError, true);
+    assert.equal((await app.request(transfer.url, { method: 'PUT', body: new Uint8Array([255, 216, 255, 218]) })).status, 400);
+    assert.equal((await connection.db.select({ status: mediaAssets.status }).from(mediaAssets).where(eq(mediaAssets.id, transfer.id)))[0].status, 'pending');
+    assert.equal((await app.request(transfer.url, { method: 'PUT', body: new Uint8Array([255, 216, 255]) })).status, 400);
+    assert.equal((await app.request(transfer.url, { method: 'PUT', body: bytes })).status, 204);
+    assert.equal((await app.request(transfer.url, { method: 'PUT', body: bytes })).status, 204);
     const completed = await external.callTool({ name: 'postset.complete_media_upload', arguments: { mediaId: transfer.id } });
     assert.equal(completed.isError, undefined);
+    const authorizedUpload = await createUpload({ filename: 'authorized.jpg' }, 'authorized-media-upload');
+    const authorizedTransfer = resultBody(authorizedUpload) as { id: string; url: string };
+    assert.equal((await app.request(authorizedTransfer.url, { method: 'PUT', headers: { authorization: 'Bearer unrelated' }, body: bytes })).status, 204);
+    assert.equal((await external.callTool({ name: 'postset.complete_media_upload', arguments: { mediaId: authorizedTransfer.id } })).isError, undefined);
+    assert.equal((await app.request(origin + '/api/v1/media/' + crypto.randomUUID() + '/agent-write', { method: 'PUT', body: bytes })).status, 404);
+    assert.equal((await app.request(origin + '/api/v1/media/not-a-uuid/agent-write', { method: 'PUT', body: bytes })).status, 404);
+    const expired = await createUpload({ filename: 'expired.jpg' }, 'expired-media-upload');
+    const expiredTransfer = resultBody(expired) as { id: string; url: string };
+    await connection.db.update(mediaAssets).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(mediaAssets.id, expiredTransfer.id));
+    assert.equal((await app.request(expiredTransfer.url, { method: 'PUT', body: bytes })).status, 409);
+    assert.equal((await app.request(origin + '/api/v1/media/' + transfer.id + '/agent-read')).status, 401);
+    const inline = await external.callTool({ name: 'postset.get_media', arguments: { mediaId: transfer.id } });
+    assert.equal(inline.isError, undefined);
+    const blocks = inline.content as ({ type: 'image'; data: string; mimeType: string } | { type: 'text'; text: string })[];
+    assert.equal(blocks[0].type, 'image');
+    const imageBlock = blocks[0] as { type: 'image'; data: string; mimeType: string };
+    assert.equal(imageBlock.mimeType, 'image/jpeg');
+    assert.deepEqual(new Uint8Array(Buffer.from(imageBlock.data, 'base64')), bytes);
+    assert.equal(blocks[1].type, 'text');
+    assert.deepEqual(JSON.parse((blocks[1] as { type: 'text'; text: string }).text), { id: transfer.id, mimeType: 'image/jpeg', size: bytes.byteLength });
+    const hiddenUpload = await call('/api/v1/workspaces/' + hidden.id + '/media/uploads',
+      { filename: 'hidden.jpg', mimeType: 'image/jpeg', size: bytes.byteLength, sha256 }, cookie, undefined, 'hidden-media-upload');
+    assert.equal(hiddenUpload.status, 201);
+    const hiddenTransfer = await hiddenUpload.json() as { id: string; uploadUrl: string };
+    assert.equal((await app.request(origin + hiddenTransfer.uploadUrl, { method: 'PUT', headers: { cookie, origin }, body: bytes })).status, 204);
+    assert.equal((await app.request(origin + '/api/v1/workspaces/' + hidden.id + '/media/uploads/' + hiddenTransfer.id + '/complete',
+      { method: 'POST', headers: { cookie, origin, 'idempotency-key': 'hidden-media-complete' } })).status, 200);
+    const inaccessible = await external.callTool({ name: 'postset.get_media', arguments: { mediaId: hiddenTransfer.id } });
+    assert.equal(inaccessible.isError, true);
+    assert.equal(resultBody(inaccessible).error, 'not_found');
+    const videoBytes = new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 109, 112, 52, 50]);
+    const videoSha = Buffer.from(await crypto.subtle.digest('SHA-256', videoBytes)).toString('hex');
+    const videoUpload = await createUpload({ filename: 'clip.mp4', mimeType: 'video/mp4', size: videoBytes.byteLength, sha256: videoSha }, 'video-media-upload');
+    const videoTransfer = resultBody(videoUpload) as { id: string; url: string };
+    assert.equal((await app.request(videoTransfer.url, { method: 'PUT', body: videoBytes })).status, 204);
+    assert.equal((await external.callTool({ name: 'postset.complete_media_upload', arguments: { mediaId: videoTransfer.id } })).isError, undefined);
+    const videoInline = await external.callTool({ name: 'postset.get_media', arguments: { mediaId: videoTransfer.id } });
+    assert.equal(videoInline.isError, true);
+    assert.match(resultBody(videoInline).detail, /postset\.get_media_link/);
     const download = await external.callTool({ name: 'postset.get_media_link', arguments: { mediaId: transfer.id } });
     const reading = JSON.parse((download.content as { text: string }[])[0].text) as { url: string; authorization: string };
-    assert.equal((await app.request(reading.url, { headers: { authorization: transfer.authorization } })).status, 401);
+    assert.equal((await app.request(reading.url, { headers: { authorization: 'Bearer unrelated' } })).status, 401);
     const media = await app.request(reading.url, { headers: { authorization: reading.authorization } });
     assert.equal(media.status, 200);
     assert.deepEqual(new Uint8Array(await media.arrayBuffer()), bytes);
@@ -418,7 +471,8 @@ test('external MCP client uses scoped OAuth with PKCE and immediate revocation',
       const mcpUpload = { workspaceId: space.id, ...mediaInput, idempotencyKey: 'catalog-agent-upload' };
       const agentUpload = await tool('create_media_upload', mcpUpload);
       assert.deepEqual(await tool('create_media_upload', mcpUpload), agentUpload);
-      assert.equal((await app.request(agentUpload.url, { method: 'PUT', headers: { authorization: agentUpload.authorization }, body: bytes })).status, 204);
+      assert.equal(Object.hasOwn(agentUpload, 'authorization'), false);
+      assert.equal((await app.request(agentUpload.url, { method: 'PUT', body: bytes })).status, 204);
       const mcpComplete = { workspaceId: space.id, mediaId: agentUpload.id, idempotencyKey: 'catalog-agent-complete' };
       await tool('complete_media_upload', { ...mcpComplete, workspaceId: hidden.id }, 'not_found');
       const agentCompleted = await tool('complete_media_upload', mcpComplete);
@@ -575,6 +629,11 @@ test('external MCP client uses scoped OAuth with PKCE and immediate revocation',
       assert.ok(throttledTool.headers.get('Retry-After'));
     });
 
+    const revocationBytes = new Uint8Array([255, 216, 255, 1, 2]);
+    const revocationSha = Buffer.from(await crypto.subtle.digest('SHA-256', revocationBytes)).toString('hex');
+    const pendingUpload = await createUpload({ filename: 'revoked.jpg', size: revocationBytes.byteLength, sha256: revocationSha }, 'revoked-media-upload');
+    const pendingTransfer = resultBody(pendingUpload) as { id: string; url: string };
+    assert.equal((await app.request(pendingTransfer.url, { method: 'PUT', body: revocationBytes })).status, 204);
     const refresh = { client_id: agent.clientId, resource, grant_type: 'refresh_token', refresh_token: pair.refresh_token };
     const rotated = await token(refresh);
     assert.equal(rotated.status, 200);
@@ -586,6 +645,11 @@ test('external MCP client uses scoped OAuth with PKCE and immediate revocation',
     const revoked = await call(`/api/v1/access/${agent.id}/revoke`, {}, cookie);
     assert.equal(revoked.status, 204);
     assert.equal((await call('/api/v1/agents/consent', parameters, cookie)).status, 400);
+    const revokedComplete = await app.request(resource, {
+      method: 'POST', headers: { authorization: 'Bearer ' + authorization, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'postset.complete_media_upload', arguments: { mediaId: pendingTransfer.id } } }),
+    });
+    assert.equal(revokedComplete.status, 401);
   } finally {
     await external.close();
     await connection.close();
