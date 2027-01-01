@@ -92,6 +92,16 @@ export function tiktokAdapter(send: typeof fetch = (input, init) => fetch(input,
       const { user } = z.object({ user: z.object({ open_id: z.string().min(1), display_name: z.string().min(1) }) }).parse(response.data);
       return { externalId: user.open_id, label: user.display_name };
     },
+    async avatar(_, credential) {
+      const result = await endpoint(send, host + '/v2/user/info/?fields=avatar_url_100,avatar_url', {
+        headers: { authorization: 'Bearer ' + credential.accessToken },
+      });
+      if (!result.ok) throw new ProviderError(result.status === 429 || result.status >= 500);
+      const response = envelope.parse(await result.json());
+      if (response.error.code !== 'ok') throw new ProviderError(false);
+      const { user } = z.object({ user: z.object({ avatar_url_100: z.string().nullish(), avatar_url: z.string().nullish() }) }).parse(response.data);
+      return user.avatar_url_100 || user.avatar_url || null;
+    },
     validate(body, media, scopes, _youtube, options, client) {
       if (!options) return 'Choose how to share the video to TikTok and confirm the upload.';
       if (media.length !== 1 || media[0].mimeType !== 'video/mp4') return 'Attach one MP4 video for TikTok.';

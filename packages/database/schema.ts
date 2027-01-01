@@ -356,6 +356,16 @@ export const socialAccounts = pgTable('social_accounts', {
   check('social_account_credentials', sql`${t.status} != 'connected' or ${t.credentials} is not null`),
 ]);
 
+/** A small copy of each account's profile picture. Kept apart because social_accounts is read whole while publishing. */
+export const socialAccountAvatars = pgTable('social_account_avatars', {
+  accountId: uuid('account_id').primaryKey().references(() => socialAccounts.id, { onDelete: 'cascade' }),
+  image: text('image').notNull(),
+  updatedAt: updated(),
+}, t => [
+  // 300 KB in base64 plus the data URL prefix.
+  check('social_account_avatar_size', sql`char_length(${t.image}) <= 410000`),
+]);
+
 export const socialOAuthAttempts = pgTable('social_oauth_attempts', {
   digest: text('digest').primaryKey(),
   workspaceId: uuid('workspace_id').notNull(),

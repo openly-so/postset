@@ -135,6 +135,17 @@ export function metaAdapter(id: 'facebook' | 'instagram', send: typeof fetch = (
     },
     async refresh() { throw new ProviderError(false); },
     async identity() { throw new ProviderError(false); },
+    async avatar(externalId, credential) {
+      const account = '/' + numeric.parse(externalId);
+      if (instagram) {
+        const profile = await get(z.object({ profile_picture_url: z.string().nullish() }),
+          graphUrl(account, { fields: 'profile_picture_url' }), credential.accessToken);
+        return profile.profile_picture_url || null;
+      }
+      const { data } = await get(z.object({ data: z.object({ url: z.string().nullish(), is_silhouette: z.boolean().optional() }) }),
+        graphUrl(account + '/picture', { redirect: '0', type: 'large' }), credential.accessToken);
+      return data.is_silhouette ? null : data.url || null;
+    },
     inbox: {
       requiredScopes: inboxScopes,
       permits(scopes, client) { return !!client?.inboxPermissions && inboxScopes.every(scope => scopes.includes(scope)); },

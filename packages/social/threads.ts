@@ -107,6 +107,11 @@ export function threadsAdapter(send: typeof fetch = (input, init) => fetch(input
       });
       return { externalId: user.id, username: user.username, label: user.name || user.username };
     },
+    async avatar(_, credential) {
+      const user = await json(z.object({ threads_profile_picture_url: z.string().nullish() }),
+        query(version + '/me', { fields: 'threads_profile_picture_url' }), { headers: { authorization: 'Bearer ' + credential.accessToken } });
+      return user.threads_profile_picture_url || null;
+    },
     validate(body, media, scopes) {
       if (!scopes.includes(publishScope)) return 'Reconnect Threads and grant permission to publish.';
       if (!body.trim() || new TextEncoder().encode(body).length > 500) return 'Threads requires text within the standard post length limit.';

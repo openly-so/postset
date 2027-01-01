@@ -1,7 +1,7 @@
 import { CalendarDays, ChevronDown, Sparkles } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { request, type Workspace } from '../client.ts';
-import { NetworkDot, Segmented, Sparkline, WorkspaceMark, networkColor, networkName } from '../ui.tsx';
+import { AccountMark, NetworkDot, Segmented, Sparkline, networkColor, networkName } from '../ui.tsx';
 import { useAccounts } from './social.tsx';
 import { AccountFilter, RailSlot } from './calendar.tsx';
 import { title } from './today.tsx';
@@ -51,8 +51,8 @@ export function AnalyticsPage({ workspace }: { workspace: Workspace }) {
   const max = niceMax(Math.max(0, ...totalsPerDay));
   const ticks = [max, max * 2 / 3, max / 3, 0];
   const breakdownRows = group === 'account'
-    ? (report?.breakdown ?? []).filter(row => !hidden.has(row.id)).map(row => ({ key: row.id, provider: row.provider, label: `${row.label} · ${networkName(row.provider)}`, value: row.engagements, change: row.change }))
-    : (report?.byNetwork ?? []).map(row => ({ key: row.provider, provider: row.provider, label: networkName(row.provider), value: row.engagements, change: row.change }));
+    ? (report?.breakdown ?? []).filter(row => !hidden.has(row.id)).map(row => ({ key: row.id, provider: row.provider, account: row.label, label: `${row.label} · ${networkName(row.provider)}`, value: row.engagements, change: row.change }))
+    : (report?.byNetwork ?? []).map(row => ({ key: row.provider, provider: row.provider, account: '', label: networkName(row.provider), value: row.engagements, change: row.change }));
   const breakdownMax = Math.max(1, ...breakdownRows.map(row => row.value));
   const peak = Math.max(0, ...(report?.bestTimes.flat() ?? [0]));
   const followers = new Map(report?.breakdown.map(row => [row.id, row.followers]) ?? []);
@@ -60,7 +60,7 @@ export function AnalyticsPage({ workspace }: { workspace: Workspace }) {
 
   return <>
     <RailSlot>{accounts.length > 0 && <AccountFilter accounts={accounts.slice(0, 6)} total={accounts.length} hidden={hidden} counts={new Map()} label="Followers"
-      workspace={workspace.name} toggle={id => setHidden(previous => { const next = new Set(previous); if (next.has(id)) next.delete(id); else next.add(id); return next; })}
+      workspace={workspace.name} workspaceId={workspace.id} toggle={id => setHidden(previous => { const next = new Set(previous); if (next.has(id)) next.delete(id); else next.add(id); return next; })}
       renderCount={account => { const value = followers.get(account.id); return <span className="gain">{value === null || value === undefined ? '—' : `${value >= 0 ? '+' : ''}${value}`}</span>; }} />}</RailSlot>
     <header className="card an-header">
       <h1>Analytics</h1><span className="page-spacer" />
@@ -97,7 +97,7 @@ export function AnalyticsPage({ workspace }: { workspace: Workspace }) {
         <div className="an-chart-head"><h2>Breakdown</h2><span className="page-spacer" />
           <Segmented label="Group by" value={group} onChange={setGroup} options={[{ value: 'network', label: 'By network' }, { value: 'account', label: 'By account' }]} /></div>
         {breakdownRows.map(row => <div className="bd-row" key={row.key}>
-          <div className="bd-line">{group === 'account' ? <span className="avatar-badge"><WorkspaceMark name={workspace.name} image={workspace.image} size={26} /><NetworkDot provider={row.provider} size={12} ring /></span>
+          <div className="bd-line">{group === 'account' ? <span className="avatar-badge"><AccountMark workspaceId={workspace.id} accountId={row.key} name={row.account} size={26} /><NetworkDot provider={row.provider} size={12} ring /></span>
             : <NetworkDot provider={row.provider} size={26} />}
             <span className="tr">{row.label}</span><span className="page-spacer" /><b>{row.value.toLocaleString('en-US')}</b>
             {row.change && <span className={bad(row.change) ? 'kpi-delta down' : 'kpi-delta'}>{row.change.replace('-', '−')}</span>}</div>

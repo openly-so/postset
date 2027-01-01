@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { attachmentIssue } from '../contracts/publishing-formats.ts';
-import { endpoint, exchangeToken, ProviderError, rejected, type Adapter, type Preparation } from './provider.ts';
+import { endpoint, exchangeToken, ProviderError, rejected, type Adapter, type Credential, type Preparation } from './provider.ts';
 
 const auth = 'https://api.pinterest.com/v5/oauth/token';
 const boardId = z.string().regex(/^[0-9]{1,25}$/);
@@ -17,6 +17,9 @@ const videoUpload = z.object({
 });
 const mediaStatus = z.object({ media_id: boardId, media_type: z.literal('video'),
   status: z.enum(['registered', 'processing', 'succeeded', 'failed']) });
+
+const apiRoot = (credential: Credential) =>
+  credential.providerEnvironment === 'sandbox' ? 'https://api-sandbox.pinterest.com/v5' : 'https://api.pinterest.com/v5';
 
 function mediaProcessing(providerMediaId: string, after?: number): Preparation {
   return { kind: 'retry', reason: 'provider_media_processing', providerMediaId, after: after ?? 15000 };
@@ -67,6 +70,12 @@ export function pinterestAdapter(send: typeof fetch = (input, init) => fetch(inp
       return results;
     },
     async identity() { throw new ProviderError(false); },
+    // The connected item is a board, so this is its owner's picture.
+    async avatar(_, credential) {
+      const response = await endpoint(send, apiRoot(credential) + '/user_account', { headers: { authorization: 'Bearer ' + credential.accessToken } });
+      if (!response.ok) throw new ProviderError(response.status === 429 || response.status >= 500);
+      return z.object({ profile_image: z.string().nullish() }).parse(await response.json()).profile_image || null;
+    },
     validate(body, media, scopes, _youtube, _tiktok, client) {
       if (!scopes.includes('pins:write')) return 'Connect a Pinterest account authorized to publish Pins.';
       if (Array.from(body).length > 800) return 'Pinterest descriptions support up to 800 characters.';
@@ -81,7 +90,7 @@ export function pinterestAdapter(send: typeof fetch = (input, init) => fetch(inp
       return null;
     },
     async prepare({ externalId, body, media, credential, client, providerMediaId }) {
-      const root = credential.providerEnvironment === 'sandbox' ? 'https://api-sandbox.pinterest.com/v5' : 'https://api.pinterest.com/v5';
+      const root = apiRoot(credential);
       const headers = { authorization: 'Bearer ' + credential.accessToken, 'content-type': 'application/json' };
       const board = boardId.safeParse(externalId);
       if (!board.success) return { kind: 'failed', reason: 'provider_rejected' };

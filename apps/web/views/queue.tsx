@@ -97,7 +97,7 @@ export function QueuePage({ workspace, posts, drafts, hour12, edit, viewPost, ne
 
   return <>
     <RailSlot>{accounts.length > 0 && <AccountFilter accounts={showAll ? accounts : accounts.slice(0, 6)} total={accounts.length} hidden={hidden}
-      counts={counts} label="Posts" workspace={workspace.name} toggle={toggleAccount}
+      counts={counts} label="Posts" workspace={workspace.name} workspaceId={workspace.id} toggle={toggleAccount}
       more={accounts.length > 6 && !showAll ? () => setShowAll(true) : undefined} />}</RailSlot>
     <PageHeader title="Queue" subtitle={`Times in ${zone}`}>
       <div className="q-actions">

@@ -4,7 +4,7 @@ import { ArrowDownWideNarrow, ArrowUpNarrowWide, Bookmark, Bot, Inbox as InboxIc
 import { useEffect, useEffectEvent, useRef, useState, type FormEvent } from 'react';
 import { request, type Identity, type Workspace } from '../client.ts';
 import { realtimeEvent } from '../realtime.ts';
-import { Avatar, NetworkDot, networkName } from '../ui.tsx';
+import { AccountMark, Avatar, NetworkDot, networkName } from '../ui.tsx';
 import { AccountFilter, RailSlot } from './calendar.tsx';
 import { useAccounts } from './social.tsx';
 import { ReconcileForm } from './reconcile.tsx';
@@ -220,7 +220,7 @@ export function InboxView({ workspace, identity, openPost }: { workspace: Worksp
       <div className="rail-card rail-list ib-views"><span className="rail-title">Views</span>
         {views.map(([value, label]) => <button type="button" key={value} aria-pressed={view === value} onClick={() => { setView(value); setActiveId(''); }}>
           <span>{label}</span><em>{counts?.[value] ?? ''}</em></button>)}</div>
-      {accounts.length > 0 && <AccountFilter accounts={accounts} total={accounts.length} hidden={hidden} counts={new Map()} label="Unread" workspace={workspace.name}
+      {accounts.length > 0 && <AccountFilter accounts={accounts} total={accounts.length} hidden={hidden} counts={new Map()} label="Unread" workspace={workspace.name} workspaceId={workspace.id}
         toggle={toggleAccount} renderCount={account => unreadByAccount[account.id] ? <span className="ib-unread-badge">{unreadByAccount[account.id]}</span> : <span className="count">0</span>} />}
     </RailSlot>
     <aside className="ib-list card">
@@ -277,7 +277,8 @@ export function InboxView({ workspace, identity, openPost }: { workspace: Worksp
         </header>
         <div className="ib-scroll">
           {shown.post && <article className="ib-post">
-            <header><span className="cp-avatar">{shown.post.account.slice(0, 1).toUpperCase()}</span>
+            <header><AccountMark workspaceId={shown.conversation.workspaceId} accountId={shown.conversation.accountId} name={shown.post.account} size={40}
+              fallback={<span className="cp-avatar">{shown.post.account.slice(0, 1).toUpperCase()}</span>} />
               <span className="cp-who"><b>{shown.post.account}</b><small>{shown.post.username ? `@${shown.post.username.replace(/^@/, '')} · ` : ''}
                 {shown.post.publishedAt ? new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' }).format(new Date(shown.post.publishedAt)) : ''}</small></span>
               <NetworkDot provider={shown.post.provider} size={24} /></header>

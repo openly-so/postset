@@ -22,6 +22,17 @@ export function youtubeAdapter(send: typeof fetch = (input, init) => fetch(input
       const [channel] = data.items;
       return { externalId: channel.id, label: channel.snippet.title, username: channel.snippet.customUrl?.replace(/^@/, '') };
     },
+    async avatar(_, credential) {
+      const response = await endpoint(send, 'https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true', {
+        headers: { authorization: 'Bearer ' + credential.accessToken },
+      });
+      if (!response.ok) throw new ProviderError(response.status === 429 || response.status >= 500);
+      const thumbnail = z.object({ url: z.string() }).optional();
+      const { items: [channel] } = z.object({ items: z.array(z.object({
+        snippet: z.object({ thumbnails: z.object({ medium: thumbnail, default: thumbnail }).optional() }) })).length(1) }).parse(await response.json());
+      const { medium, default: small } = channel.snippet.thumbnails ?? {};
+      return medium?.url || small?.url || null;
+    },
     validate(body, media, scopes, options) {
       if (!scopes.includes(uploadScope)) return 'Grant YouTube permission to upload videos.';
       if (!options) return 'Enter a YouTube title, visibility and audience.';
