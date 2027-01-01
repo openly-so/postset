@@ -61,11 +61,12 @@ function secondLine(body: string) {
   return lines[1] ?? '';
 }
 
-export function CalendarPage({ workspace, drafts, posts, edit, viewPost, sunday, hour12, newPost, onRange }: {
+export function CalendarPage({ workspace, drafts, posts: allPosts, edit, viewPost, sunday, hour12, newPost, onRange }: {
   onRange: (range: { start: string; days: number }) => void;
   workspace: Workspace; drafts: Draft[]; posts: Publication[]; edit: (draft: Draft) => void; viewPost: (post: Publication) => void;
   sunday: boolean; hour12: boolean; newPost: () => void;
 }) {
+  const posts = useMemo(() => allPosts.filter(post => post.status !== 'canceled'), [allPosts]);
   const zone = workspace.timezone;
   const todayKey = dateKey(new Date(), zone);
   const [view, setView] = useState<View>(() => (localStorage.getItem('postset.calendar.view') as View | null) ?? 'week');
@@ -521,7 +522,7 @@ function SearchDialog({ posts, drafts, zone, hour12, todayKey, close, open, reve
     && (kind === 'all' || (kind === 'drafts' ? item.kind === 'draft' : item.kind === 'post' && (kind === 'published'
       ? ['published', 'partially_published'].includes(item.post.status) : ['scheduled', 'pending_approval', 'publishing'].includes(item.post.status)))));
   const undated = (item: Item) => item.kind === 'draft' && !item.draft.plannedAt;
-  const upcoming = all.filter(item => item.kind === 'draft' || !['published', 'partially_published', 'failed', 'canceled'].includes(item.post.status))
+  const upcoming = all.filter(item => item.kind === 'draft' || !['published', 'partially_published', 'failed'].includes(item.post.status))
     .sort((a, b) => Number(undated(a)) - Number(undated(b)) || a.at.getTime() - b.at.getTime());
   const done = all.filter(item => !upcoming.includes(item)).sort((a, b) => b.at.getTime() - a.at.getTime());
   const ordered = [...upcoming, ...done];
