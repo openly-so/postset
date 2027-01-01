@@ -344,7 +344,6 @@ export async function socialCapabilities(db: Database, human: Human, workspaceId
   };
 }
 
-/** Counts the people and agents that can post to each account of a workspace. */
 /** The stored picture as a data URL, or null when the account has none. */
 export async function accountAvatar(db: Database, human: Human, workspaceId: string, accountId: string) {
   onlyHuman(human);
@@ -358,6 +357,7 @@ export async function accountAvatar(db: Database, human: Human, workspaceId: str
   return account.image;
 }
 
+/** Counts the people and agents that can post to each account of a workspace. */
 async function accountUsage(db: Database, organizationId: string, workspaceId: string) {
   const [admins, members, agents] = await Promise.all([
     db.$count(organizationMemberships, and(eq(organizationMemberships.organizationId, organizationId), eq(organizationMemberships.role, 'admin'))),
