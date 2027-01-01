@@ -57,6 +57,15 @@ export function googleBusinessAdapter(send: typeof fetch = (input, init) => fetc
       return results;
     },
     async identity() { throw new ProviderError(false); },
+    async avatar(externalId, credential) {
+      const { mediaItems } = await get(z.object({ mediaItems: z.array(z.object({
+        locationAssociation: z.object({ category: z.string().optional() }).optional(),
+        thumbnailUrl: z.string().optional(), googleUrl: z.string().optional(),
+      })).default([]) }), postsHost + fullLocation.parse(externalId) + '/media', credential);
+      const find = (category: string) => mediaItems.find(item => item.locationAssociation?.category === category);
+      const picture = find('PROFILE') ?? find('LOGO');
+      return picture?.thumbnailUrl || picture?.googleUrl || null;
+    },
     validate(body, media, scopes) {
       if (!scopes.includes(scope)) return 'Grant Google Business Profile permission to manage this location.';
       if (!body.trim() || Array.from(body).length > 1500) return 'Enter a Business Profile update up to 1,500 characters.';

@@ -1,7 +1,7 @@
 import { Check, Link2, Lock, MoreHorizontal, Plus } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import { request, type Workspace } from '../client.ts';
-import { NetworkDot, PageHeader, WorkspaceMark, networkName } from '../ui.tsx';
+import { AccountMark, NetworkDot, PageHeader, networkName } from '../ui.tsx';
 import { AccountDiscovery } from './account-discovery.tsx';
 import { XChat } from './x-chat.tsx';
 import { Modal } from './dashboard.tsx';
@@ -104,7 +104,7 @@ export function AccountGroups({ workspace, setup = false, onCount, chooser = fal
         {items.map(account => {
           const reconnect = account.status === 'reauthorization_required' || (account.status === 'connected' && !account.canPublish && available);
           return <div key={account.id} className={`acc-row ${reconnect ? 'attention' : ''}`}>
-            <span className="acct-mark"><WorkspaceMark name={account.label} size={36} /><NetworkDot provider={account.provider} size={14} ring /></span>
+            <span className="acct-mark"><AccountMark workspaceId={workspace.id} accountId={account.id} name={account.label} size={36} /><NetworkDot provider={account.provider} size={14} ring /></span>
             <span className="acc-text"><b>{account.label}</b>
               <small>{[account.username ? `@${account.username.replace(/^@/, '')}` : provider === 'linkedin' ? 'Company page' : networkName(provider),
                 account.followers != null ? `${compact(account.followers)} followers` : ''].filter(Boolean).join(' · ')}</small></span>

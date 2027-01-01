@@ -69,6 +69,8 @@ export type Adapter = {
   discover?(client: Client, credential: Credential): Promise<Candidate[]>;
   refresh(client: Client, credential: Credential): Promise<Credential>;
   identity(credential: Credential): Promise<{ externalId: string; label: string; username?: string }>;
+  /** The URL of the account's profile picture, or null when the network says there is none. */
+  avatar?(externalId: string, credential: Credential): Promise<string | null>;
   validate(body: string, media: MediaInfo[], scopes: string[], youtube?: YoutubeOptions, tiktok?: TiktokOptions, client?: Client): string | null;
   preupload?(input: PreuploadInput): Promise<void>;
   prepare(input: {

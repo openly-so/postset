@@ -1,7 +1,7 @@
 import { CalendarDays, Check, ChevronDown, Clock3, Search } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { request, type Workspace } from '../client.ts';
-import { Avatar, NetworkDot, NetworkStack, Pill, Segmented, WorkspaceMark, relativeTime } from '../ui.tsx';
+import { AccountMark, Avatar, NetworkDot, NetworkStack, Pill, Segmented, relativeTime } from '../ui.tsx';
 import { realtimeEvent } from '../realtime.ts';
 import { useAccounts } from './social.tsx';
 import { AccountFilter, RailSlot, useCampaigns } from './calendar.tsx';
@@ -70,7 +70,7 @@ export function ApprovalsPage({ workspace, posts, changed, hour12 }: { workspace
 
   return <>
     <RailSlot>{accounts.length > 0 && <AccountFilter accounts={accounts.slice(0, 6)} total={accounts.length} hidden={hidden} counts={counts} label="Posts"
-      workspace={workspace.name} toggle={id => setHidden(previous => { const next = new Set(previous); if (next.has(id)) next.delete(id); else next.add(id); return next; })} />}</RailSlot>
+      workspace={workspace.name} workspaceId={workspace.id} toggle={id => setHidden(previous => { const next = new Set(previous); if (next.has(id)) next.delete(id); else next.add(id); return next; })} />}</RailSlot>
     <header className="split-header">
       <div className="page-title"><h1>Approvals</h1><span className="page-sub">{waiting.length} post{waiting.length === 1 ? '' : 's'} waiting{today > 0 && <> · <b className="warm-text">{today} publish today</b></>}</span></div>
       <div className="page-spacer" />
@@ -119,7 +119,7 @@ export function ApprovalsPage({ workspace, posts, changed, hour12 }: { workspace
         </div>
         <div className="ap-body">
           <article className="preview-card">
-            <header><span className="avatar-badge"><WorkspaceMark name={current.targets[0]?.label ?? workspace.name} size={40} /><NetworkDot provider={current.targets[0]?.provider ?? 'x'} size={16} ring /></span>
+            <header><span className="avatar-badge"><AccountMark workspaceId={workspace.id} accountId={current.targets[0]?.accountId} name={current.targets[0]?.label ?? workspace.name} size={40} /><NetworkDot provider={current.targets[0]?.provider ?? 'x'} size={16} ring /></span>
               <div><b>{current.targets[0]?.label}</b><span>{current.targets[0]?.username ? '@' + current.targets[0].username.replace(/^@/, '') : ''}</span></div>
               <span className="page-spacer" /><span className="net-switch">{current.targets.map(target => <NetworkDot key={target.id} provider={target.provider} size={18} />)}</span></header>
             <p className="preview-text">{current.body}</p>

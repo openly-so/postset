@@ -157,7 +157,7 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
       await tx.delete(blueskySessions).where(and(eq(blueskySessions.workspaceId, space.id), eq(blueskySessions.did, identity.did),
         ne(blueskySessions.id, session.id), isNotNull(blueskySessions.attachedAt)));
       const fields = { label: identity.handle, username: identity.handle, scopes: identity.scopes, credentials,
-        status: 'connected' as const, updatedAt: new Date(), refreshClaim: null, refreshUntil: null };
+        status: 'connected' as const, updatedAt: new Date(), refreshClaim: null, refreshUntil: null, metricsCheckedAt: null };
       const [account] = await tx.insert(socialAccounts).values({
         provider: 'bluesky', externalId: identity.did, workspaceId: space.id, organizationId: space.organizationId, ...fields,
       }).onConflictDoUpdate({ target: [socialAccounts.workspaceId, socialAccounts.provider, socialAccounts.externalId],

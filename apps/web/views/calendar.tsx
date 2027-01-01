@@ -2,7 +2,7 @@ import { ChevronDown, ChevronLeft, ChevronRight, Search, Sparkles } from 'lucide
 import { Fragment, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { request, type Workspace } from '../client.ts';
-import { NetworkDot, Pill, Segmented, WorkspaceMark, networkName } from '../ui.tsx';
+import { AccountMark, NetworkDot, Pill, Segmented, networkName } from '../ui.tsx';
 import type { Draft } from './composer.tsx';
 import { dateKey, type Publication } from './publications.tsx';
 import { useAccounts, type SocialAccount } from './social.tsx';
@@ -161,7 +161,7 @@ export function CalendarPage({ workspace, drafts, posts, edit, viewPost, sunday,
     <RailSlot>
       {accounts.length > 0 && <AccountFilter accounts={listedAccounts} total={accounts.length} hidden={hidden} counts={counts} label="Posts"
         toggle={id => setHidden(previous => { const next = new Set(previous); if (next.has(id)) next.delete(id); else next.add(id); return next; })}
-        more={accounts.length > 6 && !showAll ? () => setShowAll(true) : undefined} workspace={workspace.name} />}
+        more={accounts.length > 6 && !showAll ? () => setShowAll(true) : undefined} workspace={workspace.name} workspaceId={workspace.id} />}
       {campaigns.length > 0 && <div className="rail-card rail-list">
         <span className="rail-title">Campaigns</span>
         {campaigns.map(campaign => <button key={campaign.id} className={campaignFilter === campaign.id ? 'camp-row active' : 'camp-row'}
@@ -212,9 +212,9 @@ export function localToInstant(local: string, zone: string) {
   return new Date(guess.getTime() - (shownUtc - guess.getTime()));
 }
 
-export function AccountFilter({ accounts, total, hidden, counts, toggle, more, workspace, label, renderCount }: {
+export function AccountFilter({ accounts, total, hidden, counts, toggle, more, workspace, workspaceId, label, renderCount }: {
   accounts: SocialAccount[]; total: number; hidden: Set<string>; counts: Map<string, number>; toggle: (id: string) => void;
-  more?: () => void; workspace: string; label: string; renderCount?: (account: SocialAccount) => ReactNode;
+  more?: () => void; workspace: string; workspaceId?: string; label: string; renderCount?: (account: SocialAccount) => ReactNode;
 }) {
   return <div className="rail-card rail-list">
     <span className="rail-title">Accounts <em>{total}</em><span className="rail-col">{label}</span></span>
@@ -222,7 +222,7 @@ export function AccountFilter({ accounts, total, hidden, counts, toggle, more, w
       const reconnect = account.status === 'reauthorization_required';
       return <label key={account.id} className="acct-row">
         <input type="checkbox" checked={!hidden.has(account.id)} onChange={() => toggle(account.id)} />
-        <span className="acct-mark"><WorkspaceMark name={account.label || workspace} size={32} /><NetworkDot provider={account.provider} size={14} ring /></span>
+        <span className="acct-mark"><AccountMark workspaceId={workspaceId} accountId={account.id} name={account.label || workspace} size={32} /><NetworkDot provider={account.provider} size={14} ring /></span>
         <span className="acct-text"><span className="tr">{account.label}</span>
           {reconnect ? <span className="tr reconnect">Reconnect needed</span> : <span className="tr">{account.username ? `@${account.username.replace(/^@/, '')}` : networkName(account.provider)}</span>}</span>
         {reconnect ? <span className="warn-badge" aria-label="Needs attention">!</span> : renderCount ? renderCount(account) : <span className="count">{counts.get(account.id) ?? 0}</span>}

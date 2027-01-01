@@ -86,6 +86,8 @@ Run `npm run db:migrate` before updating the Worker or Node services to this rel
 
 Run `npm run db:migrate` before updating the Worker or Node services to this release. The new nullable `credential_id` column records which agent credential reviewed a post. Docker Compose applies the migration through its `migrate` service. To roll back, stop processes running this version and apply its rollback SQL while it is the latest applied migration. [Migration 0035](packages/database/migrations/0035_agent_review_credentials.sql) · [Rollback](packages/database/migrations/rollback/0035_agent_review_credentials.sql)
 
+Run `npm run db:migrate` before updating the Worker or Node services to this release. Postset now keeps a small copy of each connected account’s profile picture in a new table and shows it to signed-in people who can see the account. The worker refreshes pictures every six hours. Docker Compose applies the migration through its `migrate` service. To roll back, stop processes running this version and apply its rollback SQL while it is the latest applied migration. [Migration 0039](packages/database/migrations/0039_account_avatars.sql) · [Rollback](packages/database/migrations/rollback/0039_account_avatars.sql)
+
 For TikTok, verify ownership of the HTTPS origin or the `<APP_URL>/api/provider-media/` URL prefix in TikTok for Developers. Enable the operations approved for your app. Set `TIKTOK_PUBLIC_POSTS=true` once the app passes the Direct Post audit. A signed-in person confirms each video. Drafts uploaded to TikTok show as sent to the TikTok inbox until TikTok confirms publication. Google Business Profile requires the self-hosted operator’s approved Google project and a signed-in person for updates and replies.
 
 ## API, agents, and webhooks

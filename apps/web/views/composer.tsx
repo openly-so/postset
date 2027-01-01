@@ -5,7 +5,7 @@ import { attachmentFormatFor, attachmentFormats, attachmentIssue, maximumDraftAt
 import { CalendarDays, Check, ChevronDown, Clock3, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import { useEffect, useEffectEvent, useRef, useState, type ClipboardEvent, type CSSProperties, type DragEvent, type FormEvent } from 'react';
 import { request, type Workspace } from '../client.ts';
-import { NetworkDot, networkColor, networkName } from '../ui.tsx';
+import { AccountMark, NetworkDot, networkColor, networkName } from '../ui.tsx';
 import { useAccounts, type SocialAccount } from './social.tsx';
 import { localToInstant, useCampaigns } from './calendar.tsx';
 import type { TiktokOptions, YoutubeOptions } from '../../../packages/social/provider.ts';
@@ -75,10 +75,11 @@ function useBestTimes(workspaceId: string) {
   return grid;
 }
 
-function Preview({ account, workspace, body, media }: { account?: SocialAccount; workspace: string; body: string; media: Item[] }) {
+function Preview({ account, workspace, workspaceId, body, media }: { account?: SocialAccount; workspace: string; workspaceId?: string; body: string; media: Item[] }) {
   const provider = account?.provider;
   return <article className="cp-card">
-    <header><span className="cp-avatar">{(account?.label || workspace).slice(0, 1).toUpperCase()}</span>
+    <header><AccountMark workspaceId={workspaceId} accountId={account?.id} name={account?.label || workspace} size={40}
+      fallback={<span className="cp-avatar">{(account?.label || workspace).slice(0, 1).toUpperCase()}</span>} />
       <span className="cp-who"><b>{account?.label || workspace}</b><small>{account?.username ? `@${account.username.replace(/^@/, '')} · ` : ''}now</small></span>
       {provider && <NetworkDot provider={provider} size={24} />}</header>
     <p>{body || <span className="muted">Your post will appear here.</span>}</p>
@@ -443,7 +444,7 @@ export function Composer({ draft, workspaces, selected, onSave, onDraftSaved, re
         <div className="cp-preview-head"><span className="cp-label">Preview</span><span className="page-spacer" />
           {active.map(account => <button type="button" key={account.id} aria-label={`Preview on ${account.label}, ${networkName(account.provider)}`}
             aria-pressed={focus?.id === account.id} className="cp-pv" onClick={() => setFocusId(account.id)}><NetworkDot provider={account.provider} size={30} /></button>)}</div>
-        <Preview account={focus} workspace={workspace?.name ?? 'Postset'} body={focusBody} media={previewMedia} />
+        <Preview account={focus} workspace={workspace?.name ?? 'Postset'} workspaceId={workspace?.id} body={focusBody} media={previewMedia} />
         <p className="cp-note">Approximate preview. Each network may crop media and truncate long text differently.</p>
       </aside>
     </div>

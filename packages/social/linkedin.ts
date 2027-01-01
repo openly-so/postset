@@ -33,6 +33,11 @@ export function linkedinAdapter(send: typeof fetch = (input, init) => fetch(inpu
       const person = z.object({ sub: z.string().regex(/^[A-Za-z0-9_-]+$/), name: z.string().min(1) }).parse(await response.json());
       return { externalId: person.sub, label: person.name };
     },
+    async avatar(_, credential) {
+      const response = await endpoint(send, 'https://api.linkedin.com/v2/userinfo', { headers: { Authorization: `Bearer ${credential.accessToken}` } });
+      if (!response.ok) throw new ProviderError(response.status === 429 || response.status >= 500);
+      return z.object({ picture: z.string().nullish() }).parse(await response.json()).picture || null;
+    },
     validate(body, media) {
       if (!body.trim() || Array.from(body).length > 3000) return 'LinkedIn requires text up to 3,000 characters.';
       if (media.length) return 'Select text only for this LinkedIn connection.';

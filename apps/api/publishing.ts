@@ -9,7 +9,7 @@ import { draftUpdate, workspaceDraftCreate } from '../../packages/contracts/post
 import { getPost, listPosts } from '../../packages/application/posts.ts';
 import type { Database } from '../../packages/database/index.ts';
 import { AppError, type Human } from '../../packages/application/identity.ts';
-import { beginConnection, connectDiscovered, disconnectAccount, finishConnection, listAccounts, listDiscovered, listSocialProviders, socialCapabilities, videoCreator, type SocialServices } from '../../packages/application/social.ts';
+import { accountAvatar, beginConnection, connectDiscovered, disconnectAccount, finishConnection, listAccounts, listDiscovered, listSocialProviders, socialCapabilities, videoCreator, type SocialServices } from '../../packages/application/social.ts';
 import { approvalInput, pageQuery, publicationQuery, publishPostInput, reconcileInput, rescheduleInput, scheduleInput, schedulePostInput, socialProviderInput, workspacePostQuery } from '../../packages/contracts/publishing.ts';
 import { cancelScheduledPost, publicationList, publishPost, reconcileTarget, reschedulePost, retryTarget, reviewPost, schedulePost } from '../../packages/publishing/schedule.ts';
 
@@ -138,6 +138,14 @@ export function publicationRoutes(
   app.post('/api/v1/workspaces/:id/accounts/:accountId/disconnect', async context => {
     await disconnectAccount(db, context.get('human'), validId(context.req.param('id')), validId(context.req.param('accountId')));
     return context.body(null, 204);
+  });
+  app.get('/api/v1/workspaces/:id/accounts/:accountId/avatar', async context => {
+    const image = await accountAvatar(db, context.get('human'), validId(context.req.param('id')), validId(context.req.param('accountId')));
+    if (!image) return context.body(null, 204, { 'Cache-Control': 'private, max-age=300' });
+    const [type, data] = image.slice('data:'.length).split(';base64,');
+    return context.body(Buffer.from(data, 'base64'), 200, {
+      'Content-Type': type, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=3600',
+    });
   });
   app.get('/api/v1/workspaces/:id/accounts/:accountId/creator', async context => context.json(
     await videoCreator(db, context.get('human'), validId(context.req.param('id')), validId(context.req.param('accountId')), services),

@@ -1,5 +1,5 @@
 import { ChevronRight } from 'lucide-react';
-import type { CSSProperties, ReactNode } from 'react';
+import { useState, type CSSProperties, type ReactNode } from 'react';
 import { networkBrands } from '../../packages/contracts/networks.ts';
 
 export const networkName = (provider: string) => networkBrands[provider]?.name ?? provider;
@@ -55,6 +55,20 @@ export function WorkspaceMark({ name, size = 34, round = true, style, image }: {
     width: size, height: size, borderRadius: round ? 99 : size * .3, background: `linear-gradient(135deg, ${from}, ${to})`,
     fontSize: size <= 18 ? 7 : size <= 24 ? 9 : size >= 56 ? 20 : 12, ...style,
   }}>{initials(name)}</span>;
+}
+
+function AccountPicture({ src }: { src: string }) {
+  const [loaded, setLoaded] = useState(false);
+  return <img src={src} alt="" aria-hidden="true" style={{ visibility: loaded ? 'visible' : 'hidden' }}
+    onLoad={() => setLoaded(true)} onError={() => setLoaded(false)} />;
+}
+/** A connected account: its initials, covered by its profile picture once that has loaded. `fallback` replaces the default initials. */
+export function AccountMark({ workspaceId, accountId, name, size, fallback }: {
+  workspaceId?: string; accountId?: string; name: string; size: number; fallback?: ReactNode;
+}) {
+  const src = workspaceId && accountId && `/api/v1/workspaces/${workspaceId}/accounts/${accountId}/avatar`;
+  return <span className="account-mark" style={{ width: size, height: size }}>
+    {fallback ?? <WorkspaceMark name={name} size={size} />}{src && <AccountPicture key={src} src={src} />}</span>;
 }
 
 export type Tone = 'green' | 'orange' | 'red' | 'blue' | 'slate' | 'dark' | 'violet';

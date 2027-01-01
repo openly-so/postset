@@ -8,7 +8,7 @@ import { writeOnce, type Idempotency } from './idempotency.ts';
 import type { Vault } from '../auth/secrets.ts';
 import { randomToken, tokenHash } from '../auth/secrets.ts';
 import type { Database, DatabaseTransaction } from '../database/index.ts';
-import { accessCredentials, accessWorkspaceGrants, accountMetrics, auditLogs, blueskySessions, organizationMemberships, socialAccounts,
+import { accessCredentials, accessWorkspaceGrants, accountMetrics, auditLogs, blueskySessions, organizationMemberships, socialAccountAvatars, socialAccounts,
   socialDiscovery, socialOAuthAttempts, workspaceMemberships, xChatAccess, xOperations, xReferences, xSubscriptions } from '../database/schema.ts';
 import { rotateCleanup } from './x-cleanup.ts';
 import {
@@ -345,6 +345,19 @@ export async function socialCapabilities(db: Database, human: Human, workspaceId
 }
 
 /** Counts the people and agents that can post to each account of a workspace. */
+/** The stored picture as a data URL, or null when the account has none. */
+export async function accountAvatar(db: Database, human: Human, workspaceId: string, accountId: string) {
+  onlyHuman(human);
+  const workspace = await workspaceAccess(db, human, workspaceId);
+  const [account] = await db.select({ id: socialAccounts.id, provider: socialAccounts.provider, image: socialAccountAvatars.image })
+    .from(socialAccounts).leftJoin(socialAccountAvatars, eq(socialAccountAvatars.accountId, socialAccounts.id))
+    .where(and(eq(socialAccounts.id, accountId), eq(socialAccounts.workspaceId, workspace.id), eq(socialAccounts.organizationId, workspace.organizationId)));
+  if (!account || !accountVisible(workspace, human, account.id, account.provider)) {
+    throw new AppError(404, 'Social account not found.', 'not_found');
+  }
+  return account.image;
+}
+
 async function accountUsage(db: Database, organizationId: string, workspaceId: string) {
   const [admins, members, agents] = await Promise.all([
     db.$count(organizationMemberships, and(eq(organizationMemberships.organizationId, organizationId), eq(organizationMemberships.role, 'admin'))),
@@ -456,6 +469,8 @@ async function connectCandidate(tx: DatabaseTransaction, human: Human, workspace
       label: profile.label, username: profile.username ?? null, scopes: credentials.scopes,
       credentials: encrypted, status: 'connected' as const, updatedAt: new Date(),
       refreshClaim: null, refreshUntil: null,
+      // The next metrics visit then fetches the picture while the token is fresh.
+      metricsCheckedAt: null,
     };
     const [account] = await tx.insert(socialAccounts).values({
       provider, externalId: profile.externalId, workspaceId: workspace.id, organizationId: workspace.organizationId, ...fields,
@@ -513,6 +528,7 @@ export async function disconnectAccount(db: Database, human: Human, workspaceId:
         eq(socialAccounts.organizationId, workspace.organizationId),
       )).returning({ id: socialAccounts.id, externalId: socialAccounts.externalId, provider: socialAccounts.provider });
       if (!removed) throw new AppError(404, 'Social account not found');
+      await tx.delete(socialAccountAvatars).where(eq(socialAccountAvatars.accountId, removed.id));
       if (removed.provider === 'bluesky') await tx.delete(blueskySessions).where(and(
         eq(blueskySessions.workspaceId, workspaceId), eq(blueskySessions.did, removed.externalId),
       ));

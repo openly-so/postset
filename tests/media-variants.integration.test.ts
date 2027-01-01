@@ -117,7 +117,9 @@ test('migration 0038 applies, rolls back and reapplies on a disposable database'
     assert.equal((await column()).length, 1);
     assert.equal((await constraint()).length, 1);
     assert.equal((await applied())[0].count, 1);
-    await local.unsafe(await readFile(`${migrationsFolder}/rollback/0038_post_media_alt_text.sql`, 'utf8'));
+    for (const migration of ['0039_account_avatars', '0038_post_media_alt_text']) {
+      await local.unsafe(await readFile(`${migrationsFolder}/rollback/${migration}.sql`, 'utf8'));
+    }
     assert.equal((await column()).length, 0);
     assert.equal((await constraint()).length, 0);
     assert.equal((await applied())[0].count, 0);
