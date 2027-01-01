@@ -8,8 +8,8 @@ import { mediaAssets, mediaVariants } from '../database/schema.ts';
 import type { MediaInfo } from '../social/provider.ts';
 import type { Storage } from '../storage/index.ts';
 
-type Asset = typeof mediaAssets.$inferSelect;
-export type MediaSource = MediaInfo & { read: () => Promise<ArrayBuffer>; publicUrl?: string; cacheKey?: string };
+type Asset = typeof mediaAssets.$inferSelect & { alt?: string | null };
+export type MediaSource = MediaInfo & { read: () => Promise<ArrayBuffer>; publicUrl?: string; cacheKey?: string; alt?: string | null };
 export type VariantOptions = { waitMs?: number; pollMs?: number };
 export type MediaEngine = { fetch(request: Request): Promise<Response> };
 const normalized = { mimeType: 'image/jpeg', size: 5_000_000 };
@@ -28,7 +28,7 @@ export function variantObjectKey(asset: Asset, key: string) {
   return objectKey({ ...asset, sha256: key });
 }
 
-function mediaSource(storage: Storage, key: string, info: MediaInfo & { cacheKey?: string }): MediaSource {
+function mediaSource(storage: Storage, key: string, info: MediaInfo & { cacheKey?: string; alt?: string | null }): MediaSource {
   return {
     ...info,
     async read() {
@@ -85,7 +85,7 @@ async function ensureVariant(db: Database, storage: Storage, asset: Asset, engin
   for (;;) {
     const [prior] = await db.select().from(mediaVariants).where(where);
     if (prior?.size) {
-      return mediaSource(storage, variantObjectKey(asset, key), { mimeType: prior.mimeType, size: prior.size, cacheKey: key });
+      return mediaSource(storage, variantObjectKey(asset, key), { mimeType: prior.mimeType, size: prior.size, cacheKey: key, alt: asset.alt });
     }
     if (!prior) {
       const [claimed] = await db.insert(mediaVariants).values({ assetId: asset.id, specification: transform, key, mimeType: output.mimeType })
@@ -115,7 +115,7 @@ async function ensureVariant(db: Database, storage: Storage, asset: Asset, engin
     }
     await storage.put(variantObjectKey(asset, key), data, output.mimeType);
     await db.update(mediaVariants).set({ size: data.byteLength }).where(where);
-    return mediaSource(storage, variantObjectKey(asset, key), { mimeType: output.mimeType, size: data.byteLength, cacheKey: key });
+    return mediaSource(storage, variantObjectKey(asset, key), { mimeType: output.mimeType, size: data.byteLength, cacheKey: key, alt: asset.alt });
   } catch (error) {
     await db.delete(mediaVariants).where(and(where, isNull(mediaVariants.size))).catch(() => undefined);
     throw error;
@@ -128,7 +128,7 @@ export async function mediaForDestination(db: Database, storage: Storage, provid
   const bluesky = provider === 'bluesky';
   for (const asset of assets) {
     if (!engine || (!bluesky && (provider !== 'x' || !needsVariant(asset)))) {
-      sources.push(mediaSource(storage, objectKey(asset), { ...asset, cacheKey: asset.sha256 }));
+      sources.push(mediaSource(storage, objectKey(asset), { ...asset, cacheKey: asset.sha256, alt: asset.alt }));
       continue;
     }
     sources.push(await ensureVariant(db, storage, asset, engine, bluesky, options));

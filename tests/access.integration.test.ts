@@ -410,9 +410,14 @@ test('external MCP client uses scoped OAuth with PKCE and immediate revocation',
         ...scope, provider: 'x', label: 'Catalog account', externalId: 'catalog', status: 'connected',
         scopes: ['tweet.write', 'offline.access', 'media.write'], credentials: 'unused-fixture',
       }).returning();
-      const names = (await external.listTools()).tools.map(tool => tool.name);
+      const toolDefinitions = (await external.listTools()).tools;
+      const names = toolDefinitions.map(tool => tool.name);
       for (const name of ['create_post', 'update_post', 'publish_post_now', 'get_publish_status']) {
         assert.ok(names.includes(`postset.${name}`));
+      }
+      for (const name of ['create_post', 'create_draft', 'update_post', 'update_draft']) {
+        const definition = toolDefinitions.find(tool => tool.name === `postset.${name}`);
+        assert.ok(definition && JSON.stringify(definition.inputSchema).includes('"mediaAlt"'));
       }
       const rest = (method: string, path: string, value?: unknown, key?: string | null, human = false) => {
         const headers = new Headers(human ? { cookie, origin } : { authorization: 'Bearer ' + apiKey });
@@ -477,6 +482,29 @@ test('external MCP client uses scoped OAuth with PKCE and immediate revocation',
       await tool('complete_media_upload', { ...mcpComplete, workspaceId: hidden.id }, 'not_found');
       const agentCompleted = await tool('complete_media_upload', mcpComplete);
       assert.deepEqual(await tool('complete_media_upload', mcpComplete), agentCompleted);
+
+      const mcpAltDraft = await tool('create_draft', {
+        workspaceId: space.id, body: 'MCP alt draft', mediaIds: [intent.id],
+        mediaAlt: [{ id: intent.id, alt: 'MCP description' }], idempotencyKey: 'catalog-mcp-alt-draft',
+      });
+      assert.equal(mcpAltDraft.media[0].alt, 'MCP description');
+      const mcpAltDraftUpdated = await tool('update_draft', {
+        postId: mcpAltDraft.id, body: 'MCP alt draft updated', revision: mcpAltDraft.revision,
+        mediaAlt: [{ id: intent.id, alt: 'Updated MCP description' }], idempotencyKey: 'catalog-mcp-alt-draft-update',
+      });
+      assert.equal(mcpAltDraftUpdated.media[0].alt, 'Updated MCP description');
+      assert.equal(mcpAltDraftUpdated.media[0].id, intent.id);
+      const mcpAltPost = await tool('create_post', {
+        workspaceId: space.id, body: 'MCP alt post', mediaIds: [agentUpload.id],
+        mediaAlt: [{ id: agentUpload.id, alt: 'Agent image' }], idempotencyKey: 'catalog-mcp-alt-post',
+      });
+      assert.equal(mcpAltPost.media[0].alt, 'Agent image');
+      const mcpAltPostUpdated = await tool('update_post', {
+        workspaceId: space.id, postId: mcpAltPost.id, body: 'MCP alt post updated', revision: mcpAltPost.revision,
+        mediaAlt: [{ id: agentUpload.id, alt: '' }], idempotencyKey: 'catalog-mcp-alt-post-update',
+      });
+      assert.equal(mcpAltPostUpdated.media[0].alt, null);
+      assert.equal(mcpAltPostUpdated.media[0].id, agentUpload.id);
 
       const create = { body: 'Catalog REST draft', mediaIds: [intent.id] };
       await read(rest('POST', postPath, create, null), 400);

@@ -13,7 +13,7 @@ import { createVault, randomToken, tokenHash, validateVault } from '../packages/
 import { loadConfig } from '../packages/config/index.ts';
 import { localStorage } from '../packages/storage/local.ts';
 import { connect } from '../packages/database/index.ts';
-import { emailDeliveries, idempotencyRequests, organizations, posts, users, workspaceMemberships } from '../packages/database/schema.ts';
+import { emailDeliveries, idempotencyRequests, mediaAssets, organizations, posts, users, workspaceMemberships } from '../packages/database/schema.ts';
 
 const database = process.env.POSTSET_TEST_DATABASE_URL;
 const origin = 'http://localhost:3000';
@@ -103,6 +103,8 @@ test('identity, tenant integrity, draft revision, password reset and restart on 
     assert.equal(api.status, 200);
     const paths = (await api.json()).paths;
     assert.ok(paths['/api/v1/drafts/{id}']);
+    assert.ok(paths['/api/v1/drafts'].post.requestBody.content['application/json'].schema.properties.mediaAlt);
+    assert.ok(paths['/api/v1/drafts/{id}'].post.requestBody.content['application/json'].schema.properties.mediaAlt);
     const header = (path: string) => paths[path].post.parameters.find((parameter: { name: string }) => parameter.name === 'Idempotency-Key');
     assert.equal(header('/api/v1/drafts')?.required, true);
     assert.equal(header('/api/v1/publications/{id}/schedule')?.required, true);
@@ -145,7 +147,98 @@ test('identity, tenant integrity, draft revision, password reset and restart on 
     assert.equal((await call(media.uploadUrl, undefined, outsider)).status, 404);
     const attached = await call(`/api/v1/drafts/${draft.id}`, { body: 'Media preview', revision: 2, mediaIds: [media.id] }, owner);
     assert.equal(attached.status, 200);
-    assert.deepEqual((await attached.json()).draft.media, [{ id: media.id, filename: 'pixel.png', mimeType: 'image/png', size: png.length }]);
+    assert.deepEqual((await attached.json()).draft.media, [{ id: media.id, filename: 'pixel.png', mimeType: 'image/png', size: png.length, alt: null }]);
+
+    const [secondImage] = await first.db.insert(mediaAssets).values({
+      workspaceId: workspace.id, organizationId: workspace.organizationId, createdBy: (await first.db.select().from(users).where(eq(users.email, 'owner@postset.test')))[0].id,
+      filename: 'second.png', mimeType: 'image/png', size: png.length, sha256: 'b'.repeat(64), status: 'ready',
+      expiresAt: new Date(Date.now() + 3600000),
+    }).returning();
+    const [video] = await first.db.insert(mediaAssets).values({
+      workspaceId: workspace.id, organizationId: workspace.organizationId, createdBy: (await first.db.select().from(users).where(eq(users.email, 'owner@postset.test')))[0].id,
+      filename: 'clip.mp4', mimeType: 'video/mp4', size: 10, sha256: 'c'.repeat(64), status: 'ready',
+      expiresAt: new Date(Date.now() + 3600000),
+    }).returning();
+    const altDraftResponse = await call('/api/v1/drafts', {
+      workspaceId: workspace.id, body: 'Alt draft', mediaIds: [media.id, secondImage.id],
+      mediaAlt: [{ id: media.id, alt: '  A pixel  ' }, { id: secondImage.id, alt: 'Second image' }],
+    }, owner);
+    assert.equal(altDraftResponse.status, 201);
+    const altDraft = (await altDraftResponse.json()).draft;
+    assert.deepEqual(altDraft.media.map((item: { id: string; alt: string | null }) => [item.id, item.alt]),
+      [[media.id, 'A pixel'], [secondImage.id, 'Second image']]);
+
+    const reordered = await call(`/api/v1/drafts/${altDraft.id}`, {
+      body: 'Alt draft reordered', revision: altDraft.revision, mediaIds: [secondImage.id, media.id],
+    }, owner);
+    assert.equal(reordered.status, 200);
+    const reorderedDraft = (await reordered.json()).draft;
+    assert.deepEqual(reorderedDraft.media.map((item: { id: string; alt: string | null }) => [item.id, item.alt]),
+      [[secondImage.id, 'Second image'], [media.id, 'A pixel']]);
+
+    const cleared = await call(`/api/v1/drafts/${altDraft.id}`, {
+      body: 'Alt draft cleared', revision: reorderedDraft.revision,
+      mediaAlt: [{ id: media.id, alt: '' }, { id: secondImage.id, alt: 'Updated second' }],
+    }, owner);
+    assert.equal(cleared.status, 200);
+    const clearedDraft = (await cleared.json()).draft;
+    assert.deepEqual(clearedDraft.media.map((item: { id: string; alt: string | null }) => [item.id, item.alt]),
+      [[secondImage.id, 'Updated second'], [media.id, null]]);
+
+    const onlyAlt = await call(`/api/v1/drafts/${altDraft.id}`, {
+      body: 'Alt only update', revision: clearedDraft.revision, mediaAlt: [{ id: media.id, alt: 'Restored pixel' }],
+    }, owner);
+    assert.equal(onlyAlt.status, 200);
+    const onlyAltDraft = (await onlyAlt.json()).draft;
+    assert.deepEqual(onlyAltDraft.media.map((item: { id: string; alt: string | null }) => [item.id, item.alt]),
+      [[secondImage.id, 'Updated second'], [media.id, 'Restored pixel']]);
+
+    const removed = await call(`/api/v1/drafts/${altDraft.id}`, {
+      body: 'Alt draft removed', revision: onlyAltDraft.revision, mediaIds: [secondImage.id],
+    }, owner);
+    assert.equal(removed.status, 200);
+    const removedDraft = (await removed.json()).draft;
+    assert.deepEqual(removedDraft.media.map((item: { id: string; alt: string | null }) => [item.id, item.alt]),
+      [[secondImage.id, 'Updated second']]);
+    const readded = await call(`/api/v1/drafts/${altDraft.id}`, {
+      body: 'Alt draft readded', revision: removedDraft.revision, mediaIds: [media.id, secondImage.id],
+    }, owner);
+    assert.equal(readded.status, 200);
+    assert.deepEqual((await readded.json()).draft.media.map((item: { id: string; alt: string | null }) => [item.id, item.alt]),
+      [[media.id, null], [secondImage.id, 'Updated second']]);
+
+    assert.equal((await call('/api/v1/drafts', {
+      workspaceId: workspace.id, body: 'Alt for detached id', mediaIds: [media.id], mediaAlt: [{ id: secondImage.id, alt: 'Wrong target' }],
+    }, owner)).status, 400);
+    assert.equal((await call('/api/v1/drafts', {
+      workspaceId: workspace.id, body: 'Alt on video', mediaIds: [video.id], mediaAlt: [{ id: video.id, alt: 'Video description' }],
+    }, owner)).status, 400);
+    assert.equal((await call('/api/v1/drafts', {
+      workspaceId: workspace.id, body: 'Too long alt', mediaIds: [media.id], mediaAlt: [{ id: media.id, alt: 'a'.repeat(1001) }],
+    }, owner)).status, 400);
+    assert.equal((await call('/api/v1/drafts', {
+      workspaceId: workspace.id, body: 'Duplicate alt ids', mediaIds: [media.id, secondImage.id],
+      mediaAlt: [{ id: media.id, alt: 'One' }, { id: media.id, alt: 'Two' }],
+    }, owner)).status, 400);
+
+    const noAltBody = { workspaceId: workspace.id, body: 'Legacy alt fingerprint', mediaIds: [media.id] };
+    const noAltRequest = (key: string) => app.request(origin + '/api/v1/drafts', {
+      method: 'POST', headers: { origin, cookie: owner, 'content-type': 'application/json', 'Idempotency-Key': key },
+      body: JSON.stringify(noAltBody),
+    });
+    const noAltDraft = await noAltRequest('legacy-alt-create');
+    assert.equal(noAltDraft.status, 201);
+    const noAltCopy = await noAltDraft.json();
+    const noAltRepeat = await noAltRequest('legacy-alt-create');
+    assert.equal(noAltRepeat.status, 201);
+    assert.deepEqual(await noAltRepeat.json(), noAltCopy);
+    await first.db.insert(idempotencyRequests).values({
+      operation: 'draft.create', organizationId: workspace.organizationId, userId: (await first.db.select().from(posts).where(eq(posts.id, noAltCopy.draft.id)))[0].createdBy,
+      key: 'legacy-alt', fingerprint: await tokenHash(JSON.stringify(noAltBody)), response: noAltCopy.draft,
+    });
+    const legacyAltReplay = await noAltRequest('legacy-alt');
+    assert.equal(legacyAltReplay.status, 201);
+    assert.deepEqual(await legacyAltReplay.json(), noAltCopy);
     const second = await call('/api/v1/workspaces', { name: 'Another studio', timezone: 'UTC' }, owner);
     const secondWorkspace = (await second.json()).workspace.id;
     // Self-hosted has no plans: no plan details, no workspace limit and an open Inbox.

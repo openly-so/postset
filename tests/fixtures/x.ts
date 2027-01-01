@@ -42,16 +42,20 @@ export function flush(ms = 10) {
 }
 
 type UploadBody = { media: string; media_category: string };
+type MetadataBody = { id: string; metadata: { alt_text: { text: string } } };
 type TweetBody = { text: string; media?: { media_ids: string[] } };
 
 export function mockX(options: {
   upload?: (body: UploadBody, index: number) => Promise<Response> | Response;
+  metadata?: (body: MetadataBody, index: number) => Promise<Response> | Response;
   tweet?: (body: TweetBody, token: string) => Promise<Response> | Response;
   refresh?: (body: URLSearchParams, index: number) => Promise<Response> | Response;
 } = {}) {
   const uploads: { media: string; token: string; category: string }[] = [];
+  const metadata: { id: string; text: string; token: string; raw: string }[] = [];
   const tweets: { text: string; media?: string[]; token: string }[] = [];
   const refreshes: URLSearchParams[] = [];
+  const events: string[] = [];
   let active = 0;
   let maxActive = 0;
   const adapter = xAdapter(async (input, init) => {
@@ -68,6 +72,7 @@ export function mockX(options: {
       const body = JSON.parse(String(init?.body)) as UploadBody;
       const index = uploads.length;
       uploads.push({ media: body.media, token, category: body.media_category });
+      events.push('upload');
       active++;
       maxActive = Math.max(maxActive, active);
       try {
@@ -76,12 +81,21 @@ export function mockX(options: {
         active--;
       }
     }
+    if (url.pathname === '/2/media/metadata') {
+      const raw = String(init?.body);
+      const body = JSON.parse(raw) as MetadataBody;
+      const index = metadata.length;
+      metadata.push({ id: body.id, text: body.metadata.alt_text.text, token, raw });
+      events.push('metadata');
+      return await (options.metadata?.(body, index) ?? Response.json({ data: { id: body.id } }));
+    }
     if (url.pathname === '/2/tweets') {
       const body = JSON.parse(String(init?.body)) as TweetBody;
       tweets.push({ text: body.text, media: body.media?.media_ids, token });
+      events.push('tweet');
       return await (options.tweet?.(body, token) ?? Response.json({ data: { id: '900' } }, { status: 201 }));
     }
     throw new Error(`Unexpected X request: ${url.pathname}`);
   });
-  return { adapter, uploads, tweets, refreshes, maxActive: () => maxActive, active: () => active };
+  return { adapter, uploads, metadata, tweets, refreshes, events, maxActive: () => maxActive, active: () => active };
 }

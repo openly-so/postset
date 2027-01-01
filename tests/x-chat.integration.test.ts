@@ -35,7 +35,7 @@ test('X: signed events bill each organization once, isolate periods and reconcil
     await migrate(db, { migrationsFolder });
     const local = postgres(url.href, { max: 1 });
     try {
-      for (const migration of ['0037_x_delivery','0036_x_inbox']) {
+      for (const migration of ['0038_post_media_alt_text','0037_x_delivery','0036_x_inbox']) {
         await local.unsafe(await readFile(`${migrationsFolder}/rollback/${migration}.sql`, 'utf8'));
       }
     }

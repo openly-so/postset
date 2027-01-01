@@ -660,3 +660,124 @@ test('X tweet failures preserve rate limits and outcome_unknown', async () => {
   const preparedUnknown = await unknown.adapter.prepare({ body: 'Unknown', externalId: '1', credential: xCredential(), media: [] });
   assert.deepEqual(await requestOf(preparedUnknown)(), { kind: 'outcome_unknown' });
 });
+
+test('X sends image metadata with the exact body between upload and post', async () => {
+  const x = mockX({ upload: () => Response.json({ data: { id: '101' } }) });
+  const media = [{ ...xMedia(first, 'asset-1'), alt: 'A cat on a sofa' }];
+  const prepared = await x.adapter.prepare({ body: 'With alt', externalId: '1', credential: xCredential('alt-token'), media });
+  assert.ok('request' in prepared);
+  assert.equal(x.metadata.length, 1);
+  assert.equal(x.metadata[0].raw, JSON.stringify({ id: '101', metadata: { alt_text: { text: 'A cat on a sofa' } } }));
+  assert.equal(x.metadata[0].token, 'alt-token');
+  assert.deepEqual(x.events, ['upload', 'metadata']);
+  assert.deepEqual(await requestOf(prepared)(), { kind: 'published', externalId: '900' });
+  assert.deepEqual(x.events, ['upload', 'metadata', 'tweet']);
+  assert.deepEqual(x.tweets[0].media, ['101']);
+});
+
+test('X skips metadata when alt is empty', async () => {
+  for (const alt of [undefined, null, '']) {
+    const x = mockX({ upload: () => Response.json({ data: { id: '101' } }) });
+    const media = [{ ...xMedia(first, 'asset-1'), alt }];
+    await withDeliveryCache(async () => {
+      const prepared = await x.adapter.prepare({ body: 'No alt', externalId: '1', credential: xCredential(), media });
+      assert.deepEqual(await requestOf(prepared)(), { kind: 'published', externalId: '900' });
+    });
+    assert.equal(x.uploads.length, 1);
+    assert.equal(x.metadata.length, 0);
+    assert.deepEqual(x.events, ['upload', 'tweet']);
+  }
+});
+
+test('X pre-upload with alt shares one upload and one metadata call with prepare', async () => {
+  const x = mockX({ upload: (_, index) => Response.json({ data: { id: String(100 + index) } }) });
+  const media = [{ ...xMedia(first, 'asset-1'), alt: 'Shared description' }];
+  const credential = xCredential();
+  await withDeliveryCache(async () => {
+    await x.adapter.preupload!({ accountId: 'account-1', accountGeneration: 1, externalId: '1', credential, media });
+    const prepared = await x.adapter.prepare({ body: 'With alt', externalId: '1', credential, media,
+      accountId: 'account-1', accountGeneration: 1, attempt: 1 });
+    assert.deepEqual(await requestOf(prepared)(), { kind: 'published', externalId: '900' });
+  });
+  assert.equal(x.uploads.length, 1);
+  assert.equal(x.metadata.length, 1);
+  assert.equal(x.tweets.length, 1);
+  assert.deepEqual(x.events, ['upload', 'metadata', 'tweet']);
+  assert.deepEqual(x.tweets[0].media, ['100']);
+});
+
+test('X does not reuse a media id uploaded with a different alt', async () => {
+  const x = mockX({ upload: (_, index) => Response.json({ data: { id: String(100 + index) } }) });
+  const credential = xCredential();
+  const firstMedia = [{ ...xMedia(first, 'asset-1'), alt: 'First description' }];
+  const secondMedia = [{ ...xMedia(first, 'asset-1'), alt: 'Second description' }];
+  await withDeliveryCache(async () => {
+    await x.adapter.preupload!({ accountId: 'account-1', accountGeneration: 1, externalId: '1', credential, media: firstMedia });
+    const prepared = await x.adapter.prepare({ body: 'Different alt', externalId: '1', credential, media: secondMedia,
+      accountId: 'account-1', accountGeneration: 1, attempt: 1 });
+    assert.deepEqual(await requestOf(prepared)(), { kind: 'published', externalId: '900' });
+  });
+  assert.equal(x.uploads.length, 2);
+  assert.equal(x.metadata.length, 2);
+  assert.deepEqual(x.metadata.map(item => item.text), ['First description', 'Second description']);
+  assert.deepEqual(x.tweets[0].media, ['101']);
+});
+
+test('X metadata failures prevent the post and preserve the failure result', async () => {
+  const cases = [
+    { response: () => new Response(null, { status: 429, headers: { 'Retry-After': '7' } }),
+      expected: { kind: 'retry', reason: 'provider_rate_limited', after: 7000 } },
+    { response: () => new Response(null, { status: 500 }),
+      expected: { kind: 'retry', reason: 'provider_unavailable' } },
+    { response: () => new Response(null, { status: 400 }),
+      expected: { kind: 'failed', reason: 'provider_rejected' } },
+    { response: () => new Response(null, { status: 401 }),
+      expected: { kind: 'failed', reason: 'reauthorization_required' } },
+    { response: () => Promise.reject(new Error('fixture metadata network failure')),
+      expected: { kind: 'retry', reason: 'media_unavailable' } },
+  ] as const;
+  for (const testCase of cases) {
+    const x = mockX({ metadata: testCase.response });
+    const prepared = await x.adapter.prepare({ body: 'Metadata failure', externalId: '1', credential: xCredential(),
+      media: [{ ...xMedia(first, 'asset-1'), alt: 'A description' }] });
+    assert.deepEqual(prepared, testCase.expected);
+    assert.equal(x.uploads.length, 1);
+    assert.equal(x.metadata.length, 1);
+    assert.equal(x.tweets.length, 0);
+    assert.deepEqual(x.events, ['upload', 'metadata']);
+  }
+});
+
+test('X metadata confirmation requires the uploaded media id', async () => {
+  for (const response of [() => Response.json({ data: {} }), () => Response.json({ data: { id: '999' } }), () => Response.json({})]) {
+    const x = mockX({ metadata: response });
+    const prepared = await x.adapter.prepare({ body: 'Mismatched metadata', externalId: '1', credential: xCredential(),
+      media: [{ ...xMedia(first, 'asset-1'), alt: 'A description' }] });
+    assert.deepEqual(prepared, { kind: 'failed', reason: 'provider_rejected' });
+    assert.equal(x.uploads.length, 1);
+    assert.equal(x.metadata.length, 1);
+    assert.equal(x.tweets.length, 0);
+  }
+});
+
+test('X image metadata timing counts inside the upload interval without adding an upload', async () => {
+  const clock = testClock();
+  const media = [{
+    mimeType: 'image/jpeg', size: first.length, cacheKey: 'asset-1', alt: 'Timed description',
+    read: async () => first.buffer.slice(0) as ArrayBuffer,
+  }];
+  const x = mockX({
+    upload: () => { clock.advance(11); return Response.json({ data: { id: '101' } }); },
+    metadata: () => { clock.advance(4); return Response.json({ data: { id: '101' } }); },
+    tweet: () => { clock.advance(5); return Response.json({ data: { id: '900' } }, { status: 201 }); },
+  });
+  const { log } = await withTimedDestination({ clock, media: [{ mimeType: 'image/jpeg', size: first.length }] }, async () => {
+    const prepared = await x.adapter.prepare({ body: 'Timed alt', externalId: '1', credential: xCredential(), media,
+      accountId: 'account-1', accountGeneration: 1, attempt: 1 });
+    assert.deepEqual(await requestOf(prepared)(), { kind: 'published', externalId: '900' });
+  });
+  assert.equal(log.counts.uploads, 1);
+  assert.deepEqual(log.intervals.upload, { start: 0, ms: 15 });
+  assert.deepEqual(log.intervals.create, { start: 15, ms: 5 });
+  assert.notEqual(log.at.confirmed, null);
+});

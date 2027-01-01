@@ -294,10 +294,12 @@ export const postMedia = pgTable('post_media', {
   organizationId: uuid('organization_id').notNull(),
   mediaId: uuid('media_id').notNull(),
   position: integer('position').notNull(),
+  altText: text('alt_text'),
 }, t => [
   unique().on(t.postId, t.mediaId), unique().on(t.postId, t.position),
   foreignKey({ name: 'post_media_post_org_fk', columns: [t.postId, t.workspaceId, t.organizationId], foreignColumns: [posts.id, posts.workspaceId, posts.organizationId] }).onDelete('cascade'),
   foreignKey({ name: 'post_media_asset_org_fk', columns: [t.mediaId, t.workspaceId, t.organizationId], foreignColumns: [mediaAssets.id, mediaAssets.workspaceId, mediaAssets.organizationId] }),
+  check('post_media_alt_text_length', sql`char_length(${t.altText}) between 1 and 1000`),
 ]);
 
 export const mediaVariants = pgTable('media_variants', {

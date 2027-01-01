@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import postgres from 'postgres';
@@ -96,4 +97,38 @@ test('a stale placeholder is taken over after the wait timeout', { skip: !databa
     assert.deepEqual(new Uint8Array(await source.read()), output);
     assert.equal((await f.db.select().from(mediaVariants))[0]?.size, output.length);
   } finally { await f.cleanup(); }
+});
+
+test('migration 0038 applies, rolls back and reapplies on a disposable database', { skip: !database }, async () => {
+  const name = `postset_alt_migration_${crypto.randomUUID().replaceAll('-', '')}`;
+  const admin = postgres(database!, { max: 1 });
+  const url = new URL(database!);
+  url.pathname = name;
+  await admin.unsafe(`create database "${name}"`);
+  const { db, close } = connect(url.href, 5);
+  const local = postgres(url.href, { max: 1 });
+  const migrationsFolder = 'packages/database/migrations';
+  const column = () => local`select column_name from information_schema.columns
+    where table_schema = 'public' and table_name = 'post_media' and column_name = 'alt_text'`;
+  const constraint = () => local`select conname from pg_constraint where conname = 'post_media_alt_text_length'`;
+  const applied = () => local`select count(*)::int as count from drizzle.__drizzle_migrations where created_at = 1798818928064`;
+  try {
+    await migrate(db, { migrationsFolder });
+    assert.equal((await column()).length, 1);
+    assert.equal((await constraint()).length, 1);
+    assert.equal((await applied())[0].count, 1);
+    await local.unsafe(await readFile(`${migrationsFolder}/rollback/0038_post_media_alt_text.sql`, 'utf8'));
+    assert.equal((await column()).length, 0);
+    assert.equal((await constraint()).length, 0);
+    assert.equal((await applied())[0].count, 0);
+    await migrate(db, { migrationsFolder });
+    assert.equal((await column()).length, 1);
+    assert.equal((await constraint()).length, 1);
+    assert.equal((await applied())[0].count, 1);
+  } finally {
+    await local.end();
+    await close();
+    await admin.unsafe(`drop database "${name}"`).catch(() => undefined);
+    await admin.end();
+  }
 });

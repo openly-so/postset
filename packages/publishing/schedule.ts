@@ -42,11 +42,11 @@ export async function scheduledPost(db: DatabaseTransaction, human: Human, postI
 }
 
 export async function getPostMedia(db: Database | DatabaseTransaction, postId: string) {
-  const rows = await db.select({ asset: mediaAssets }).from(postMedia).innerJoin(mediaAssets, and(
+  const rows = await db.select({ asset: mediaAssets, alt: postMedia.altText }).from(postMedia).innerJoin(mediaAssets, and(
     eq(postMedia.mediaId, mediaAssets.id), eq(postMedia.workspaceId, mediaAssets.workspaceId),
     eq(postMedia.organizationId, mediaAssets.organizationId),
   )).where(eq(postMedia.postId, postId)).orderBy(postMedia.position);
-  return rows.map(({ asset }) => asset);
+  return rows.map(({ asset, alt }) => ({ ...asset, alt }));
 }
 
 async function enqueue(db: DatabaseTransaction, targets: Pick<Target, 'id' | 'workspaceId' | 'organizationId'>[], dueAt: Date) {
@@ -70,7 +70,7 @@ export async function schedulePost(db: Database, human: Human, postId: string, r
   requireScheduleScope(human, request.when.type === 'now');
   let created: {
     accounts: (typeof socialAccounts.$inferSelect)[]; preuploadAccounts: (typeof socialAccounts.$inferSelect)[];
-    media: (typeof mediaAssets.$inferSelect)[]; jobs: { id: string; targetId: string }[]; createdAt: Date; hasVideo: boolean;
+    media: Awaited<ReturnType<typeof getPostMedia>>; jobs: { id: string; targetId: string }[]; createdAt: Date; hasVideo: boolean;
     targets: { id: string; accountId: string; includeMedia: boolean }[];
   } | undefined;
   let validationEnd: number | undefined;
@@ -448,7 +448,7 @@ export async function publicationList(db: Database, human: Human, vault: Vault, 
       .where(inArray(postApprovals.postId, visiblePosts.map(post => post.id))).orderBy(desc(postApprovals.createdAt)),
   ]);
   const nameOf = (id: string) => names.find(person => person.id === id)?.name ?? '';
-  const media = await db.select({ postId: postMedia.postId, id: mediaAssets.id, mimeType: mediaAssets.mimeType }).from(postMedia)
+  const media = await db.select({ postId: postMedia.postId, id: mediaAssets.id, mimeType: mediaAssets.mimeType, alt: postMedia.altText }).from(postMedia)
     .innerJoin(mediaAssets, eq(postMedia.mediaId, mediaAssets.id)).where(inArray(postMedia.postId, visiblePosts.map(post => post.id)))
     .orderBy(asc(postMedia.position));
   const failed = targets.filter(target => target.status === 'failed').map(target => target.id);
@@ -524,7 +524,7 @@ export async function publicationList(db: Database, human: Human, vault: Vault, 
       author: { id: post.submittedBy ?? post.createdBy, name: nameOf(post.submittedBy ?? post.createdBy),
         agent: agentNames.find(agent => agent.id === post.submittedCredentialId)?.name ?? null },
       submittedAt: post.updatedAt, review: reviews.find(review => review.postId === post.id) ?? null,
-      media: media.filter(item => item.postId === post.id).map(({ id, mimeType }) => ({ id, mimeType })),
+      media: media.filter(item => item.postId === post.id).map(({ id, mimeType, alt }) => ({ id, mimeType, alt })),
       targets: visibleTargets, capabilities,
       canReconcile: visibleTargets.some(target => target.capabilities.reconcile.allowed),
       canManage: capabilities.cancel.allowed || capabilities.reschedule.allowed || visibleTargets.some(target => target.capabilities.retry.allowed),
