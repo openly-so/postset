@@ -93,18 +93,20 @@ export function publicAccessRoutes(
     const mcp = new McpServer({ name: 'postset', version: '0.1.0' });
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     const output = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }] });
+    type ToolResult = { content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] };
     async function requirePostWorkspace(workspaceId: string, postId: string, message = 'Post not found') {
       const [entry] = await db.select({ workspaceId: posts.workspaceId }).from(posts).where(eq(posts.id, postId));
       if (!entry || entry.workspaceId !== workspaceId) throw new AppError(404, message, 'not_found');
     }
     function tool<Input extends Record<string, z.ZodType>>(name: string, description: string, input: Input,
-      handle: (args: { [K in keyof Input]: z.infer<Input[K]> }, agent: Human) => Promise<unknown>) {
+      handle: (args: { [K in keyof Input]: z.infer<Input[K]> }, agent: Human) => Promise<unknown>,
+      render: (value: unknown) => ToolResult = output) {
       mcp.registerTool(name, { description, inputSchema: z.object(input) }, async (args: unknown) => {
         try {
           // Revalidate after decoding the MCP message, so a revocation between requests is immediate.
           const current = token ? await principalForAgentToken(db, token, resource) : null;
           if (!current) throw new AppError(403, 'The agent grant was revoked.');
-          return output(await handle(args as { [K in keyof Input]: z.infer<Input[K]> }, current));
+          return render(await handle(args as { [K in keyof Input]: z.infer<Input[K]> }, current));
         } catch (error) {
           return {
             isError: true, ...output({
@@ -206,21 +208,41 @@ export function publicAccessRoutes(
     tool('postset.create_campaign', 'Create a campaign in a workspace', { workspaceId: z.uuid(), ...campaignInput.shape },
       ({ workspaceId, ...args }, agent) => createCampaign(db, agent, workspaceId, args));
     if (storage) {
-      tool('postset.create_media_upload', 'Create an intent and temporary authorization for a media upload', {
+      tool('postset.create_media_upload', 'Create a media upload. Then send the raw file bytes with an HTTP PUT to the returned url, without credentials; only the exact declared file is accepted. Finish with postset.complete_media_upload', {
         ...mediaIntent.shape, idempotencyKey,
       }, async ({ idempotencyKey: key, ...args }, agent) => {
         return beginUpload(db, agent, args, await fingerprintRequest(key, args),
-          id => mediaTransfer(services.vault, agent, appUrl, id, 'write'), services.vault);
+          async item => ({
+            id: item.id, expiresAt: item.expiresAt.toISOString(), method: 'PUT',
+            url: `${appUrl}/api/v1/media/${item.id}/agent-write`,
+          }), services.vault);
       });
       tool('postset.complete_media_upload', 'Confirm that uploaded media is ready for use in a draft', {
         workspaceId: z.uuid().optional(), mediaId: z.uuid(), idempotencyKey: optionalKey,
       }, async ({ workspaceId, mediaId, idempotencyKey: key }, agent) =>
         completeMedia(db, agent, mediaId, await mutation(key, {}), workspaceId));
+      tool('postset.get_media', 'View an accessible image. For video or images over 3.5 MB use postset.get_media_link', { mediaId: z.uuid() },
+        async ({ mediaId }, agent) => {
+          requireScope(agent, 'media:read');
+          const existing = await getMedia(db, storage, agent, mediaId);
+          if (!existing.mimeType.startsWith('image/') || existing.size > 3.5 * 1024 * 1024) {
+            await existing.stream.cancel();
+            throw new AppError(400, 'Only images up to 3.5 MB can be viewed inline. Use postset.get_media_link for video or larger files.');
+          }
+          const bytes = new Uint8Array(await new Response(existing.stream).arrayBuffer());
+          return { id: mediaId, mimeType: existing.mimeType, size: existing.size, data: Buffer.from(bytes).toString('base64') };
+        }, value => {
+          const { id, mimeType, size, data } = value as { id: string; mimeType: string; size: number; data: string };
+          return { content: [
+            { type: 'image' as const, data, mimeType },
+            { type: 'text' as const, text: JSON.stringify({ id, mimeType, size }) },
+          ] };
+        });
       tool('postset.get_media_link', 'Get a short-lived URL and authorization for an accessible media asset', { mediaId: z.uuid() }, async (args, agent) => {
         requireScope(agent, 'media:read');
         const existing = await getMedia(db, storage, agent, args.mediaId);
         await existing.stream.cancel();
-        return mediaTransfer(services.vault, agent, appUrl, args.mediaId, 'read');
+        return mediaTransfer(services.vault, agent, appUrl, args.mediaId);
       });
     }
     const conversation = { workspaceId: z.uuid(), conversationId: z.uuid() };
