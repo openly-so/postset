@@ -297,7 +297,7 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
             if (cached) {
               const pre = await measurePublishInterval('reuseWait', () => cached);
               if ('blob' in pre && pre.blob.size === bytes.byteLength) {
-                return { image: { alt: '', image: pre.blob } };
+                return { image: { alt: asset.alt ?? '', image: pre.blob } };
               }
             }
           }
@@ -315,7 +315,7 @@ export function blueskyProvider(db: Database, vault: Vault, config: BlueskyConfi
             if (blob.size !== bytes.byteLength) {
               return { failure: { kind: 'failed' as const, reason: 'provider_rejected' as const } };
             }
-            return { image: { alt: '', image: blob } };
+            return { image: { alt: asset.alt ?? '', image: blob } };
           } catch {
             return { failure: { kind: 'retry' as const, reason: 'provider_unavailable' as const } };
           }

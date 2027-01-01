@@ -8,6 +8,7 @@ import { endpoint, exchangeToken, ProviderError, rejected, type Adapter, type Cr
 const api = 'https://api.x.com/2';
 const imageTypes = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const resultId = z.object({ data: z.object({ id: z.string().regex(/^\d+$/), expires_after_secs: z.number().nonnegative().optional() }) });
+const metadataResult = z.object({ data: z.object({ id: z.string().min(1) }) });
 const scopes = ['tweet.read', 'users.read', 'tweet.write', 'offline.access', 'media.write'];
 export const chatScopes = [...scopes, 'dm.read', 'dm.write'];
 // X returns `media` for the deprecated `media.write` alias.
@@ -118,8 +119,10 @@ export function xAdapter(send: typeof fetch = (input, init) => fetch(input, init
     return memoize(uploadLimitKey, async () => createUploadLimiter(2));
   }
 
-  function uploadKey(accountId: string, accountGeneration: number, credentialHash: string, cacheKey: string, index: number) {
-    return `x-media-upload:${accountId}:${accountGeneration}:${credentialHash}:${cacheKey}:${index}`;
+  async function uploadKey(accountId: string, accountGeneration: number, credentialHash: string, cacheKey: string, index: number,
+    alt?: string | null) {
+    const key = `x-media-upload:${accountId}:${accountGeneration}:${credentialHash}:${cacheKey}:${index}`;
+    return alt ? `${key}:${await tokenHash(alt)}` : key;
   }
 
   async function uploadImage(item: PrepareMedia, credential: Credential, limiter: UploadLimiter, state: UploadState): Promise<UploadOutcome> {
@@ -142,6 +145,24 @@ export function xAdapter(send: typeof fetch = (input, init) => fetch(input, init
           return { failure };
         }
         const data = resultId.parse(await response.json()).data;
+        if (item.alt) {
+          const metadata = await measurePublishInterval('upload', () => endpoint(send, api + '/media/metadata', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${credential.accessToken}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: data.id, metadata: { alt_text: { text: item.alt } } }),
+          }));
+          if (!metadata.ok) {
+            const failure = rejected(metadata, false);
+            state.failure = pickFailure(state.failure, failure);
+            return { failure };
+          }
+          const confirmed = metadataResult.safeParse(await metadata.json());
+          if (!confirmed.success || confirmed.data.data.id !== data.id) {
+            const failure: PrepareFailure = { kind: 'failed', reason: 'provider_rejected' };
+            state.failure = pickFailure(state.failure, failure);
+            return { failure };
+          }
+        }
         return { mediaId: data.id,
           ...(data.expires_after_secs !== undefined ? { expiresAt: Date.now() + data.expires_after_secs * 1000 } : {}) };
       } catch {
@@ -155,7 +176,7 @@ export function xAdapter(send: typeof fetch = (input, init) => fetch(input, init
   async function resolveUpload(item: PrepareMedia, index: number, credential: Credential, limiter: UploadLimiter,
     state: UploadState, reuse?: { accountId: string; accountGeneration: number; credentialHash: string }): Promise<UploadOutcome> {
     if (!reuse || !item.cacheKey) return uploadImage(item, credential, limiter, state);
-    const key = uploadKey(reuse.accountId, reuse.accountGeneration, reuse.credentialHash, item.cacheKey, index);
+    const key = await uploadKey(reuse.accountId, reuse.accountGeneration, reuse.credentialHash, item.cacheKey, index, item.alt);
     const existing = lookup<UploadOutcome>(key);
     if (existing) {
       const outcome = await measurePublishInterval('reuseWait', () => existing);

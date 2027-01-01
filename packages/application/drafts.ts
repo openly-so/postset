@@ -12,7 +12,7 @@ import type { draftCreate, draftUpdate } from '../contracts/posts.ts';
 import { AppError, listWorkspaces, mutableWorkspace, requireWorkspaceOperation, type Human, type WorkspaceAccess } from './identity.ts';
 import { checkCampaign } from './campaigns.ts';
 
-type Attachment = { id: string; filename: string; mimeType: string; size: number };
+type Attachment = { id: string; filename: string; mimeType: string; size: number; alt: string | null };
 
 const columns = { id: posts.id, workspaceId: posts.workspaceId, body: posts.body, revision: posts.revision, updatedAt: posts.updatedAt, createdBy: posts.createdBy, campaignId: posts.campaignId, plannedAt: posts.plannedAt };
 
@@ -21,6 +21,7 @@ async function attachments(db: Database | DatabaseTransaction, ids: string[]) {
   if (!ids.length) return groups;
   const rows = await db.select({
     postId: postMedia.postId, id: mediaAssets.id, filename: mediaAssets.filename, mimeType: mediaAssets.mimeType, size: mediaAssets.size,
+    alt: postMedia.altText,
   }).from(postMedia).innerJoin(mediaAssets, and(
     eq(postMedia.mediaId, mediaAssets.id), eq(postMedia.workspaceId, mediaAssets.workspaceId),
     eq(postMedia.organizationId, mediaAssets.organizationId),
@@ -33,17 +34,35 @@ async function attachments(db: Database | DatabaseTransaction, ids: string[]) {
   return groups;
 }
 
-async function replaceMedia(tx: DatabaseTransaction, postId: string, workspaceId: string, organizationId: string, ids: string[]) {
+async function replaceMedia(tx: DatabaseTransaction, postId: string, workspaceId: string, organizationId: string,
+  ids: string[], mediaAlt?: { id: string; alt: string }[]) {
+  const current = new Map((await tx.select({ mediaId: postMedia.mediaId, altText: postMedia.altText })
+    .from(postMedia).where(eq(postMedia.postId, postId))).map(row => [row.mediaId, row.altText]));
+  const mimeTypes = new Map<string, string>();
   if (ids.length) {
-    const found = await tx.select({ id: mediaAssets.id }).from(mediaAssets).where(and(
+    const found = await tx.select({ id: mediaAssets.id, mimeType: mediaAssets.mimeType }).from(mediaAssets).where(and(
       inArray(mediaAssets.id, ids), eq(mediaAssets.status, 'ready'),
       eq(mediaAssets.workspaceId, workspaceId), eq(mediaAssets.organizationId, organizationId),
     ));
     if (found.length !== ids.length) throw new AppError(400, 'One or more attachments are unavailable in this workspace');
+    for (const item of found) mimeTypes.set(item.id, item.mimeType);
   }
+  const requested = new Map((mediaAlt ?? []).map(item => [item.id, item.alt]));
+  if (mediaAlt) {
+    const attached = new Set(ids);
+    if (mediaAlt.some(item => !attached.has(item.id))) throw new AppError(400, 'Alt text must refer to an attached media item');
+  }
+  const alts = ids.map(mediaId => {
+    const value = requested.has(mediaId) ? requested.get(mediaId)!.trim() : current.get(mediaId) ?? null;
+    const alt = value || null;
+    if (alt && !mimeTypes.get(mediaId)!.startsWith('image/')) throw new AppError(400, 'Alt text is only available for images');
+    return alt;
+  });
   await tx.delete(postMedia).where(eq(postMedia.postId, postId));
   if (ids.length) {
-    await tx.insert(postMedia).values(ids.map((mediaId, position) => ({ postId, workspaceId, organizationId, mediaId, position })));
+    await tx.insert(postMedia).values(ids.map((mediaId, position) => ({
+      postId, workspaceId, organizationId, mediaId, position, altText: alts[position],
+    })));
   }
 }
 
@@ -116,7 +135,7 @@ export async function createDraft(db: Database, human: Human, input: z.infer<typ
         organizationId: workspace.organizationId, actorId: human.id, credentialId: human.delegation.id,
         action: 'draft.created', subjectId: post.id,
       });
-      await replaceMedia(tx, post.id, workspace.id, workspace.organizationId, input.mediaIds);
+      await replaceMedia(tx, post.id, workspace.id, workspace.organizationId, input.mediaIds, input.mediaAlt);
       await publishEvent(tx, { id: post.id, workspaceId: workspace.id, organizationId: workspace.organizationId }, 'post.created');
       const result = { ...post, updatedAt: post.updatedAt.toISOString(), media: (await attachments(tx, [post.id])).get(post.id) ?? [] };
       return result;
@@ -147,7 +166,11 @@ export async function updateDraft(db: Database, human: Human, postId: string, in
         organizationId: workspace.organizationId, actorId: human.id, credentialId: human.delegation.id,
         action: 'draft.updated', subjectId: post.id,
       });
-      if (input.mediaIds) await replaceMedia(tx, post.id, workspace.id, workspace.organizationId, input.mediaIds);
+      if (input.mediaIds !== undefined || input.mediaAlt !== undefined) {
+        const ids = input.mediaIds ?? (await tx.select({ mediaId: postMedia.mediaId }).from(postMedia)
+          .where(eq(postMedia.postId, post.id)).orderBy(postMedia.position)).map(row => row.mediaId);
+        await replaceMedia(tx, post.id, workspace.id, workspace.organizationId, ids, input.mediaAlt);
+      }
       await publishEvent(tx, { id: post.id, workspaceId: workspace.id, organizationId: workspace.organizationId }, 'post.updated');
       return { ...post, media: (await attachments(tx, [post.id])).get(post.id) ?? [] };
     });

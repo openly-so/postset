@@ -26,7 +26,7 @@ export type PublishResult =
   | { kind: 'outcome_unknown'; externalId?: string; reason?: 'provider_processing' | 'provider_inbox_delivered' };
 export type Delivery = { request: () => Promise<PublishResult> };
 export type Preparation = Delivery | Exclude<PublishResult, { kind: 'published' | 'outcome_unknown' }>;
-export type PrepareMedia = MediaInfo & { read: () => Promise<ArrayBuffer>; publicUrl?: string; cacheKey?: string };
+export type PrepareMedia = MediaInfo & { read: () => Promise<ArrayBuffer>; publicUrl?: string; cacheKey?: string; alt?: string | null };
 export type PreuploadInput = { accountId: string; accountGeneration: number; externalId: string; credential: Credential; media: PrepareMedia[] };
 export type Client = { id: string; secret: string; inboxPermissions?: boolean; messagingPermissions?: boolean; configurationId?: string; sandbox?: boolean; allowPublicVideo?: boolean;
   imagePermissions?: boolean; pinterestVideo?: boolean;

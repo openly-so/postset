@@ -40,12 +40,13 @@ const timeoutError = { name: 'TimeoutError' };
 const dialect = new PgDialect();
 type Step = [path: string, respond: () => Response];
 
-function harness(original = largeOriginal, provider = 'bluesky') {
+function harness(original = largeOriginal, provider = 'bluesky', alt?: string | null) {
   const asset = {
     id: '00000000-0000-4000-8000-000000000001', organizationId: '00000000-0000-4000-8000-000000000002',
     workspaceId: '00000000-0000-4000-8000-000000000003', mimeType: 'image/jpeg',
     sha256: createHash('sha256').update(original).digest('hex'), size: original.length,
-  } as typeof mediaAssets.$inferSelect;
+    ...(alt !== undefined ? { alt } : {}),
+  } as typeof mediaAssets.$inferSelect & { alt?: string | null };
   const originalKey = objectKey(asset);
   const files = new Map([[originalKey, original.slice()]]);
   const reads: string[] = [];
@@ -150,6 +151,7 @@ function harness(original = largeOriginal, provider = 'bluesky') {
       const bytes = new Uint8Array(await source.read());
       assert.equal(bytes.length, source.size);
       deliveries.push(bytes);
+      return source;
     },
   };
 }
@@ -276,4 +278,27 @@ test('the Bluesky conversion uses the Bluesky conversion deadline', async t => {
   assert.equal(timer.mock.callCount(), 1);
   assert.deepEqual(h.writes, []);
   assert.deepEqual(h.deliveries, []);
+});
+
+test('media sources keep alt text for originals and variants without changing cache keys', async () => {
+  const variant = harness(largeOriginal, 'bluesky', 'A described photo');
+  const source = await variant.deliver(variant.engine([[x, jpegResponse(exact)]]));
+  assert.equal(source.alt, 'A described photo');
+  assert.equal(variant.rows.size, 1);
+  const variantRow = variant.rows.get('jpeg-bluesky-v1');
+  assert.ok(variantRow);
+  assert.equal(source.cacheKey, variantRow.key);
+
+  const other = harness(largeOriginal, 'bluesky', 'Another description');
+  const otherSource = await other.deliver(other.engine([[x, jpegResponse(exact)]]));
+  assert.equal(otherSource.alt, 'Another description');
+  assert.equal(otherSource.cacheKey, source.cacheKey);
+  assert.deepEqual(other.writes.map(([key]) => key), variant.writes.map(([key]) => key));
+  assert.equal(other.rows.get('jpeg-bluesky-v1')?.key, variantRow.key);
+
+  const original = harness(largeOriginal, 'bluesky', 'Original description');
+  const originalSource = await original.deliver();
+  assert.equal(originalSource.alt, 'Original description');
+  assert.equal(originalSource.cacheKey, original.asset.sha256);
+  assert.equal(originalSource.cacheKey, variant.asset.sha256);
 });

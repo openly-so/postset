@@ -78,7 +78,8 @@ type ProviderOptions = {
   clock?: TestClock;
 };
 
-function providerWith(f: Awaited<ReturnType<typeof fixture>>, counts: { upload: number; record: number }, failFirstUpload = false, options: ProviderOptions = {}) {
+function providerWith(f: Awaited<ReturnType<typeof fixture>>, counts: { upload: number; record: number; records?: unknown[] },
+  failFirstUpload = false, options: ProviderOptions = {}) {
   let failUpload = failFirstUpload;
   let blobs = 0;
   return blueskyProvider(f.db, f.vault, f.config.bluesky!, async (input, init) => {
@@ -109,7 +110,9 @@ function providerWith(f: Awaited<ReturnType<typeof fixture>>, counts: { upload: 
     options.clock?.advance(3);
     if (options.recordReject) throw new Error('fixture record failure');
     if (options.recordStatus) return new Response(null, { status: options.recordStatus, headers: { 'Retry-After': '5' } });
-    const { repo, collection } = await request.json();
+    const body = await request.json() as { repo: string; collection: string };
+    counts.records?.push(body);
+    const { repo, collection } = body;
     assert.equal(repo, did);
     assert.equal(collection, 'app.bsky.feed.post');
     return Response.json({ uri: `at://${did}/app.bsky.feed.post/fixture` });
@@ -325,5 +328,60 @@ test('Bluesky timing counts a second actual upload when the attempt does not reu
     assert.equal(log.counts.uploads, 2);
     assert.equal(log.intervals.reuseWait, null);
     assert.notEqual(log.at.confirmed, null);
+  } finally { await f.cleanup(); }
+});
+
+test('Bluesky prepare sends alt text with a pre-uploaded blob and with a new upload', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const withAlt = { ...f.media, alt: 'A cat on a sofa' };
+    const preloadedCounts = { upload: 0, record: 0, records: [] as unknown[] };
+    const preloaded = providerWith(f, preloadedCounts);
+    await withDeliveryCache(async () => {
+      await preloaded.preupload!({ accountId: 'account-1', accountGeneration: 1, externalId: did, credential: f.credential, media: [withAlt] });
+      const prepared = await preloaded.prepare({ externalId: did, credential: f.credential, body: '', media: [withAlt],
+        accountId: 'account-1', accountGeneration: 1, attempt: 1 });
+      assert.ok('request' in prepared);
+      assert.equal((await prepared.request()).kind, 'published');
+    });
+    assert.equal(preloadedCounts.upload, 1);
+    assert.equal(preloadedCounts.record, 1);
+    assert.equal(preloadedCounts.records.length, 1);
+    const preloadedRecord = preloadedCounts.records[0] as { record: { embed: { images: { alt: string }[] } } };
+    assert.equal(preloadedRecord.record.embed.images[0].alt, 'A cat on a sofa');
+
+    const freshCounts = { upload: 0, record: 0, records: [] as unknown[] };
+    const fresh = providerWith(f, freshCounts);
+    await withDeliveryCache(async () => {
+      const prepared = await fresh.prepare({ externalId: did, credential: f.credential, body: '', media: [withAlt],
+        accountId: 'account-1', accountGeneration: 1, attempt: 1 });
+      assert.ok('request' in prepared);
+      assert.equal((await prepared.request()).kind, 'published');
+    });
+    assert.equal(freshCounts.upload, 1);
+    assert.equal(freshCounts.record, 1);
+    const freshRecord = freshCounts.records[0] as { record: { embed: { images: { alt: string }[] } } };
+    assert.equal(freshRecord.record.embed.images[0].alt, 'A cat on a sofa');
+  } finally { await f.cleanup(); }
+});
+
+test('Bluesky prepare sends an empty alt when none is set', { skip: !database }, async () => {
+  const f = await fixture();
+  try {
+    const counts = { upload: 0, record: 0, records: [] as unknown[] };
+    const adapter = providerWith(f, counts);
+    for (const media of [f.media, { ...f.media, alt: null }]) {
+      await withDeliveryCache(async () => {
+        const prepared = await adapter.prepare({ externalId: did, credential: f.credential, body: '', media: [media],
+          accountId: 'account-1', accountGeneration: 1, attempt: 1 });
+        assert.ok('request' in prepared);
+        assert.equal((await prepared.request()).kind, 'published');
+      });
+    }
+    assert.equal(counts.upload, 2);
+    assert.equal(counts.record, 2);
+    for (const record of counts.records as { record: { embed: { images: { alt: string }[] } } }[]) {
+      assert.equal(record.record.embed.images[0].alt, '');
+    }
   } finally { await f.cleanup(); }
 });
